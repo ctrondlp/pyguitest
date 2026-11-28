@@ -527,6 +527,45 @@ class TestTierSixOnSession(unittest.TestCase):
             gui.pointer_position()
 
 
+class TestKeymapSafetyReachesTheSession(unittest.TestCase):
+    """The public read for "which characters can this session type".
+
+    TEXT_ENTRY answers whether typing works at all, which on a raw-scancode
+    route is genuinely yes for ASCII; `keymap_safe` is the narrower question,
+    and before it was exposed a caller could only discover the difference
+    from the traceback `type_text` raises on the first accented letter.
+    """
+
+    def _session(self, keymap_safe):
+        import pyguitest
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.capabilities import CapabilitySet
+
+        class TypingBackend(GUIBackend):
+            name = "typing"
+            capabilities = property(lambda self: CapabilitySet({Capability.TEXT_ENTRY}))
+
+        TypingBackend.keymap_safe = keymap_safe
+        return pyguitest.Session(TypingBackend(), detect())
+
+    def test_an_ascii_only_route_reports_unsafe(self):
+        gui = self._session(False)
+        self.assertFalse(gui.keymap_safe)
+        # Still supported: the capability and the keymap question are
+        # separate answers, and conflating them would make an ASCII-only
+        # suite skip work that runs perfectly well.
+        self.assertTrue(gui.supports(Capability.TEXT_ENTRY))
+
+    def test_a_keymap_aware_route_reports_safe(self):
+        self.assertTrue(self._session(True).keymap_safe)
+
+    def test_the_base_default_is_safe(self):
+        # Every backend that carries its own keymap, which is all but uinput.
+        from pyguitest.backends.base import GUIBackend
+
+        self.assertTrue(GUIBackend.keymap_safe)
+
+
 if __name__ == "__main__":
     unittest.main()
 

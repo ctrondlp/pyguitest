@@ -46,6 +46,11 @@ class _FakeRoot:
 
 _ROOT = _FakeRoot()
 
+# The id of the window an EWMH manager keeps alive to answer
+# `_NET_SUPPORTING_WM_CHECK`. Any value a test can recognise; what matters is
+# that the root points at it and that it points at itself.
+_WM_CHECK_ID = 0xDEAD
+
 
 class FakeClientMessage:
     """Stands in for Xlib.protocol.event.ClientMessage: a plain data holder."""
@@ -166,6 +171,18 @@ class FakeWindow:
             if state is None:
                 return None
             return types.SimpleNamespace(value=list(state))
+        if atom == "_NET_SUPPORTING_WM_CHECK":
+            # Both halves of the EWMH handshake come through here: the root
+            # names the manager's check window, and that window names itself.
+            # Answered explicitly rather than by the fall-through below,
+            # because a fake that invents a manager is how the
+            # manager-dependent capabilities went unexamined in the first
+            # place. None is "property absent" -- the bare-server case on the
+            # root, and the stale-property case on the check window.
+            owner = getattr(self, "supporting_wm", _WM_CHECK_ID)
+            if owner is None:
+                return None
+            return types.SimpleNamespace(value=[owner])
         return types.SimpleNamespace(value=[4242])  # _NET_WM_PID
 
     def xtest_compare_cursor(self, cursor):
@@ -219,7 +236,14 @@ class FakeDisplay:
         # geometry disagrees with the connection-setup screen record is
         # the *bug* case, exercised explicitly in TestCapture.
         self.root = FakeWindow("", [self.editor, self.browser], geom=(0, 0, 1920, 1080))
-        self._by_id = {100: self.editor, 101: self.browser}
+        # The window an EWMH manager keeps alive solely to answer "am I
+        # here", naming itself in the same property the root points at. A
+        # managed session by default, which is what every other test assumes;
+        # the bare-server and stale-property cases set `root.supporting_wm`
+        # and `wm_check.supporting_wm` respectively.
+        self.wm_check = FakeWindow("", geom=(-100, -100, 1, 1))
+        self.wm_check.supporting_wm = _WM_CHECK_ID
+        self._by_id = {100: self.editor, 101: self.browser, _WM_CHECK_ID: self.wm_check}
         self.synced = 0
         self.events = []
         self.closed = False
@@ -1580,6 +1604,85 @@ class TestCapture(X11TestCase):
             environment=types.SimpleNamespace(session_type=SessionType.X11)
         )
         self.assertIn(Capability.SCREEN_CAPTURE, gui.capabilities)
+
+    def test_manager_dependent_capabilities_go_with_no_window_manager(self):
+        # The four operations this backend can only ask a manager to carry
+        # out, as EWMH client messages to the root. With nothing listening the
+        # message goes nowhere and nothing errors -- `_moveresize` measured
+        # that on a bare Xvfb -- so a declared capability would promise an
+        # operation whose failure is indistinguishable from success.
+        self.gui._display.root.supporting_wm = None
+        for cap in (
+            Capability.WINDOW_PLACEMENT,
+            Capability.WINDOW_RESIZE,
+            Capability.WINDOW_MAXIMIZE,
+            Capability.WINDOW_CLOSE,
+        ):
+            with self.subTest(capability=cap):
+                self.assertNotIn(cap, self.gui.capabilities)
+
+    def test_directly_served_window_operations_survive_with_no_manager(self):
+        # The guard against the opposite error. An X server with no manager is
+        # a working X server: activate, lower, minimize and title-set go
+        # through configure/set_input_focus/unmap/set_wm_name, which need no
+        # manager, and withholding them would under-report the session.
+        self.gui._display.root.supporting_wm = None
+        for cap in (
+            Capability.WINDOW_ACTIVATE,
+            Capability.WINDOW_LOWER,
+            Capability.WINDOW_MINIMIZE,
+            Capability.WINDOW_TITLE_SET,
+            Capability.WINDOW_LIST,
+            Capability.WINDOW_GEOMETRY,
+            Capability.POINTER_MOVE,
+        ):
+            with self.subTest(capability=cap):
+                self.assertIn(cap, self.gui.capabilities)
+
+    def test_a_managed_session_keeps_all_four(self):
+        # The control: the same reads against a root that owns
+        # _NET_SUPPORTING_WM_CHECK, so the withholding above is known to come
+        # from the probe rather than from the capabilities never being there.
+        for cap in (
+            Capability.WINDOW_PLACEMENT,
+            Capability.WINDOW_RESIZE,
+            Capability.WINDOW_MAXIMIZE,
+            Capability.WINDOW_CLOSE,
+        ):
+            with self.subTest(capability=cap):
+                self.assertIn(cap, self.gui.capabilities)
+
+    def test_a_stale_root_property_is_not_a_live_manager(self):
+        # A manager that exited without tidying up leaves the root property
+        # behind. Reading only the root reports a manager that is gone, which
+        # puts the four back to succeeding while doing nothing -- the exact
+        # failure the probe exists to prevent. EWMH's second half is what
+        # tells the two apart: the check window must name itself.
+        self.gui._display.wm_check.supporting_wm = None
+        self.assertFalse(self.gui._has_window_manager)
+        self.assertNotIn(Capability.WINDOW_MAXIMIZE, self.gui.capabilities)
+
+    def test_a_check_window_naming_someone_else_is_not_a_live_manager(self):
+        # The reference has to point back at itself. Anything else is not the
+        # handshake, so it is not a manager this can rely on.
+        self.gui._display.wm_check.supporting_wm = 101
+        self.assertFalse(self.gui._has_window_manager)
+
+    def test_a_vanished_check_window_is_not_a_live_manager(self):
+        # The id outlives the window: create_resource_object on a dead id
+        # raises, which is BadWindow in the real thing.
+        del self.gui._display._by_id[_WM_CHECK_ID]
+        self.assertFalse(self.gui._has_window_manager)
+
+    def test_an_unreadable_root_is_treated_as_unmanaged(self):
+        # capabilities feeds supports(), which may not throw; and of the two
+        # possible wrong answers, claiming the silent operations is the one
+        # that cannot be recovered from at the call site.
+        def boom(atom, kind):
+            raise RuntimeError("connection reset")
+
+        self.gui._display.root.get_full_property = boom
+        self.assertNotIn(Capability.WINDOW_MAXIMIZE, self.gui.capabilities)
 
     def test_no_environment_is_assumed_to_be_a_real_x_server(self):
         # A directly-constructed backend has always assumed this.

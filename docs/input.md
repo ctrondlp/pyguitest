@@ -167,6 +167,24 @@ you type. On a US layout that is invisible; on AZERTY or Dvorak,
 `type_text(..., allow_keymap_unsafe=False)` refuses outright — use that in
 any suite that asserts on typed content.
 
+**Ask before you type: `gui.keymap_safe`.**
+`supports(Capability.TEXT_ENTRY)` answers whether this session can type at
+all, which on these routes is genuinely yes. It cannot answer whether what
+arrives is what you wrote, and that is two separate limits: the layout above
+applies to ASCII as much as anything else, and non-ASCII has no key position
+at all, so `type_text("café")` raises outright. `keymap_safe` is the read for
+that fork, and False is a fact to branch on rather than a defect to route
+around:
+
+```python
+if not gui.keymap_safe:
+    self.skipTest("typed text is layout-dependent on this session")
+gui.type_text(name)
+```
+
+`allow_keymap_unsafe=False` is the other way to spend the same answer —
+refuse at the call rather than check beforehand.
+
 Among the CLI tools, the only keymap-safe option on GNOME is
 [wdotool](https://github.com/cushycush/wdotool), which speaks libei through
 the RemoteDesktop portal and needs no group membership. No distribution

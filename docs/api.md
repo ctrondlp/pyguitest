@@ -95,6 +95,7 @@ A session is the handle on one desktop. `supports` and `require` are how a scrip
 | [`require(*capabilities: Capability)`](#require) |  | Raise unless every capability is available. |
 | [`require_version(minimum: str)`](#require_version) |  | Raise VersionTooOld unless this pyguitest is at least `minimum`. |
 | [`capabilities`](#capabilities) |  | Everything this session can do. |
+| [`keymap_safe`](#keymap_safe) |  | Whether typed text is guaranteed to arrive as the characters asked for. |
 | [`click_via`](#click_via) |  | The default route `element.click()` takes. |
 | [`report()`](#report) |  | A support table for this session, for logs and bug reports. |
 | [`close()`](#close) |  | Release the backend's resources. |
@@ -171,6 +172,41 @@ capabilities it needs.
 The backend's capabilities plus the tier-1 ones Session implements
 directly -- process launch and timing work regardless of which backend
 was selected, or whether one was found at all.
+
+### `keymap_safe`
+
+**Returns** `bool`
+
+`supports(Capability.TEXT_ENTRY)` answers whether this session can type
+at all; this answers whether what arrives is what you wrote. False on
+the raw-scancode routes -- `uinput` and `ydotool` -- which inject
+*below* the compositor, and that costs twice over:
+
+- **The session's layout is applied.** A scancode names a US key
+  *position*, so the character it produces is whatever the active
+  layout puts there: on AZERTY or Dvorak `type_text("Hello")` arrives
+  as something else, with no error.
+- **Non-ASCII has no position at all**, so `type_text("café")` raises
+  rather than typing the wrong thing.
+
+Neither is a defect to route around; both are facts to branch on, the
+same way `supports()` is read:
+
+```python
+if not gui.keymap_safe:
+    self.skipTest("typed text is layout-dependent on this session")
+gui.type_text(name)
+```
+
+`type_text(..., allow_keymap_unsafe=False)` is the other way to spend
+this: it refuses on those routes rather than typing something it cannot
+vouch for, which is what any suite asserting on typed content wants.
+
+A True answer carries the same caveat `supports()` does: the route can
+type the text, not that the application accepted it. `pyguitest doctor`
+names the selected input route, and `connect(backend="eiinput")` is the
+usual way to get a keymap-aware one where libei is available. See
+[docs/input.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/input.md#keymap-safety).
 
 ### `click_via`
 
@@ -5216,7 +5252,7 @@ provides the capability at all -- which today is nowhere.
 | <a id="cap-pointer_button"></a>`POINTER_BUTTON` | T4 | LibeiBackend, MacquartzBackend, PortalBackend, ToolInputBackend, UinputBackend, Win32Backend, X11Backend | Button press and release |
 | <a id="cap-pointer_scroll"></a>`POINTER_SCROLL` | T4 | LibeiBackend, MacquartzBackend, PortalBackend, ToolInputBackend, UinputBackend, Win32Backend, X11Backend | Axis events; X11 buttons 4/5 were scroll, Wayland's are not |
 | <a id="cap-key_event"></a>`KEY_EVENT` | T4 | LibeiBackend, MacquartzBackend, PortalBackend, ToolInputBackend, UinputBackend, Win32Backend, X11Backend | Keycode press and release |
-| <a id="cap-text_entry"></a>`TEXT_ENTRY` | T4 | LibeiBackend, MacquartzBackend, PortalBackend, ToolInputBackend, UinputBackend, Win32Backend, X11Backend | Typing characters; needs a backend-controlled keymap, which raw uinput lacks |
+| <a id="cap-text_entry"></a>`TEXT_ENTRY` | T4 | LibeiBackend, MacquartzBackend, PortalBackend, ToolInputBackend, UinputBackend, Win32Backend, X11Backend | Injecting text; whether the characters arrive as asked depends on the backend and the session's layout -- ask Session.keymap_safe, False on uinput |
 | <a id="cap-input_sync"></a>`INPUT_SYNC` | T4 | LibeiBackend | Confirm the compositor has consumed the events sent so far, instead of sleeping and hoping; proves delivery to the compositor, never that the application processed or repainted them |
 | <a id="cap-input_capture"></a>`INPUT_CAPTURE` | T4 | InputCaptureBackend | Learn where the pointer is from a real crossing of a screen edge the caller sets up, exclusively diverting real input for the length of one activation; not a query -- see Session.wait_for_pointer_activation, which can return None rather than answer at all if nobody moves the pointer there in time |
 | <a id="cap-window_list"></a>`WINDOW_LIST` | T3 | AtspiBackend, CosmicBackend, GnomeShellBackend, HyprlandBackend, KdotoolBackend, MacosBackend, NiriBackend, SwayBackend, Win32Backend, X11Backend | Enumerate toplevels, read titles and app ids |

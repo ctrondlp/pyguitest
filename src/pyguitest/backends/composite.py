@@ -210,6 +210,21 @@ class CompositeBackend(GUIBackend):
         provider = self.provider(Capability.KEY_EVENT)
         return GUIBackend.KEY_ALIASES if provider is None else provider.KEY_ALIASES
 
+    @property
+    def keymap_safe(self):  # type: ignore[override]
+        """Whether the TEXT_ENTRY provider can type outside ASCII.
+
+        Read off the member that will actually do the typing, for the same
+        reason the three tables above are: a composite whose TEXT_ENTRY comes
+        from `uinput` would otherwise inherit the base class's True and
+        promise text the member it routes to cannot produce.
+
+        TEXT_ENTRY rather than KEY_EVENT, because this is a question about
+        `type_text`, and the two can be served by different members.
+        """
+        provider = self.provider(Capability.TEXT_ENTRY)
+        return GUIBackend.keymap_safe if provider is None else provider.keymap_safe
+
     def resolve_char_key(self, char):
         """The (key name, needs_shift) send_keys() uses to press one char."""
         provider = self.provider(Capability.KEY_EVENT)

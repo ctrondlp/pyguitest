@@ -36,6 +36,14 @@ What follows is in the order it happened, which is the right order for
 reading how something was found and the wrong one for asking "has my desktop
 been tried at all". The same record sorted that way instead:
 
+- **A capability claimed with nothing to carry it out** — [the truthfulness
+  pass](#a-capability-claimed-with-nothing-to-carry-it-out-on-six-desktops-2026-11-28):
+  X11 declared four window operations that a *window manager* performs and
+  that silently did nothing without one, and `uinput` declared `TEXT_ENTRY`
+  while able to type only ASCII. Measured both ways — withheld on a bare X
+  server, kept against four different window managers on six sessions — and
+  it cleared two suspicions as well, since `macquartz` and `x11` both prove
+  their claims at construction.
 - **The errno a closed pipe reports is not the same on both platforms** --
   [a dead process's pipe](#a-dead-processs-pipe-does-not-report-the-same-errno-on-windows-as-on-posix-2026-11-07):
   Windows raises a bare `OSError`/`EINVAL` where POSIX raises
@@ -6079,3 +6087,98 @@ Text-pattern refinement — true of an earlier draft, falsified by the UWP
 measurement that flattened the mapping. Corrected to state that UIA Text
 maps to `label` flatly and `text` has no Windows spelling, matching
 `_UIA_ROLES` and the tests.
+
+## A capability claimed with nothing to carry it out, on six desktops (2026-11-28)
+
+A truthfulness pass over the declarations themselves: for each capability on
+each backend, is it *detected at runtime*, or *asserted* because the platform
+is assumed to provide it? `scripts/capability-audit.py` reads them statically,
+because `win32`, `uia`, `macos` and `macquartz` cannot be constructed off
+their own platforms and a live call would only ever report one machine.
+
+Neither answer is wrong by itself. An assertion is correct whenever building
+the backend proves the capability — `x11` confirms the XTEST extension before
+it exists at all, so its input claims cannot be false, and this run *cleared*
+two suspicions on exactly that ground: `macquartz` reads
+`post_event_allowed()` live and withdraws every input capability when
+PostEvent is not granted, and `x11`'s XTEST check raises
+`BackendUnavailable`. An assertion is wrong when the backend can exist while
+the capability does not.
+
+**What it found.** X11 declared `WINDOW_PLACEMENT`, `WINDOW_RESIZE`,
+`WINDOW_MAXIMIZE` and `WINDOW_CLOSE` unconditionally, and all four are EWMH
+client messages a *window manager* performs. `_moveresize`'s own docstring had
+recorded the consequence since it was measured on a bare Xvfb: the message
+goes nowhere, nothing errors, and the window never moves — while both
+capabilities stayed declared. `supports()` answered yes, the call reported
+success, and nothing happened, which is the one failure a capability set
+exists to prevent, because at the call site it is indistinguishable from
+success.
+
+**Measured both ways, which is the part that matters.** A bare `Xvfb` with no
+manager withholds all four and keeps the four this backend performs with
+direct X requests — activate, lower, minimize and title-set, which need no
+manager and whose withholding would be the opposite error. Then the same reads
+against a real manager on six sessions:
+
+| session | window manager | detected | the four |
+|---|---|---|---|
+| Linux Mint 22.3, X11 | cinnamon/muffin | yes | kept |
+| GhostBSD 26.1, X11 | xfwm4 | yes | kept |
+| Pop!_OS/COSMIC, XWayland | COSMIC's own | yes | kept |
+| Debian 13, XWayland | Mutter | yes | kept |
+| Windows 10 | — | n/a | n/a |
+| macOS 26.7 (Tahoe) | — | n/a | n/a |
+
+Four distinct window managers, none of which lost a capability. The unit-test
+fake had been answering as though a manager were always present, which is how
+the gap survived; it now has an explicit bare-server case, and the new tests
+fail with the fix neutralized.
+
+**And then the probe itself was too credulous.** A review pass pointed out
+that reading only the root takes a *stale* property at face value: a manager
+that exits without tidying up leaves it behind, and the four would go back to
+succeeding while doing nothing. EWMH has a second half for exactly this — the
+manager sets the same property on the window it points at, pointing at
+itself — so both are now read, and a reference that does not point back, or
+names a window that has gone, is no manager. All four sessions above were
+re-measured after the change, since a stricter probe that rejected a real
+manager would have been a worse bug than the one being fixed; all four still
+report a manager and keep all four capabilities.
+
+**The second finding was a question the API could not answer.** `uinput`
+declared `TEXT_ENTRY` while being unable to promise the characters asked for.
+Two limits, and the first is the one easy to understate: injecting below the
+compositor means the session's own layout decides what a scancode produces,
+so `type_text("Hello")` arrives as something else on AZERTY or Dvorak with no
+error — which `input.md` has documented all along. Non-ASCII is the second,
+and raises rather than typing the wrong thing, since no key position produces
+an accented letter. The capability is *not* withdrawn, because typing works
+on the layout most sessions have and withdrawing it would make those suites
+skip work that runs; instead `Session.keymap_safe` answers the narrower
+question, read off whichever member actually provides `TEXT_ENTRY`.
+
+Confirmed live per route, and the interesting row is Debian: `uinput` wins
+`TEXT_ENTRY` there *even with `x11` composed*, so the honest answer is False
+on a session that can still type.
+
+| session | composed | `TEXT_ENTRY` from | `keymap_safe` |
+|---|---|---|---|
+| Debian 13 | `atspi+uinput+x11` | uinput | **False** |
+| Linux Mint 22.3 | `capture:gnome-screenshot+x11` | x11 | True |
+| GhostBSD 26.1 | `atspi+input:xdotool+…+x11` | xdotool | True |
+| Pop!_OS/COSMIC | `input:xdotool+x11` | xdotool | True |
+| Windows 10 | `uia+win32` | win32 | True |
+| macOS 26.7 | `macos+macquartz+…` | macquartz | True |
+
+**What this run does not settle.** No session here had *no* window manager
+except the synthetic Xvfb, so the withholding path is proven against a real X
+server but not against a real desktop someone uses that way. Fedora 44 KDE,
+KaOS/niri, Omarchy and Ubuntu were powered off. And the audit's remaining
+queue is untouched: the wlroots IPC backends declare window operations
+unconditionally across compositor versions whose dispatch syntax has changed
+before, the `Tool*` backends treat a tool being present as the tool working —
+the COSMIC capture blacklist exists because that is not always true —
+`InputCaptureBackend` declares `INPUT_CAPTURE` flatly while its capture half
+is unproven, and the RemoteDesktop portal's four input capabilities are
+consent-dependent.
