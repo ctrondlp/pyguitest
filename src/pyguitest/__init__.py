@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 
 __all__ = [
     "connect",
@@ -1350,6 +1350,44 @@ class Session:
         whole set and report() for a readable table.
         """
         return capability in self.capabilities
+
+    @property
+    def keymap_safe(self) -> bool:
+        """Whether typed text is guaranteed to arrive as the characters asked for.
+
+        `supports(Capability.TEXT_ENTRY)` answers whether this session can type
+        at all; this answers whether what arrives is what you wrote. False on
+        the raw-scancode routes -- `uinput` and `ydotool` -- which inject
+        *below* the compositor, and that costs twice over:
+
+        - **The session's layout is applied.** A scancode names a US key
+          *position*, so the character it produces is whatever the active
+          layout puts there: on AZERTY or Dvorak `type_text("Hello")` arrives
+          as something else, with no error.
+        - **Characters outside ASCII have no position at all.** In-process
+          `uinput` raises for them rather than typing the wrong thing; the
+          `ydotool` route hands the whole string to the tool, which inspects
+          nothing and reports success, so they are dropped or mistyped
+          silently. Do not write a suite that relies on an exception here.
+
+        Neither is a defect to route around; both are facts to branch on, the
+        same way `supports()` is read:
+
+            if not gui.keymap_safe:
+                self.skipTest("typed text is layout-dependent on this session")
+            gui.type_text(name)
+
+        `type_text(..., allow_keymap_unsafe=False)` is the other way to spend
+        this: it refuses on those routes rather than typing something it cannot
+        vouch for, which is what any suite asserting on typed content wants.
+
+        A True answer carries the same caveat `supports()` does: the route can
+        type the text, not that the application accepted it. `pyguitest doctor`
+        names the selected input route, and `connect(backend="eiinput")` is the
+        usual way to get a keymap-aware one where libei is available. See
+        [docs/input.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/input.md#keymap-safety).
+        """
+        return bool(self.backend.keymap_safe)
 
     def require(self, *capabilities: Capability) -> None:
         """Raise unless every capability is available.

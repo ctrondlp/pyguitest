@@ -417,8 +417,12 @@ class ToolInputBackend(GUIBackend):
         return CapabilitySet(buildable & set(self.tool.capabilities))
 
     @property
-    def keymap_safe(self):
-        """Whether typed text is guaranteed to match the requested characters."""
+    def keymap_safe(self):  # type: ignore[override]
+        """Whether typed text is guaranteed to match the requested characters.
+
+        Read off the tool, which is why this is a property over GUIBackend's
+        plain attribute -- the same override the key-name tables below make.
+        """
         return self.tool.keymap_safe
 
     # -- send_keys() key-name tables ---------------------------------------

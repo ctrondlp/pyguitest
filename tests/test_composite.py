@@ -259,6 +259,53 @@ class TestKeyNamingRoutesToTheKeyEventProvider(unittest.TestCase):
         self.assertEqual(composite.resolve_char_key("a"), ("a", False))
 
 
+class FakeAsciiOnlyTyping(GUIBackend):
+    """A TEXT_ENTRY provider that can only reach ASCII, as raw uinput can."""
+
+    name = "uinput"
+    capabilities = property(lambda self: CapabilitySet({Capability.TEXT_ENTRY}))
+    keymap_safe = False
+
+
+class TestKeymapSafetyRoutesToTheTextEntryProvider(unittest.TestCase):
+    """`keymap_safe` is read off the member that will do the typing.
+
+    Unrouted, a composite inherits the base class's True and promises text
+    the member it routes to cannot produce -- the same shape as the key-name
+    tables above, and the reason TEXT_ENTRY alone was not a truthful answer
+    to "can this session type my string".
+    """
+
+    def test_an_ascii_only_provider_makes_the_composite_unsafe(self):
+        composite = CompositeBackend(
+            [Fake("atspi", {Capability.ELEMENT_TREE}), FakeAsciiOnlyTyping()]
+        )
+        self.assertFalse(composite.keymap_safe)
+        # And the capability itself is still declared: it can type, and an
+        # ASCII-only suite must not start skipping work that does run.
+        self.assertIn(Capability.TEXT_ENTRY, composite.capabilities)
+
+    def test_a_keymap_aware_provider_stays_safe(self):
+        composite = CompositeBackend(
+            [
+                Fake("atspi", {Capability.ELEMENT_TREE}),
+                Fake("x11", {Capability.TEXT_ENTRY}),
+            ]
+        )
+        self.assertTrue(composite.keymap_safe)
+
+    def test_it_follows_text_entry_not_key_event(self):
+        # The two can be served by different members, and this is a question
+        # about type_text. FakeUinput provides KEY_EVENT and is keymap-safe by
+        # default; the ASCII-only member is the one that will type.
+        composite = CompositeBackend([FakeUinput(), FakeAsciiOnlyTyping()])
+        self.assertFalse(composite.keymap_safe)
+
+    def test_no_text_entry_provider_falls_back_to_the_base_default(self):
+        composite = CompositeBackend([Fake("atspi", {Capability.ELEMENT_TREE})])
+        self.assertEqual(composite.keymap_safe, GUIBackend.keymap_safe)
+
+
 class TestReportReachesTheBackend(unittest.TestCase):
     def test_composite_report_is_reachable_from_a_session(self):
         # Regression: Session.report() called self.capabilities.report()

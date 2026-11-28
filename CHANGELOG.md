@@ -7,6 +7,90 @@ All notable changes to pyguitest are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-11-28
+
+A capability-truthfulness pass: for each capability on each backend, is it
+detected at runtime or asserted from platform identity? Two of the answers
+were wrong in a way a caller could not see.
+
+### Added
+
+- **`scripts/capability-audit.py`, which asks of every capability on every
+  backend whether it is detected or asserted.** Static analysis rather than
+  calling `capabilities()`, because `win32`, `uia`, `macos` and `macquartz`
+  cannot be constructed off their platforms and a live call would only ever
+  report one machine. Neither answer is wrong by itself — an assertion is
+  correct whenever constructing the backend proves the capability, which is
+  why `x11`'s input claims are safe (it verifies XTEST before it exists) and
+  `win32`'s are (user32 is always there). It is wrong when the backend can
+  exist while the capability does not, and that is what this finds.
+
+  `tests/test_capability_truthfulness.py` is the guard. It fails when a
+  declaration is written in a shape the analysis cannot read — a table that
+  quietly covers less than it reports is worse than no table — and when a new
+  unconditional claim appears that nobody has reviewed, naming the backend and
+  capability and offering the two ways out: probe it, or say in the docstring
+  why construction proves it. It also pins both findings below at the
+  declaration level, including the guard against over-withholding.
+
+- **`Session.keymap_safe`, the read for "which characters can this session
+  type".** `supports(Capability.TEXT_ENTRY)` answers whether typing works at
+  all, which on raw uinput is genuinely yes — for ASCII. It could not answer
+  which characters arrive, and `TEXT_ENTRY`'s own description had said for
+  some time that it "needs a backend-controlled keymap, which raw uinput
+  lacks" while `uinput` claimed it unconditionally anyway. `keymap_safe`
+  existed on the backends but only steered tool *selection*; it had no public
+  surface, so the documented path — check `supports()`, then call — walked
+  into `type_text("café")` raising with nothing having said it would.
+
+  What `False` means is *two* limits, and the first applies to ASCII as much
+  as anything: injecting below the compositor means the session's own layout
+  is applied, so `type_text("Hello")` arrives as something else on AZERTY or
+  Dvorak, with no error — `docs/input.md` has documented that for some time.
+  Non-ASCII is the second and louder one, raising rather than typing the wrong
+  thing. `allow_keymap_unsafe=False` remains the way to refuse at the call
+  instead of checking beforehand.
+
+  The capability is deliberately still declared: withdrawing it would make an
+  ASCII-only suite on a US layout skip work that runs perfectly well. The two
+  are separate questions and now have separate answers. A composite reads the trait off
+  its `TEXT_ENTRY` provider, the same routing the `send_keys` key-name tables
+  already use, because the member that types and the member that presses keys
+  need not be the same one.
+
+### Fixed
+
+- **X11 claimed four window operations with no window manager running.**
+  `WINDOW_PLACEMENT`, `WINDOW_RESIZE`, `WINDOW_MAXIMIZE` and `WINDOW_CLOSE`
+  are EWMH client messages a *manager* carries out, and `_moveresize`'s
+  docstring has recorded the consequence since it was measured on a bare
+  Xvfb: the message goes nowhere, nothing errors, and the window never moves
+  — while both capabilities stayed declared. So `supports()` said yes, the
+  call reported success, and nothing happened, which is the one failure a
+  capability set exists to prevent because it is indistinguishable from
+  success at the call site. The backend now probes `_NET_SUPPORTING_WM_CHECK`
+  on the root — the spec's own answer to "is there a manager" — and withholds
+  those four when it is absent. Read live rather than cached at connect time,
+  for the reason macquartz reads its permission live: a bare server that gets
+  a manager a second later is a different machine.
+
+  **Both halves of EWMH's handshake, not just the root.** The manager also
+  sets that property on the window it points at, pointing at itself, exactly
+  so a client can tell a live manager from the root property a manager leaves
+  behind when it dies without tidying up. Reading only the root would report a
+  manager that is gone and put the four back to succeeding while doing
+  nothing — the failure this probe exists to prevent. A reference that does
+  not point back at itself, or names a window that no longer exists, is
+  treated as no manager. Confirmed against four real managers (muffin, xfwm4,
+  COSMIC's and Mutter's), none of which lost a capability.
+
+  Deliberately **not** withheld: activate, lower, minimize and title-set,
+  which this backend performs with direct X requests and which therefore work
+  with no manager at all. An X server without a manager is still a working X
+  server, and withholding those would be the opposite error. Measured both
+  ways against a real Xvfb, since the unit-test fake had been answering as
+  though a manager were always present — which is how the gap survived.
+
 ### Documentation
 
 - **New page: `docs/choosing.md`, the decision the reference could not
@@ -7786,7 +7870,8 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
-[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/ctrondlp/pyguitest/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/ctrondlp/pyguitest/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/ctrondlp/pyguitest/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ctrondlp/pyguitest/compare/v0.27.0...v0.28.0

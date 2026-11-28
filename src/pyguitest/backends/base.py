@@ -1145,6 +1145,18 @@ class GUIBackend(ABC):
 
     name = "abstract"
 
+    # Whether `type_text` can enter characters outside ASCII. True here because
+    # every backend that carries its own keymap -- or hands the text to one that
+    # does -- can; `uinput` overrides it to False, because raw scancodes name US
+    # key *positions* and there is no position for an accented letter.
+    #
+    # Deliberately separate from TEXT_ENTRY rather than folded into it: the
+    # capability answers "can this session type at all", which on uinput is
+    # genuinely yes, and withdrawing it would make an ASCII-only suite skip
+    # work that does run. `Session.keymap_safe` is how a caller asks the
+    # narrower question.
+    keymap_safe = True
+
     MODIFIER_KEYS = {
         "^": "Control_L",
         "%": "Alt_L",

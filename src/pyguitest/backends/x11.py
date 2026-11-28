@@ -133,6 +133,27 @@ def available():
     return _xlib() is not None
 
 
+# The operations carried out by a window manager rather than by the X server,
+# sent as EWMH client messages to the root: `_NET_MOVERESIZE_WINDOW` for the
+# first two, `_NET_WM_STATE` for the third, `_NET_CLOSE_WINDOW` for the last.
+# With no manager running, the message goes nowhere and nothing errors -- see
+# `_moveresize`, which measured exactly that on a bare Xvfb -- so these are
+# withheld rather than claimed and silently ignored.
+#
+# Deliberately NOT here: activate, lower, minimize and title-set, which this
+# backend performs with direct X requests (`configure`, `set_input_focus`,
+# `unmap`/`map`, `set_wm_name`) and which therefore work with no manager at
+# all. Withholding those too would be the opposite error.
+_NEEDS_WINDOW_MANAGER = frozenset(
+    {
+        Capability.WINDOW_PLACEMENT,
+        Capability.WINDOW_RESIZE,
+        Capability.WINDOW_MAXIMIZE,
+        Capability.WINDOW_CLOSE,
+    }
+)
+
+
 class X11Backend(GUIBackend):
     """Window control and input over the X protocol."""
 
@@ -176,6 +197,54 @@ class X11Backend(GUIBackend):
         )
 
     @property
+    def _has_window_manager(self):
+        """Whether an EWMH-compliant window manager is running on this display.
+
+        `_NET_SUPPORTING_WM_CHECK` on the root is the spec's own answer to
+        "is there a manager": a compliant one owns that property and points
+        it at a window it keeps alive for exactly this question. Absent, the
+        requests in `_NEEDS_WINDOW_MANAGER` have nobody to act on them.
+
+        **Both halves of the handshake, not just the root.** EWMH has the
+        manager set the same property on the window it points at, pointing at
+        itself, precisely so a client can tell a live manager from a stale
+        root property -- and a root property is exactly what a manager that
+        died without tidying up leaves behind. Reading only the root would
+        then report a manager that is gone, which puts the four operations
+        back to succeeding while doing nothing: the failure this probe exists
+        to prevent. So the referenced window is read too, and a reference that
+        does not point back at itself -- or a window that no longer exists,
+        which answers `BadWindow` -- is treated as no manager.
+
+        Read live rather than cached at construction, for the reason
+        macquartz's permission check is: a bare Xvfb that gets a manager
+        started against it a second later is a different machine, and a set
+        frozen at connect time would keep answering for the old one.
+
+        A failure to read is treated as "no manager" rather than raised: this
+        feeds a capability set that `supports()` is expected to answer from
+        without ever throwing, and claiming the manager-dependent operations
+        is the one answer that cannot be recovered from -- they fail silently.
+        """
+        try:
+            atom = self._display.intern_atom("_NET_SUPPORTING_WM_CHECK")
+            root = self._display.screen().root
+            owner = root.get_full_property(atom, self._X.AnyPropertyType)
+            if owner is None or not owner.value:
+                return False
+            # The window the root points at must name itself in the same
+            # property. `create_resource_object` is how python-xlib turns the
+            # bare id into something readable; a dead id raises here or
+            # answers None, and both mean the manager is not there any more.
+            handle = self._display.create_resource_object("window", owner.value[0])
+            confirm = handle.get_full_property(atom, self._X.AnyPropertyType)
+        except Exception:
+            return False
+        if confirm is None or not confirm.value:
+            return False
+        return confirm.value[0] == owner.value[0]
+
+    @property
     def capabilities(self):
         """Everything except elements, including all of tier 6.
 
@@ -195,6 +264,15 @@ class X11Backend(GUIBackend):
         XWayland-backed client has real content of its own; only the root
         is unreadable. This backend also only ever receives windows it
         issued itself -- see CompositeBackend._issuer.
+
+        And minus `_NEEDS_WINDOW_MANAGER` where no window manager is running.
+        An X server with no manager is a perfectly working X server, so every
+        request this backend makes itself still stands; what does not is the
+        four operations it can only ask a manager to perform. `_moveresize`
+        measured the consequence on a bare Xvfb -- the message goes nowhere,
+        nothing errors, and the window never moves -- and that is the failure
+        a capability set exists to prevent a caller from walking into, since
+        it is indistinguishable from success at the call site.
         """
         capabilities = {
             Capability.SCREEN_INFO,
@@ -225,6 +303,8 @@ class X11Backend(GUIBackend):
         }
         if self._is_xwayland:
             capabilities.discard(Capability.SCREEN_CAPTURE)
+        if not self._has_window_manager:
+            capabilities -= _NEEDS_WINDOW_MANAGER
         return CapabilitySet(capabilities)
 
     # -- screens -----------------------------------------------------------

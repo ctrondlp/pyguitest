@@ -109,7 +109,8 @@ class Capability(Enum):
     KEY_EVENT = (Tier.PRIVILEGED, "Keycode press and release")
     TEXT_ENTRY = (
         Tier.PRIVILEGED,
-        "Typing characters; needs a backend-controlled keymap, which raw uinput lacks",
+        "Injecting text; whether the characters arrive as asked depends on the "
+        "backend and the session's layout -- ask Session.keymap_safe, False on uinput",
     )
     INPUT_SYNC = (
         Tier.PRIVILEGED,

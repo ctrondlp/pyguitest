@@ -80,6 +80,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "require",
             "require_version",
             "capabilities",
+            "keymap_safe",
             "click_via",
             "report",
             "close",
