@@ -237,9 +237,16 @@ def _evaluate(
     if literal is not None:
         return literal
     if isinstance(node, ast.Name):
-        for source in (consts, scope):
+        # Local bindings shadow module constants, exactly as they do at
+        # runtime: a body that rebinds `_COMMON` means its own value, and
+        # reading the module's would report a set the function never returns.
+        for source in (scope, consts):
             if node.id in source:
                 return dict(source[node.id])
+        # An import, or a constant built in a shape `_module_constants` does
+        # not resolve. Returning empty here would silently drop every claim in
+        # the return *and* leave no diagnostic, so both guards would pass.
+        decl.cannot_read(node, f"unresolved name {node.id}")
         return {}
     if isinstance(node, ast.Call):
         name = _called_name(node)
@@ -352,7 +359,12 @@ def _statement(
         target = statement.targets[0]
         if isinstance(target, ast.Name):
             value = _evaluate(statement.value, consts, decl, scope)
-            scope[target.id] = dict.fromkeys(value, True) if conditional else value
+            if conditional:
+                # The assignment may not run, so whatever was bound before
+                # survives on the path that skips it: `caps = {X}` then
+                # `if flag: caps = set()` still returns X when flag is false.
+                value = alternatives(scope.get(target.id, {}), value)
+            scope[target.id] = value
     elif isinstance(statement, ast.AugAssign) and isinstance(
         statement.target, ast.Name
     ):
@@ -390,8 +402,16 @@ def _augmented(
     current = scope.setdefault(name, {})
     if isinstance(statement.op, ast.Sub):
         scope[name] = without(current, changed, decl)
-    else:
+    elif isinstance(statement.op, ast.BitOr):
         scope[name] = union(current, changed)
+    elif isinstance(statement.op, ast.BitAnd):
+        # `&=` drops whatever is not on both sides. Treating it as a union --
+        # which every operator but `-=` used to get -- keeps claims the
+        # function does not return.
+        narrowed = {c: current[c] or changed[c] for c in set(current) & set(changed)}
+        scope[name] = alternatives(current, narrowed) if conditional else narrowed
+    else:
+        decl.cannot_read(statement, f"AugAssign {type(statement.op).__name__}")
 
 
 def _mutation(

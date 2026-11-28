@@ -272,12 +272,74 @@ class TestTheShapesTheAnalysisMustGetRight(unittest.TestCase):
     silent. Every case below was wrong in the first version of the analysis.
     """
 
-    def classify(self, body):
+    def classify(self, body, prelude=()):
         source = (
-            "class Snippet:\n    @property\n    def capabilities(self):\n"
+            "".join(f"{line}\n" for line in prelude)
+            + "class Snippet:\n    @property\n    def capabilities(self):\n"
             + "".join(f"        {line}\n" for line in body)
         )
         return load_audit().analyse_source(source)
+
+    def test_a_local_binding_shadows_a_module_constant(self):
+        # As it does at runtime. Reading the module's value would report a set
+        # the function never returns.
+        decl = self.classify(
+            [
+                "CAPS = {Capability.TEXT_ENTRY}",
+                "return CapabilitySet(CAPS)",
+            ],
+            prelude=["CAPS = {Capability.KEY_EVENT}"],
+        )
+        self.assertIn("TEXT_ENTRY", decl.unconditional)
+        self.assertNotIn("KEY_EVENT", decl.caps)
+
+    def test_a_module_constant_is_still_resolved_when_not_shadowed(self):
+        decl = self.classify(
+            ["return CapabilitySet(CAPS)"],
+            prelude=["CAPS = {Capability.KEY_EVENT}"],
+        )
+        self.assertIn("KEY_EVENT", decl.unconditional)
+        self.assertFalse(decl.unmodelled)
+
+    def test_an_unresolved_name_is_reported_not_emptied(self):
+        # An import, or a constant shape `_module_constants` cannot read.
+        # Silently returning empty would leave both guards passing.
+        decl = self.classify(["return CapabilitySet(IMPORTED_FROM_ELSEWHERE)"])
+        self.assertEqual(decl.caps, {})
+        self.assertTrue(decl.unmodelled)
+
+    def test_a_conditional_assignment_keeps_the_path_that_skips_it(self):
+        decl = self.classify(
+            [
+                "caps = {Capability.TEXT_ENTRY}",
+                "if self.flag:",
+                "    caps = set()",
+                "return CapabilitySet(caps)",
+            ]
+        )
+        # Present when the branch does not run, so conditional, not absent.
+        self.assertIn("TEXT_ENTRY", decl.probed)
+
+    def test_an_intersecting_augmented_assignment_narrows(self):
+        decl = self.classify(
+            [
+                "caps = {Capability.TEXT_ENTRY, Capability.KEY_EVENT}",
+                "caps &= {Capability.KEY_EVENT}",
+                "return CapabilitySet(caps)",
+            ]
+        )
+        self.assertIn("KEY_EVENT", decl.unconditional)
+        self.assertNotIn("TEXT_ENTRY", decl.caps)
+
+    def test_an_unsupported_augmented_operator_is_reported(self):
+        decl = self.classify(
+            [
+                "caps = {Capability.TEXT_ENTRY}",
+                "caps ^= {Capability.KEY_EVENT}",
+                "return CapabilitySet(caps)",
+            ]
+        )
+        self.assertTrue(decl.unmodelled)
 
     def test_a_call_it_cannot_resolve_is_reported_not_emptied(self):
         # Returning an empty set here would drop every capability the helper

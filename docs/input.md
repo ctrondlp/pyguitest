@@ -171,10 +171,12 @@ any suite that asserts on typed content.
 `supports(Capability.TEXT_ENTRY)` answers whether this session can type at
 all, which on these routes is genuinely yes. It cannot answer whether what
 arrives is what you wrote, and that is two separate limits: the layout above
-applies to ASCII as much as anything else, and non-ASCII has no key position
-at all, so `type_text("café")` raises outright. `keymap_safe` is the read for
-that fork, and False is a fact to branch on rather than a defect to route
-around:
+applies to ASCII as much as anything else, and characters outside ASCII have
+no key position at all — in-process `uinput` raises for those, while
+`ydotool` passes the string to the tool, which inspects nothing and reports
+success, so they are dropped or mistyped with no error. Do not rely on an
+exception to catch this. `keymap_safe` is the read for that fork, and False
+is a fact to branch on rather than a defect to route around:
 
 ```python
 if not gui.keymap_safe:

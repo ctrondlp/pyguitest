@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.30.1"
+__version__ = "0.31.0"
 
 __all__ = [
     "connect",
@@ -1364,8 +1364,11 @@ class Session:
           *position*, so the character it produces is whatever the active
           layout puts there: on AZERTY or Dvorak `type_text("Hello")` arrives
           as something else, with no error.
-        - **Non-ASCII has no position at all**, so `type_text("café")` raises
-          rather than typing the wrong thing.
+        - **Characters outside ASCII have no position at all.** In-process
+          `uinput` raises for them rather than typing the wrong thing; the
+          `ydotool` route hands the whole string to the tool, which inspects
+          nothing and reports success, so they are dropped or mistyped
+          silently. Do not write a suite that relies on an exception here.
 
         Neither is a defect to route around; both are facts to branch on, the
         same way `supports()` is read:

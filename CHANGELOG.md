@@ -7,7 +7,7 @@ All notable changes to pyguitest are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.30.1] — 2026-11-28
+## [0.31.0] — 2026-11-28
 
 A capability-truthfulness pass: for each capability on each backend, is it
 detected at runtime or asserted from platform identity? Two of the answers
@@ -7870,8 +7870,8 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
-[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.30.1...HEAD
-[0.30.1]: https://github.com/ctrondlp/pyguitest/compare/v0.30.0...v0.30.1
+[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/ctrondlp/pyguitest/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/ctrondlp/pyguitest/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/ctrondlp/pyguitest/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/ctrondlp/pyguitest/compare/v0.27.0...v0.28.0
