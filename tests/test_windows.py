@@ -554,6 +554,31 @@ class TestNiri(unittest.TestCase):
             ["Firefox", "Offscreen", "vim"],
         )
 
+    def test_the_hit_test_resolves_a_tie_the_same_way_the_list_does(self):
+        # Same split as COSMIC's: window_at() takes the last window covering
+        # the point and draws its candidates from _windows_with_geometry(),
+        # which is a separate override from windows(). "vim" is focused and
+        # first in niri's own order, so an unsorted hit-test would answer
+        # with the other window.
+        overlapping = []
+        for record in NIRI_WINDOWS[:2]:
+            overlapping.append(
+                dict(
+                    record,
+                    workspace_id=1,
+                    layout=dict(
+                        record["layout"],
+                        tile_pos_in_workspace_view=[0.0, 0.0],
+                        window_offset_in_tile=[0.0, 0.0],
+                        window_size=[960, 1080],
+                    ),
+                )
+            )
+        self.transport._windows = overlapping
+
+        self.assertEqual([w.title for w in self.gui.windows()], ["Firefox", "vim"])
+        self.assertEqual(self.gui.window_at(10, 10).title, "vim")
+
     def test_with_nothing_focused_the_order_is_left_as_niri_gave_it(self):
         # The documented residual: no focus means no better answer than the
         # order the compositor supplied, and inventing one would be worse.

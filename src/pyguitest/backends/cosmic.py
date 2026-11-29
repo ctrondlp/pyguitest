@@ -1090,13 +1090,29 @@ class CosmicBackend(_WindowBackend):
         """
         self.require(Capability.WINDOW_LIST)
         self._refresh()
+        return [self._window(handle, toplevel) for handle, toplevel in self._live()]
+
+    def _live(self) -> list[tuple[int, _Toplevel]]:
+        """The open toplevels, activated last. Assumes a fresh `_refresh()`.
+
+        Shared by `windows()` and `_windows_with_geometry()` because the order
+        is part of the contract and two copies of it drift: `window_at()`
+        resolves a tie by taking the *last* covering window, so a hit-test
+        reading an unordered list would answer with a different window than
+        `find_window()` for the same two overlapping toplevels. That is
+        exactly what happened when only `windows()` was sorted.
+
+        The sort is stable, so the activated toplevel moves to the end and
+        everything else keeps the order it was announced in -- see
+        `windows()` for why that is as much as COSMIC's protocols allow.
+        """
         live = [
             (handle, toplevel)
             for handle, toplevel in self._conn._toplevels.items()
             if not toplevel.closed
         ]
         live.sort(key=lambda pair: _STATE_ACTIVATED in pair[1].states)
-        return [self._window(handle, toplevel) for handle, toplevel in live]
+        return live
 
     def active_window(self) -> Window | None:
         """The activated window, or None."""
@@ -1128,12 +1144,16 @@ class CosmicBackend(_WindowBackend):
         return _STATE_MINIMIZED not in self._toplevel(window).states
 
     def _windows_with_geometry(self) -> list[tuple[Window, tuple[int, int, int, int]]]:
-        """One refresh serves both the window list and every rectangle."""
+        """One refresh serves both the window list and every rectangle.
+
+        In `windows()`' order, activated last, because `window_at()` resolves
+        two overlapping windows by taking the last one that covers the point.
+        """
         self._refresh()
         return [
             (self._window(handle, toplevel), toplevel.geometry)
-            for handle, toplevel in self._conn._toplevels.items()
-            if not toplevel.closed and toplevel.geometry is not None
+            for handle, toplevel in self._live()
+            if toplevel.geometry is not None
         ]
 
     def activate_window(self, window: Window) -> None:

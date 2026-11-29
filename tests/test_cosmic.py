@@ -869,6 +869,26 @@ class TestWaitForWindow(unittest.TestCase):
         gui = pyguitest.Session(composite, pyguitest.detect())
         self.assertEqual(gui.find_window("Untitled Document").handle, 5)
 
+    def test_the_hit_test_resolves_a_tie_the_same_way_the_list_does(self):
+        # window_at() takes the *last* window covering the point, so it reads
+        # the same order find_window() does -- and it gets its candidates
+        # from _windows_with_geometry(), a separate override. Sorting only
+        # windows() left the two disagreeing: the list named the activated
+        # window and the hit-test named whichever was announced last.
+        toplevels = {}
+        for handle, activated in ((5, True), (6, False)):
+            toplevels[handle] = mock.Mock(
+                title="Overlapping",
+                app_id="org.editor",
+                closed=False,
+                states={_STATE_ACTIVATED} if activated else set(),
+                geometry=(0, 0, 400, 300),
+            )
+        backend = CosmicBackend(mock.Mock(_events=[], _toplevels=toplevels))
+
+        self.assertEqual([w.handle for w in backend.windows()], [6, 5])
+        self.assertEqual(backend.window_at(10, 10).handle, 5)
+
     def test_the_activated_window_wins_the_tie_whatever_order_it_arrived_in(self):
         # COSMIC publishes no stacking order, so the list is creation order
         # and the newest same-titled window used to win by accident. The

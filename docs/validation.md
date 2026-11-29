@@ -6552,3 +6552,65 @@ What stays slightly dearer is `gui.supports()` -- the composite's own
 more than once per call. That is a cold path `_delegate` does not take, which
 is why `pointer_position()` comes back to parity while `supports()` does not,
 and it is left rather than contorted.
+
+## What the pull request's own review caught (2026-11-29)
+
+Five findings on PR #86, all on code this round added. Four were real and are
+fixed; one was real in substance with a proposed remedy that would have been
+worse than the problem.
+
+**The hit-test resolved a tie the opposite way from the list.** The
+activated-last ordering went into `windows()`, and `window_at()` takes its
+candidates from `_windows_with_geometry()` -- a separate override on both
+`cosmic` and `niri`, left unsorted. Since `window_at()` takes the *last*
+window covering the point, two overlapping same-titled windows had the list
+naming the activated one and the hit-test naming whichever the compositor
+announced last. Both backends now take the order from one helper, so the two
+cannot drift again, and each has a hit-test case with overlapping rectangles
+where the activated window is *not* last in the source order -- which the
+single-window hit-tests that were there could never have caught.
+
+**Every control path that sends a no-reply request reported success for a
+window that was gone.** `ConfigureWindow`, `ChangeProperty`, `UnmapWindow`
+and `SetInputFocus` expect no reply, so python-xlib cannot raise at the call
+site; the server's error arrives later and the default handler prints it.
+Reproduced on a private Xvfb against a window destroyed a moment earlier:
+
+```
+lower_window               -> returned with no error
+set_window_title           -> returned with no error
+minimize_window            -> returned with no error
+activate_window            -> returned with no error
+```
+
+-- each with `X protocol error: <class 'Xlib.error.BadWindow'>` on stderr.
+With a per-request handler passed and a flush before returning, the same four
+on the same Xvfb now answer
+`WindowNotFound: window is gone: <class 'Xlib.error.BadWindow'>`. The test
+double was the reason this looked covered: it accepted an `onerror` argument
+and ignored it, so no error ever arrived. It now delivers one when a test
+asks for it, and four assertions fail without the fix.
+
+**And one where the review was right about the hazard and wrong about the
+cure.** The suggestion was that where the issuer cannot list windows, a window
+should be resolved by its shared KWin UUID and never substituted by title.
+That assumes the two members share a handle namespace, which is true on KDE
+and false in the case the method exists for: an events-only issuer on COSMIC
+hands out `zcosmic` ids that `x11` can never match, and requiring handle
+equality there disables the translation entirely -- four existing tests, among
+them the live-found geometry case this file records, fail against that rule.
+What was adopted instead is the half that is sound everywhere: a candidate
+carrying the same handle is now preferred over any name match, so where the
+namespaces *are* shared the window is found by identity even against a
+same-titled twin. The residual is documented at the call site rather than
+closed: where the members share a namespace, a window closing between the
+event and the call can still be replaced by the one other window sharing its
+title and app_id, and `_ambiguous_at_source` closes that for every issuer that
+can answer.
+
+**The fifth was a flake in a test this round wrote**, not in the code: the
+cache-reuse test read `capabilities` five times against the real clock, so a
+scheduling delay longer than the cache window would have refreshed the
+property legitimately and failed the single-read assertion. The clock is
+frozen for that test now; the expiry test moves `_advertised_at` back instead
+and needs no patch.

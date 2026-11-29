@@ -827,6 +827,18 @@ class X11Backend(GUIBackend):
     def _controlling(self, handle):
         """Type a control call's failure the way the read paths already do.
 
+        Yields an error handler the caller passes as `onerror=` to every
+        request it makes, because catching an exception is not enough on
+        these paths. `ConfigureWindow`, `ChangeProperty`, `UnmapWindow` and
+        `SetInputFocus` expect no reply, so python-xlib cannot raise at the
+        call site: the server's `BadWindow` arrives later and the default
+        handler *prints* it. Measured on a private Xvfb against a window
+        destroyed a moment earlier -- `lower_window`, `set_window_title`,
+        `minimize_window` and `activate_window` each returned with no error
+        while "X protocol error: BadWindow" went to stderr, which is the
+        silent success this whole release is about. With a handler passed per
+        request and a sync to flush them, the error reaches the caller.
+
         `_unreadable` covered every path that *reads* a window -- geometry,
         viewability, maximized state, capture -- and none of the ones that
         act on it. So the same foreign handle raised a typed `WindowNotFound`
@@ -843,10 +855,18 @@ class X11Backend(GUIBackend):
         was, so a destroyed window still reads "window is gone" and only a
         handle from another namespace gets the longer answer.
         """
+        collected = []
         try:
-            yield
+            yield lambda error, request=None: collected.append(error)
         except Exception as exc:
             raise self._unreadable(handle, exc) from exc
+        # Flush, so an error for a request already sent is delivered before
+        # this returns. The methods below used to sync after the block for
+        # the same round trip, so this costs nothing extra.
+        with contextlib.suppress(Exception):
+            self._display.sync()
+        if collected:
+            raise self._unreadable(handle, collected[0])
 
     def _advertises(self, *messages):
         """Whether the running manager lists every one of `messages`.
@@ -1124,7 +1144,7 @@ class X11Backend(GUIBackend):
         # there -- ahead of any Xlib call, and reported as "window is gone"
         # rather than for what it is. `get_geometry` is the probe that names
         # it correctly, so it has to come first. See `_controlling`.
-        with self._controlling(handle):
+        with self._controlling(handle) as onerror:
             root = handle.get_geometry().root
             message = self._xevent.ClientMessage(
                 window=handle, client_type=atom, data=(32, [flags] + values)
@@ -1133,8 +1153,8 @@ class X11Backend(GUIBackend):
                 message,
                 event_mask=self._X.SubstructureRedirectMask
                 | self._X.SubstructureNotifyMask,
+                onerror=onerror,
             )
-        self._sync()
 
     def move_window(self, window, x, y):
         """Move a window's top-left corner to (x, y), in screen coordinates.
@@ -1159,37 +1179,35 @@ class X11Backend(GUIBackend):
         """Raise a window and give it input focus."""
         self.require(Capability.WINDOW_ACTIVATE)
         handle = self._handle(window)
-        with self._controlling(handle):
-            handle.configure(stack_mode=self._X.Above)
-            handle.set_input_focus(self._X.RevertToParent, self._X.CurrentTime)
-        self._sync()
+        with self._controlling(handle) as onerror:
+            handle.configure(stack_mode=self._X.Above, onerror=onerror)
+            handle.set_input_focus(
+                self._X.RevertToParent, self._X.CurrentTime, onerror=onerror
+            )
 
     def lower_window(self, window):
         """Replaces LowerWindow -- no foreign-toplevel protocol offers this."""
         self.require(Capability.WINDOW_LOWER)
         handle = self._handle(window)
-        with self._controlling(handle):
-            handle.configure(stack_mode=self._X.Below)
-        self._sync()
+        with self._controlling(handle) as onerror:
+            handle.configure(stack_mode=self._X.Below, onerror=onerror)
 
     def set_window_title(self, window, title):
         """Replaces SetWindowName. Impersonation is possible under X11."""
         self.require(Capability.WINDOW_TITLE_SET)
         handle = self._handle(window)
-        with self._controlling(handle):
-            handle.set_wm_name(title)
-        self._sync()
+        with self._controlling(handle) as onerror:
+            handle.set_wm_name(title, onerror=onerror)
 
     def minimize_window(self, window, minimized=True):
         """Unmap a window, or map it again when `minimized` is False."""
         self.require(Capability.WINDOW_MINIMIZE)
         handle = self._handle(window)
-        with self._controlling(handle):
+        with self._controlling(handle) as onerror:
             if minimized:
-                handle.unmap()
+                handle.unmap(onerror=onerror)
             else:
-                handle.map()
-        self._sync()
+                handle.map(onerror=onerror)
 
     def maximize_window(self, window, maximized=True):
         """Maximize or restore a window, via `_NET_WM_STATE`.
@@ -1214,7 +1232,7 @@ class X11Backend(GUIBackend):
         action = 1 if maximized else 0
         vert = self._display.intern_atom("_NET_WM_STATE_MAXIMIZED_VERT")
         horz = self._display.intern_atom("_NET_WM_STATE_MAXIMIZED_HORZ")
-        with self._controlling(handle):
+        with self._controlling(handle) as onerror:
             root = handle.get_geometry().root
             message = self._xevent.ClientMessage(
                 window=handle,
@@ -1225,8 +1243,8 @@ class X11Backend(GUIBackend):
                 message,
                 event_mask=self._X.SubstructureRedirectMask
                 | self._X.SubstructureNotifyMask,
+                onerror=onerror,
             )
-        self._sync()
 
     def is_window_maximized(self, window):
         """Whether both maximized atoms are in the window's `_NET_WM_STATE`.
@@ -1269,7 +1287,7 @@ class X11Backend(GUIBackend):
         self.require(Capability.WINDOW_CLOSE)
         handle = self._handle(window)
         atom = self._display.intern_atom("_NET_CLOSE_WINDOW")
-        with self._controlling(handle):
+        with self._controlling(handle) as onerror:
             root = handle.get_geometry().root
             message = self._xevent.ClientMessage(
                 window=handle,
@@ -1280,8 +1298,8 @@ class X11Backend(GUIBackend):
                 message,
                 event_mask=self._X.SubstructureRedirectMask
                 | self._X.SubstructureNotifyMask,
+                onerror=onerror,
             )
-        self._sync()
 
     def _font_cursor(self, shape):
         """Build a cursor from the standard "cursor" font, cached by shape.

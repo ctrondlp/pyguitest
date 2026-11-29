@@ -124,6 +124,28 @@ these two measurements called for.
   `Session.windows()` and both backends now say so rather than promising an
   order they cannot keep.
 
+- **`window_at()` resolved a tie the opposite way from `windows()` on COSMIC
+  and niri.** The ordering above went into `windows()`, and hit-testing takes
+  its candidates from `_windows_with_geometry()` — a separate override on both
+  backends, left unsorted. `window_at()` takes the *last* window covering the
+  point, so for two overlapping same-titled windows the list named the
+  activated one and the hit-test named whichever the compositor happened to
+  announce last. Both backends now order the two from one helper, so the pair
+  cannot drift again.
+
+- **X11 reported success for a window that was gone, on every control path
+  that sends a request expecting no reply.** `ConfigureWindow`,
+  `ChangeProperty`, `UnmapWindow` and `SetInputFocus` get no reply, so
+  python-xlib cannot raise at the call site: the server's `BadWindow` arrives
+  afterwards and the default handler prints it. Measured on a private Xvfb
+  against a window destroyed a moment earlier — `lower_window`,
+  `set_window_title`, `minimize_window` and `activate_window` each returned
+  with no error while "X protocol error: BadWindow" went to stderr. Each
+  request now carries a per-request error handler and `_controlling` flushes
+  and raises what it collected, so all four answer `WindowNotFound` naming
+  the window as gone. `move_window` was already covered, reading
+  `get_geometry()` first, which does have a reply.
+
 - **X11 raised a bare `AttributeError` for a foreign window handle on every
   path that *acts* on a window, where the paths that *read* one raised
   `WindowNotFound`.** `_unreadable` — which tells a destroyed window ("window
@@ -158,8 +180,12 @@ these two measurements called for.
   one `find_window` returns. The issuer is now asked how many windows it sees
   with that identity, and anything but one withdraws the substitution; a
   member that cannot list windows (`kwinevents`) leaves the question open and
-  keeps the previous behaviour, which is sound there because it and `kdotool`
-  speak the same KWin UUIDs.
+  keeps the previous behaviour. A candidate carrying the *same handle* is now
+  preferred over any name match, which is what makes that sound: where two
+  members share a handle namespace — KWin's UUIDs across `kwinevents` and
+  `kdotool` — the window the caller named is found by being itself, even
+  where another window shares its title and a name match would have been
+  declined as ambiguous.
 
   Counting is not enough on its own, because a handle outlives the window it
   names: close the compositor's window and leave a same-titled Xwayland one

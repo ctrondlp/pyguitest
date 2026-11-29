@@ -457,22 +457,52 @@ class CompositeBackend(GUIBackend):
         """
         if window.backend is member:
             return window
-        if Capability.WINDOW_LIST not in member.capabilities or not self._implements(
-            member, "windows"
-        ):
+        if not self._can_list(member):
             return window
         try:
             candidates = member.windows()
         except PyGUITestError:
             return window
+        # The handle first, because it is the only evidence here that is an
+        # identity rather than a resemblance. Two members can share a handle
+        # namespace -- on KDE `kwinevents` and `kdotool` both speak KWin
+        # UUIDs -- and where they do, the window the caller named is found by
+        # being itself, even when another window shares its title and a name
+        # match would have been ambiguous and declined.
+        for candidate in candidates:
+            if candidate.handle == window.handle:
+                return candidate
         matches = [
             candidate
             for candidate in candidates
             if candidate.title == window.title and candidate.app_id == window.app_id
         ]
-        if len(matches) != 1 or self._ambiguous_at_source(window):
+        if len(matches) != 1:
             return window
+        if self._can_list(self._issuer(window)):
+            return window if self._ambiguous_at_source(window) else matches[0]
+        # An events-only issuer cannot be asked which window it meant, so a
+        # name match is all that is left and it stands -- a deliberate limit
+        # rather than an oversight. That issuer's handles are often from
+        # *another* namespace, which is the case this method exists for
+        # (COSMIC's zcosmic ids reaching x11), and there no handle can ever
+        # match. "Closed, same namespace" and "live, different namespace" both
+        # present as no handle match, so refusing would disable the
+        # translation to close a narrower hazard than it opened. The residual,
+        # stated plainly: where the members do share a namespace, a window
+        # that closes between the event and the call can be replaced by the
+        # one other window sharing its title and app_id.
+        # `_ambiguous_at_source` closes that wherever the issuer can answer,
+        # which is every member except this one.
         return matches[0]
+
+    def _can_list(self, member):
+        """Whether `member` can be asked for its own windows."""
+        return (
+            member is not None
+            and Capability.WINDOW_LIST in member.capabilities
+            and self._implements(member, "windows")
+        )
 
     def _ambiguous_at_source(self, window):
         """Whether the issuer sees more than one window answering to `window`.
@@ -497,11 +527,7 @@ class CompositeBackend(GUIBackend):
         begin with.
         """
         issuer = self._issuer(window)
-        if (
-            issuer is None
-            or Capability.WINDOW_LIST not in issuer.capabilities
-            or not self._implements(issuer, "windows")
-        ):
+        if not self._can_list(issuer):
             return False
         try:
             mine = issuer.windows()

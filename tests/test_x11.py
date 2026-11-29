@@ -21,7 +21,27 @@ from pyguitest.errors import (
 )
 
 
-class _FakeRoot:
+class _AsyncErrors:
+    """Delivers a scheduled X error the way a server does: after the fact.
+
+    The requests the control paths send -- ConfigureWindow, ChangeProperty,
+    UnmapWindow, SetInputFocus, SendEvent -- expect no reply, so a real
+    server's `BadWindow` arrives later and python-xlib hands it to the
+    per-request `onerror` handler, or prints it where there is none. A double
+    that merely accepted the argument and ignored it would report these paths
+    covered while no error ever arrived, which is how they came to report
+    success on a window that had been destroyed. Setting `async_error` is how
+    a test arranges the real thing.
+    """
+
+    async_error = None
+
+    def _maybe_async_error(self, onerror):
+        if self.async_error is not None and onerror is not None:
+            onerror(self.async_error, None)
+
+
+class _FakeRoot(_AsyncErrors):
     """Stands in for the root window's identity.
 
     Also carries send_event, so _NET_MOVERESIZE_WINDOW's ClientMessage can be
@@ -36,7 +56,8 @@ class _FakeRoot:
     def __init__(self):
         self.sent_events = []
 
-    def send_event(self, event, event_mask=0):
+    def send_event(self, event, event_mask=0, onerror=None):
+        self._maybe_async_error(onerror)
         self.sent_events.append((event, event_mask))
 
     def translate_coords(self, src, x, y):
@@ -91,7 +112,7 @@ class FakeClientMessage:
         self.data = data
 
 
-class FakeWindow:
+class FakeWindow(_AsyncErrors):
     def __init__(
         self,
         name="",
@@ -155,7 +176,8 @@ class FakeWindow:
     def get_wm_class(self):
         return self._wm_class
 
-    def set_wm_name(self, name):
+    def set_wm_name(self, name, onerror=None):
+        self._maybe_async_error(onerror)
         self._name = name
 
     def get_geometry(self):
@@ -176,10 +198,12 @@ class FakeWindow:
         rx, ry = self._root_pos
         return types.SimpleNamespace(x=sx + x - rx, y=sy + y - ry)
 
-    def configure(self, **kw):
+    def configure(self, onerror=None, **kw):
+        self._maybe_async_error(onerror)
         self.configured.update(kw)
 
-    def set_input_focus(self, revert, time):
+    def set_input_focus(self, revert, time, onerror=None):
+        self._maybe_async_error(onerror)
         self.focused = True
 
     def query_pointer(self):
@@ -229,10 +253,12 @@ class FakeWindow:
     def xtest_compare_cursor(self, cursor):
         return cursor == ("cursorfont", 68)  # XC_LEFT_PTR
 
-    def unmap(self):
+    def unmap(self, onerror=None):
+        self._maybe_async_error(onerror)
         self.mapped = False
 
-    def map(self):
+    def map(self, onerror=None):
+        self._maybe_async_error(onerror)
         self.mapped = True
 
     def get_attributes(self):
@@ -1115,6 +1141,33 @@ class TestAForeignHandleOnAControlPath(X11TestCase):
     def test_minimize_window_refuses_it(self):
         self._assert_typed(self.gui.minimize_window)
 
+    def test_a_no_reply_request_reports_the_error_the_server_sent_later(self):
+        # The requests these paths send expect no reply, so python-xlib
+        # cannot raise at the call site: the server's BadWindow arrives
+        # afterwards and the default handler prints it. Measured on a private
+        # Xvfb against a window destroyed a moment earlier, every one of
+        # these returned with no error while "X protocol error: BadWindow"
+        # went to stderr -- a success reported for a window that was gone.
+        class Gone(Exception):
+            """Stands in for Xlib.error.BadWindow, which is also an Exception."""
+
+            def __str__(self):
+                return "BadWindow"
+
+        for label, call in (
+            ("lower_window", lambda w: self.gui.lower_window(w)),
+            ("set_window_title", lambda w: self.gui.set_window_title(w, "gone")),
+            ("minimize_window", lambda w: self.gui.minimize_window(w)),
+            ("activate_window", lambda w: self.gui.activate_window(w)),
+        ):
+            with self.subTest(call=label):
+                window = self.gui.windows()[0].handle
+                window.async_error = Gone()
+                with self.assertRaises(WindowNotFound) as caught:
+                    call(window)
+                self.assertIn("window is gone", str(caught.exception))
+                window.async_error = None
+
     def test_a_destroyed_window_still_reads_as_gone_not_as_foreign(self):
         # The control condition: `_controlling` wraps `Exception` rather than
         # `AttributeError` precisely because `_unreadable` is what tells the
@@ -1867,8 +1920,14 @@ class TestCapture(X11TestCase):
             return original(atom, kind)
 
         root.get_full_property = counting
-        for _ in range(5):
-            self.gui.capabilities
+        # The clock is frozen rather than trusted: against the real one, a
+        # scheduling delay between the first read and the last would expire
+        # the window and refresh legitimately, failing this on timing rather
+        # than on behaviour. The expiry test below moves `_advertised_at`
+        # back instead, so it needs no patch.
+        with mock.patch("pyguitest.backends.x11.time.monotonic", return_value=1000.0):
+            for _ in range(5):
+                self.gui.capabilities
         self.assertEqual(len(reads), 1, "one read should serve the whole second")
 
     def test_a_replaced_manager_is_picked_up_after_the_window(self):

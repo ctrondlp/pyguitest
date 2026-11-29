@@ -1545,6 +1545,21 @@ class TestNormalizeWindowAcrossEventsAndPlacement(unittest.TestCase):
         # The survivor itself still translates: it is live and unique.
         self.assertIs(composite._rehomed(survivor, placement).backend, placement)
 
+    def test_a_shared_handle_is_preferred_over_a_title_match(self):
+        # On KDE `kwinevents` and `kdotool` speak the same KWin UUIDs, so the
+        # window the caller named can be found by identity rather than by
+        # name -- which matters when another window shares its title, since
+        # the title match alone would be ambiguous and declined.
+        events = self.EventsOnly([])
+        placement = self.PlacementOnly([])
+        from_events = Window(handle="{uuid-1}", backend=events, title="Doc")
+        same_handle = Window(handle="{uuid-1}", backend=placement, title="Doc")
+        twin = Window(handle="{uuid-2}", backend=placement, title="Doc")
+        placement._found = [twin, same_handle]
+        composite = CompositeBackend([events, placement])
+
+        self.assertIs(composite._rehomed(from_events, placement), same_handle)
+
     def test_an_issuer_that_cannot_list_leaves_the_historic_behaviour(self):
         # `kwinevents` serves WINDOW_EVENTS and nothing else, so it cannot be
         # asked -- and on KDE it speaks the same KWin UUIDs `kdotool` does,
