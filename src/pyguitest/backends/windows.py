@@ -757,9 +757,22 @@ class NiriBackend(_WindowBackend):
         )
 
     def windows(self):
-        """Every open window."""
+        """Every open window, the focused one last.
+
+        The same order `CosmicBackend.windows()` documents at length, for the
+        same reason and with the same limit: `Session.windows()` promises
+        bottom-to-top and the tie-break in `find_window()`/`window_at()`
+        reads only the last entry, while niri's IPC publishes no stacking
+        order -- its window list comes back by window id. It does publish
+        `is_focused`, so the focused window is moved to the end and the rest
+        keep the order niri gave; the sort is stable, so that is the only
+        change. With nothing focused the order is id order, and a tie between
+        two same-titled windows is resolved by neither stacking nor focus.
+        """
         self.require(Capability.WINDOW_LIST)
-        return [self._window(r) for r in self.transport.windows()]
+        records = list(self.transport.windows())
+        records.sort(key=lambda record: bool(record.get("is_focused")))
+        return [self._window(r) for r in records]
 
     def _output_origins(self):
         """Workspace id -> the (x, y) origin of the output holding it.

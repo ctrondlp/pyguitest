@@ -153,6 +153,38 @@ _NEEDS_WINDOW_MANAGER = frozenset(
     }
 )
 
+# And the message each of those four is actually carried out by, which the
+# manager has to *advertise* for the claim to be true. "Is there a manager"
+# and "does that manager honour this message" are different questions, and on
+# a Wayland session's Xwayland they get different answers: measured live,
+# COSMIC's `Smithay X WM` and niri's `xwayland-satellite` both own
+# `_NET_SUPPORTING_WM_CHECK` -- so the handshake below passes -- while
+# `_NET_SUPPORTED` lists neither `_NET_MOVERESIZE_WINDOW` nor
+# `_NET_CLOSE_WINDOW`. A move there returned success and moved nothing, with
+# the window plainly on screen; a raw `configure` was ignored too, so it is
+# the session's answer rather than a message-format mistake. Mutter/Muffin on
+# a real X11 session advertises all three among its 84 hints.
+#
+# EWMH requires a compliant manager to list every hint it supports here, so
+# reading it is the spec's own answer rather than a heuristic.
+_MOVERESIZE_MESSAGE = "_NET_MOVERESIZE_WINDOW"
+"""What WINDOW_PLACEMENT and WINDOW_RESIZE are both carried out by."""
+
+_MAXIMIZE_MESSAGES = (
+    "_NET_WM_STATE",
+    "_NET_WM_STATE_MAXIMIZED_VERT",
+    "_NET_WM_STATE_MAXIMIZED_HORZ",
+)
+"""WINDOW_MAXIMIZE's, all three: the mechanism and the two states it sets.
+
+`_NET_WM_STATE` alone says the manager has a state mechanism, not that
+maximize is among its states -- and that is the distinction both Xwayland
+shims measured here land on, each advertising the first while being asked for
+the other two."""
+
+_CLOSE_MESSAGE = "_NET_CLOSE_WINDOW"
+"""WINDOW_CLOSE's."""
+
 
 class X11Backend(GUIBackend):
     """Window control and input over the X protocol."""
@@ -170,6 +202,14 @@ class X11Backend(GUIBackend):
         self.environment = environment
         self._cursor_font = None
         self._cursors = {}
+        # `_advertises`' two caches. The atom numbers are fixed for the life
+        # of this connection; the advertised set is re-read on a timer, and
+        # `_advertised_at` of None is "never read" -- distinct from an
+        # `_advertised` of None, which is the manager having no readable
+        # `_NET_SUPPORTED` at all.
+        self._wm_atoms: dict[str, int] | None = None
+        self._advertised: set[int] | None = None
+        self._advertised_at: float | None = None
         try:
             self._display = self._display_mod.Display(display_name)
         except Exception as exc:
@@ -305,6 +345,21 @@ class X11Backend(GUIBackend):
             capabilities.discard(Capability.SCREEN_CAPTURE)
         if not self._has_window_manager:
             capabilities -= _NEEDS_WINDOW_MANAGER
+        else:
+            # A manager that is running still has to advertise the message
+            # each of these sends -- see `_advertises`. Written as conditional
+            # discards, one per message, rather than as a set subtraction a
+            # helper computes: `scripts/capability-audit.py` reads a
+            # conditional removal and classifies the claim as probed, where an
+            # assignment from a call it cannot resolve is a shape it refuses
+            # to guess at -- and says so, which is the guard working.
+            if not self._advertises(_MOVERESIZE_MESSAGE):
+                capabilities.discard(Capability.WINDOW_PLACEMENT)
+                capabilities.discard(Capability.WINDOW_RESIZE)
+            if not self._advertises(*_MAXIMIZE_MESSAGES):
+                capabilities.discard(Capability.WINDOW_MAXIMIZE)
+            if not self._advertises(_CLOSE_MESSAGE):
+                capabilities.discard(Capability.WINDOW_CLOSE)
         return CapabilitySet(capabilities)
 
     # -- screens -----------------------------------------------------------
@@ -768,6 +823,122 @@ class X11Backend(GUIBackend):
             )
         return WindowNotFound(f"window is gone: {exc}")
 
+    @contextlib.contextmanager
+    def _controlling(self, handle):
+        """Type a control call's failure the way the read paths already do.
+
+        `_unreadable` covered every path that *reads* a window -- geometry,
+        viewability, maximized state, capture -- and none of the ones that
+        act on it. So the same foreign handle raised a typed `WindowNotFound`
+        from `geometry()` and a bare `AttributeError` from `move_window()`,
+        which no caller catching `PyGUITestError` can see coming. The
+        asymmetry was invisible while a composite only ever handed this
+        backend its own windows; it is reachable wherever a member that
+        cannot place windows is the one listing them, which on a COSMIC or
+        niri session with Xwayland is now the normal case.
+
+        Wrapping the whole Xlib exchange rather than one call, and `Exception`
+        rather than `AttributeError`, because that is exactly what the read
+        paths do: `_unreadable` is what decides which of the two failures it
+        was, so a destroyed window still reads "window is gone" and only a
+        handle from another namespace gets the longer answer.
+        """
+        try:
+            yield
+        except Exception as exc:
+            raise self._unreadable(handle, exc) from exc
+
+    def _advertises(self, *messages):
+        """Whether the running manager lists every one of `messages`.
+
+        `_has_window_manager` answers "is there a manager". This answers the
+        question after it -- "does that manager honour the message this
+        operation sends" -- and the two differ on exactly the sessions where
+        the first is least informative. Measured live: COSMIC's
+        `Smithay X WM` and niri's `xwayland-satellite` both pass the
+        handshake, and `_NET_SUPPORTED` on each lists `_NET_WM_STATE` but
+        neither `_NET_MOVERESIZE_WINDOW` nor `_NET_CLOSE_WINDOW`. A
+        `move_window` against an Xwayland window on COSMIC returned success
+        and left the window where it was; a raw `configure` was ignored too,
+        so it is the session's answer rather than a message-format mistake.
+        Mutter/Muffin on a real X11 session advertises all five of these among
+        its 84 hints, so nothing is withheld where the manager really manages.
+
+        EWMH requires a compliant manager to list every hint it supports in
+        this property, so an absent entry is the manager's own statement
+        rather than an inference. An absent or unreadable property is read the
+        way the handshake reads a failure, and for the same reason: of the two
+        possible wrong answers, claiming an operation that silently does
+        nothing is the one a caller cannot recover from. A manager that
+        honours a message it does not advertise loses the operation here and
+        refuses by name, which is the recoverable error.
+
+        **Measured, because the obvious implementation was a real cost.**
+        `capabilities` is read on every dispatched call --
+        `CompositeBackend._delegate` asks `_window_family_provider`, which
+        reads every member's set -- so what this does per call lands on every
+        click. Written as one property read plus one `intern_atom` per name,
+        it cost 0.79 ms against a live X server where the whole of
+        `capabilities` had cost 0.12 ms, and `pointer_position()` went from
+        0.13 ms to 0.53 ms. python-xlib does not cache interned atoms: each
+        name was a 0.045 ms round trip, and the property itself 0.136 ms,
+        three times over for the three groups.
+
+        So the atom numbers are interned once for the life of the connection
+        (they cannot change on it) and the property is read at most once a
+        second. The hints a manager supports cannot change without the
+        manager being replaced, which is a different event from the one
+        `_has_window_manager` guards against -- that stays live and unached,
+        because a manager *starting* against a bare server is exactly the
+        case it exists to notice. A replacement is picked up within the
+        second, and the names are compared as numbers rather than named back:
+        a real `_NET_SUPPORTED` runs to dozens of entries and
+        `get_atom_name` would be a round trip each.
+        """
+        advertised = self._advertised_messages()
+        if advertised is None:
+            return False
+        if self._wm_atoms is None:
+            try:
+                self._wm_atoms = {
+                    name: self._display.intern_atom(name)
+                    for name in (
+                        _MOVERESIZE_MESSAGE,
+                        *_MAXIMIZE_MESSAGES,
+                        _CLOSE_MESSAGE,
+                    )
+                }
+            except Exception:
+                return False
+        return all(self._wm_atoms.get(name) in advertised for name in messages)
+
+    _ADVERTISED_TTL = 1.0
+    """How long a `_NET_SUPPORTED` read is reused. See `_advertises`."""
+
+    def _advertised_messages(self):
+        """The atoms the manager advertises, re-read at most once a second.
+
+        None when the property is absent or unreadable, which `_advertises`
+        turns into a refusal -- see its docstring for why that direction is
+        the safe one.
+        """
+        now = time.monotonic()
+        if (
+            self._advertised_at is not None
+            and now - self._advertised_at < self._ADVERTISED_TTL
+        ):
+            return self._advertised
+        try:
+            root = self._display.screen().root
+            prop = root.get_full_property(
+                self._display.intern_atom("_NET_SUPPORTED"), self._X.AnyPropertyType
+            )
+            self._advertised = None if prop is None else set(prop.value)
+        except Exception:
+            self._advertised = None
+        self._advertised_at = now
+        return self._advertised
+
     def _frame_extents(self, handle):
         """The shadow a client draws around its own visible window, or None.
 
@@ -947,15 +1118,22 @@ class X11Backend(GUIBackend):
                 flags |= 1 << (8 + i)
                 values[i] = value
         atom = self._display.intern_atom("_NET_MOVERESIZE_WINDOW")
-        message = self._xevent.ClientMessage(
-            window=handle, client_type=atom, data=(32, [flags] + values)
-        )
-        root = handle.get_geometry().root
-        root.send_event(
-            message,
-            event_mask=self._X.SubstructureRedirectMask
-            | self._X.SubstructureNotifyMask,
-        )
+        # The handle is read *before* the message is built, and both inside
+        # the wrapper: python-xlib packs `ClientMessage.window` as an integer
+        # during construction, so a foreign string handle raises struct.error
+        # there -- ahead of any Xlib call, and reported as "window is gone"
+        # rather than for what it is. `get_geometry` is the probe that names
+        # it correctly, so it has to come first. See `_controlling`.
+        with self._controlling(handle):
+            root = handle.get_geometry().root
+            message = self._xevent.ClientMessage(
+                window=handle, client_type=atom, data=(32, [flags] + values)
+            )
+            root.send_event(
+                message,
+                event_mask=self._X.SubstructureRedirectMask
+                | self._X.SubstructureNotifyMask,
+            )
         self._sync()
 
     def move_window(self, window, x, y):
@@ -981,30 +1159,36 @@ class X11Backend(GUIBackend):
         """Raise a window and give it input focus."""
         self.require(Capability.WINDOW_ACTIVATE)
         handle = self._handle(window)
-        handle.configure(stack_mode=self._X.Above)
-        handle.set_input_focus(self._X.RevertToParent, self._X.CurrentTime)
+        with self._controlling(handle):
+            handle.configure(stack_mode=self._X.Above)
+            handle.set_input_focus(self._X.RevertToParent, self._X.CurrentTime)
         self._sync()
 
     def lower_window(self, window):
         """Replaces LowerWindow -- no foreign-toplevel protocol offers this."""
         self.require(Capability.WINDOW_LOWER)
-        self._handle(window).configure(stack_mode=self._X.Below)
+        handle = self._handle(window)
+        with self._controlling(handle):
+            handle.configure(stack_mode=self._X.Below)
         self._sync()
 
     def set_window_title(self, window, title):
         """Replaces SetWindowName. Impersonation is possible under X11."""
         self.require(Capability.WINDOW_TITLE_SET)
-        self._handle(window).set_wm_name(title)
+        handle = self._handle(window)
+        with self._controlling(handle):
+            handle.set_wm_name(title)
         self._sync()
 
     def minimize_window(self, window, minimized=True):
         """Unmap a window, or map it again when `minimized` is False."""
         self.require(Capability.WINDOW_MINIMIZE)
         handle = self._handle(window)
-        if minimized:
-            handle.unmap()
-        else:
-            handle.map()
+        with self._controlling(handle):
+            if minimized:
+                handle.unmap()
+            else:
+                handle.map()
         self._sync()
 
     def maximize_window(self, window, maximized=True):
@@ -1030,17 +1214,18 @@ class X11Backend(GUIBackend):
         action = 1 if maximized else 0
         vert = self._display.intern_atom("_NET_WM_STATE_MAXIMIZED_VERT")
         horz = self._display.intern_atom("_NET_WM_STATE_MAXIMIZED_HORZ")
-        message = self._xevent.ClientMessage(
-            window=handle,
-            client_type=self._display.intern_atom("_NET_WM_STATE"),
-            data=(32, [action, vert, horz, 2, 0]),
-        )
-        root = handle.get_geometry().root
-        root.send_event(
-            message,
-            event_mask=self._X.SubstructureRedirectMask
-            | self._X.SubstructureNotifyMask,
-        )
+        with self._controlling(handle):
+            root = handle.get_geometry().root
+            message = self._xevent.ClientMessage(
+                window=handle,
+                client_type=self._display.intern_atom("_NET_WM_STATE"),
+                data=(32, [action, vert, horz, 2, 0]),
+            )
+            root.send_event(
+                message,
+                event_mask=self._X.SubstructureRedirectMask
+                | self._X.SubstructureNotifyMask,
+            )
         self._sync()
 
     def is_window_maximized(self, window):
@@ -1084,17 +1269,18 @@ class X11Backend(GUIBackend):
         self.require(Capability.WINDOW_CLOSE)
         handle = self._handle(window)
         atom = self._display.intern_atom("_NET_CLOSE_WINDOW")
-        message = self._xevent.ClientMessage(
-            window=handle,
-            client_type=atom,
-            data=(32, [self._X.CurrentTime, 2, 0, 0, 0]),
-        )
-        root = handle.get_geometry().root
-        root.send_event(
-            message,
-            event_mask=self._X.SubstructureRedirectMask
-            | self._X.SubstructureNotifyMask,
-        )
+        with self._controlling(handle):
+            root = handle.get_geometry().root
+            message = self._xevent.ClientMessage(
+                window=handle,
+                client_type=atom,
+                data=(32, [self._X.CurrentTime, 2, 0, 0, 0]),
+            )
+            root.send_event(
+                message,
+                event_mask=self._X.SubstructureRedirectMask
+                | self._X.SubstructureNotifyMask,
+            )
         self._sync()
 
     def _font_cursor(self, shape):

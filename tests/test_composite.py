@@ -837,6 +837,240 @@ class TestWindowFamilyPrefersAFullServiceMember(unittest.TestCase):
         self.assertIs(window.backend, self.atspi)
 
 
+class TestWindowFamilyDefersToAnAuthoritativeWindowSource(unittest.TestCase):
+    """The other direction of the same rule: the placer cannot always see.
+
+    Preferring a member that can place windows is right against AT-SPI,
+    which reads frames out of the accessibility tree. It is wrong against a
+    compositor's own interface. Measured live on Pop!_OS/cosmic-comp: a real
+    COSMIC session sets `DISPLAY` and runs Xwayland, so a script started from
+    a terminal there composes `x11` -- which can place windows, so it won
+    WINDOW_LIST, and which cannot see a native Wayland client, so
+
+        composite windows()  -> []
+        cosmic.windows()     -> ['ComposeProbe']
+        x11.windows()        -> []
+
+    Every window lookup on a desktop with windows open on it found nothing,
+    and the recorder resolves clicks through this same surface. niri on KaOS
+    shows the identical split. What separates the two cases is whether the
+    losing member is authoritative about its own desktop's windows -- it
+    answers WINDOW_AT_POINT or publishes WINDOW_EVENTS, neither of which
+    AT-SPI can do.
+    """
+
+    class Compositor(GUIBackend):
+        """A compositor's own interface: authoritative, cannot place."""
+
+        name = "cosmic"
+        capabilities = CapabilitySet(
+            {
+                Capability.WINDOW_LIST,
+                Capability.WINDOW_STATE,
+                Capability.WINDOW_GEOMETRY,
+                Capability.WINDOW_ACTIVATE,
+                Capability.WINDOW_MINIMIZE,
+                Capability.WINDOW_AT_POINT,
+                Capability.WINDOW_EVENTS,
+            }
+        )
+
+        def __init__(self):
+            self.calls = []
+
+        def windows(self):
+            # zcosmic_toplevel_handle_v1 ids have the high bit set.
+            return [Window(handle=0xFF000001, backend=self, title="Editor")]
+
+        def geometry(self, window):
+            self.calls.append(("geometry", window))
+            return (490, 118, 300, 200)
+
+        def activate_window(self, window):
+            self.calls.append(("activate_window", window))
+
+        def is_window_viewable(self, window):
+            self.calls.append(("is_window_viewable", window))
+            return True
+
+    class BlindPlacer(GUIBackend):
+        """X11 on a Wayland session: can place, sees no Wayland client."""
+
+        name = "x11"
+        capabilities = CapabilitySet(
+            {
+                Capability.WINDOW_LIST,
+                Capability.WINDOW_STATE,
+                Capability.WINDOW_GEOMETRY,
+                Capability.WINDOW_ACTIVATE,
+                Capability.WINDOW_PLACEMENT,
+                Capability.WINDOW_RESIZE,
+                Capability.WINDOW_AT_POINT,
+                # x11 fills Window.pid from _NET_WM_PID; cosmic cannot.
+                Capability.WINDOW_PID,
+            }
+        )
+
+        def __init__(self):
+            self.calls = []
+
+        def windows(self):
+            return []
+
+        def geometry(self, window):
+            self.calls.append(("geometry", window))
+            raise AssertionError("x11 cannot read a zcosmic toplevel id")
+
+        def activate_window(self, window):
+            self.calls.append(("activate_window", window))
+
+        def is_window_viewable(self, window):
+            self.calls.append(("is_window_viewable", window))
+            return True
+
+        def move_window(self, window, x, y):
+            self.calls.append(("move_window", window, x, y))
+
+    def setUp(self):
+        # Composition order as a real COSMIC session builds it: the
+        # compositor backend first (priority 95), x11 last (40).
+        self.cosmic = self.Compositor()
+        self.x11 = self.BlindPlacer()
+        self.composite = CompositeBackend([self.cosmic, self.x11])
+
+    def test_windows_is_not_empty_on_a_desktop_with_windows_open(self):
+        windows = self.composite.windows()
+        self.assertEqual([w.title for w in windows], ["Editor"])
+        self.assertIs(windows[0].backend, self.cosmic)
+
+    def test_every_family_capability_stays_with_the_authority(self):
+        for capability in (
+            Capability.WINDOW_LIST,
+            Capability.WINDOW_STATE,
+            Capability.WINDOW_GEOMETRY,
+            Capability.WINDOW_ACTIVATE,
+        ):
+            with self.subTest(capability=capability.name):
+                self.assertIs(
+                    self.composite._window_family_provider(capability), self.cosmic
+                )
+
+    def test_geometry_of_a_listed_window_answers_instead_of_raising(self):
+        # The live symptom: "window is gone" for a window that was on screen,
+        # because the handle reached the member that did not mint it.
+        (window,) = self.composite.windows()
+        self.assertEqual(self.composite.geometry(window), (490, 118, 300, 200))
+        self.assertEqual(self.x11.calls, [])
+
+    def test_a_lister_with_no_authority_still_loses_to_the_placer(self):
+        # Xfce, unchanged: AT-SPI answers neither WINDOW_AT_POINT nor
+        # WINDOW_EVENTS, so the placement preference still applies to it.
+        # This is the case the deferral must not reopen.
+        atspi = Fake(
+            "atspi",
+            {
+                Capability.WINDOW_LIST,
+                Capability.WINDOW_STATE,
+                Capability.WINDOW_GEOMETRY,
+                Capability.WINDOW_ACTIVATE,
+            },
+        )
+        composite = CompositeBackend([atspi, self.x11])
+        self.assertIs(
+            composite._window_family_provider(Capability.WINDOW_LIST), self.x11
+        )
+
+    def test_window_at_point_alone_is_authority_enough(self):
+        # A wlroots backend with no event stream still knows its own stack.
+        listing = Fake(
+            "sway-ish",
+            {Capability.WINDOW_LIST, Capability.WINDOW_AT_POINT},
+        )
+        composite = CompositeBackend([listing, self.x11])
+        self.assertIs(
+            composite._window_family_provider(Capability.WINDOW_LIST), listing
+        )
+
+    def test_window_events_alone_is_authority_enough(self):
+        listing = Fake(
+            "niri-ish",
+            {Capability.WINDOW_LIST, Capability.WINDOW_EVENTS},
+        )
+        composite = CompositeBackend([listing, self.x11])
+        self.assertIs(
+            composite._window_family_provider(Capability.WINDOW_LIST), listing
+        )
+
+    def test_placement_itself_still_reports_the_only_member_that_has_it(self):
+        # WINDOW_PLACEMENT is outside `_WINDOW_FAMILY`, so this is unchanged
+        # -- and it is the residual gap the fix leaves rather than closes:
+        # COSMIC's protocols carry no move/resize request, so placing a
+        # window it issued has nowhere to go. Reachable now only because the
+        # window list is no longer always empty.
+        self.assertIs(
+            self.composite._window_family_provider(Capability.WINDOW_PLACEMENT),
+            self.x11,
+        )
+
+    def test_the_diagnostic_table_names_the_authority(self):
+        # `providers()` is what `pyguitest doctor` prints; it read `x11` for
+        # WINDOW_LIST on a desktop where x11 could see nothing.
+        table = self.composite.providers()
+        self.assertEqual(table[Capability.WINDOW_LIST.name], "cosmic")
+        self.assertEqual(table[Capability.WINDOW_GEOMETRY.name], "cosmic")
+        self.assertEqual(table[Capability.WINDOW_PLACEMENT.name], "x11")
+
+    def test_a_window_the_authority_issued_needs_no_re_homing(self):
+        (window,) = self.composite.windows()
+        self.assertIs(self.composite._normalize_window(window), window)
+
+    def test_window_pid_is_withheld_when_the_lister_cannot_fill_it(self):
+        # The union said yes on x11's strength while every window the caller
+        # gets comes from `cosmic`, which publishes no pid -- so
+        # `find_windows(pid=...)` filtered on `Window.pid` and silently
+        # matched nothing while `supports()` promised otherwise. That is the
+        # one failure a capability set exists to prevent.
+        self.assertIn(Capability.WINDOW_PID, self.x11.capabilities)
+        self.assertNotIn(Capability.WINDOW_PID, self.cosmic.capabilities)
+        self.assertNotIn(Capability.WINDOW_PID, self.composite.capabilities)
+
+    def test_the_rest_of_the_union_is_untouched(self):
+        # Scoped to what a Window *carries*: a capability naming something a
+        # member can do still unions normally, which is the whole point of a
+        # composite.
+        self.assertIn(Capability.WINDOW_PLACEMENT, self.composite.capabilities)
+        self.assertIn(Capability.WINDOW_MINIMIZE, self.composite.capabilities)
+        self.assertIn(Capability.WINDOW_EVENTS, self.composite.capabilities)
+
+    def test_window_pid_survives_where_the_lister_does_fill_it(self):
+        # The same rule must not strip a capability that is true: on a plain
+        # X11 session x11 both lists and fills the pid.
+        composite = CompositeBackend([self.x11])
+        self.assertIn(Capability.WINDOW_PID, composite.capabilities)
+
+    def test_a_pid_less_lister_withholds_it_on_kde_too(self):
+        # Not COSMIC's alone, and not new with the authority rule: `kdotool`
+        # declines WINDOW_PID because a KWin UUID carries no pid, and an X11
+        # Plasma session composes `x11` alongside it. The union claimed it
+        # there before any of this.
+        kdotool = Fake(
+            "kdotool",
+            {
+                Capability.WINDOW_LIST,
+                Capability.WINDOW_STATE,
+                Capability.WINDOW_GEOMETRY,
+                Capability.WINDOW_ACTIVATE,
+                Capability.WINDOW_PLACEMENT,
+                Capability.WINDOW_AT_POINT,
+            },
+        )
+        composite = CompositeBackend([kdotool, self.x11])
+        self.assertIs(
+            composite._window_family_provider(Capability.WINDOW_LIST), kdotool
+        )
+        self.assertNotIn(Capability.WINDOW_PID, composite.capabilities)
+
+
 class TestWindowOperationsFollowTheIssuingMember(unittest.TestCase):
     """An operation on a Window goes to the member that minted its handle.
 
@@ -1112,27 +1346,45 @@ class TestNormalizeWindowAcrossEventsAndPlacement(unittest.TestCase):
     WINDOW_EVENTS sits outside `_WINDOW_FAMILY`, so `_window_family_provider`
     never had to reconcile it with WINDOW_LIST/GEOMETRY/etc -- on every
     desktop before COSMIC, whichever member offered events also offered
-    placement, so the Window it issued was already safe for itself. COSMIC's
-    own protocols have no move/resize request, so it is the first member
-    that offers WINDOW_EVENTS without WINDOW_PLACEMENT; X11Backend, present
-    for the XWayland app being waited on, is the opposite split. Live-found
-    through pyguitest-recorder: a generated script's `expect_window(...)`
-    then `gui.geometry(...)` crashed inside X11Backend trying
-    `(0xFF000001).get_geometry()` -- a zcosmic toplevel id treated as an
-    Xlib window object.
+    placement, so the Window it issued was already safe for itself.
+    Live-found through pyguitest-recorder on COSMIC plus XWayland: a
+    generated script's `expect_window(...)` then `gui.geometry(...)` crashed
+    inside X11Backend trying `(0xFF000001).get_geometry()` -- a zcosmic
+    toplevel id treated as an Xlib window object.
+
+    The fakes here are KDE's shape rather than COSMIC's, because that is the
+    shape the repair still has to serve: `_WINDOW_AUTHORITY` now leaves the
+    family with `cosmic` itself (see
+    `TestWindowFamilyDefersToAnAuthoritativeWindowSource`), so on COSMIC the
+    events member and the family provider are one and the same and there is
+    nothing left to re-home. On KDE they are not -- `kwinevents` serves
+    WINDOW_EVENTS and nothing else while the family belongs to `kdotool` --
+    so every case below is still live there.
     """
 
     class EventsOnly(GUIBackend):
-        """Offers WINDOW_EVENTS and the family, never WINDOW_PLACEMENT."""
+        """Serves WINDOW_EVENTS alone, as KWinEventsBackend does."""
+
+        name = "kwinevents"
+        capabilities = CapabilitySet({Capability.WINDOW_EVENTS})
+
+        def __init__(self, found):
+            self._found = found
+
+        def windows(self):
+            return list(self._found)
+
+    class ListingEvents(GUIBackend):
+        """An events member that can also list: COSMIC's shape, not KDE's."""
 
         name = "cosmic"
         capabilities = CapabilitySet(
             {
+                Capability.WINDOW_EVENTS,
                 Capability.WINDOW_LIST,
                 Capability.WINDOW_STATE,
                 Capability.WINDOW_GEOMETRY,
                 Capability.WINDOW_ACTIVATE,
-                Capability.WINDOW_EVENTS,
             }
         )
 
@@ -1238,6 +1490,74 @@ class TestNormalizeWindowAcrossEventsAndPlacement(unittest.TestCase):
         composite = CompositeBackend([self.EventsOnly([]), placement])
 
         self.assertIs(composite._normalize_window(own), own)
+
+    def test_a_twin_the_issuer_can_see_withdraws_the_substitution(self):
+        # Unique in the destination's list is not the same as unique. On a
+        # COSMIC session with Xwayland a native Wayland window and an
+        # Xwayland one can share a title and an app_id: the compositor lists
+        # both, x11 lists only the second. Substituting x11's single
+        # candidate moves the window the caller did not name -- silently, and
+        # reporting success.
+        issuer = self.ListingEvents([])
+        placement = self.PlacementOnly([])
+        native = Window(handle=0xFF000001, backend=issuer, title="Doc", app_id="ed")
+        xwayland = Window(handle=0xFF000002, backend=issuer, title="Doc", app_id="ed")
+        issuer._found = [native, xwayland]
+        placement._found = [
+            Window(handle=object(), backend=placement, title="Doc", app_id="ed")
+        ]
+        composite = CompositeBackend([issuer, placement])
+
+        # x11 has exactly one candidate, so the old rule took it.
+        self.assertIs(composite._rehomed(native, placement), native)
+
+    def test_one_window_each_side_still_re_homes(self):
+        # The guard must not withdraw the case it was built to serve: one
+        # window with that identity on each side is as good an answer as
+        # title and app_id can give.
+        issuer = self.ListingEvents([])
+        placement = self.PlacementOnly([])
+        mine = Window(handle=0xFF000001, backend=issuer, title="Doc", app_id="ed")
+        theirs = Window(handle=object(), backend=placement, title="Doc", app_id="ed")
+        issuer._found = [mine]
+        placement._found = [theirs]
+        composite = CompositeBackend([issuer, placement])
+
+        self.assertIs(composite._rehomed(mine, placement), theirs)
+
+    def test_a_stale_handle_does_not_borrow_a_survivor_s_identity(self):
+        # A handle outlives the window it names. Close the compositor's
+        # window and leave a same-titled Xwayland one open: the issuer's
+        # single match is now that *other* window, which the destination also
+        # matches uniquely -- so counting matches is not enough, and a move
+        # of the closed window moved the survivor while reporting success.
+        issuer = self.ListingEvents([])
+        placement = self.PlacementOnly([])
+        closed = Window(handle=0xFF000001, backend=issuer, title="Doc", app_id="ed")
+        survivor = Window(handle=0xFF000002, backend=issuer, title="Doc", app_id="ed")
+        issuer._found = [survivor]
+        placement._found = [
+            Window(handle=object(), backend=placement, title="Doc", app_id="ed")
+        ]
+        composite = CompositeBackend([issuer, placement])
+
+        self.assertIs(composite._rehomed(closed, placement), closed)
+        # The survivor itself still translates: it is live and unique.
+        self.assertIs(composite._rehomed(survivor, placement).backend, placement)
+
+    def test_an_issuer_that_cannot_list_leaves_the_historic_behaviour(self):
+        # `kwinevents` serves WINDOW_EVENTS and nothing else, so it cannot be
+        # asked -- and on KDE it speaks the same KWin UUIDs `kdotool` does,
+        # so its handle needs no translation anyway. An unanswerable question
+        # is left open rather than treated as a refusal.
+        events = self.EventsOnly([])
+        placement = self.PlacementOnly([])
+        from_events = Window(handle="{uuid-1}", backend=events, title="Doc")
+        theirs = Window(handle=object(), backend=placement, title="Doc")
+        placement._found = [theirs]
+        composite = CompositeBackend([events, placement])
+
+        self.assertIs(composite._rehomed(from_events, placement), theirs)
 
     def test_base_guibackend_is_the_identity(self):
         # Every non-composite backend only ever hands out its own windows,

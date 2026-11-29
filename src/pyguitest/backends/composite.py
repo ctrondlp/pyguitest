@@ -180,10 +180,25 @@ class CompositeBackend(GUIBackend):
 
     @property
     def capabilities(self):
-        """The union of every member's capabilities."""
+        """The union of every member's capabilities, less what no Window carries.
+
+        A union is right for a capability that names something a member can
+        *do*: one member types, another captures, and the session can do both.
+        It is wrong for one that describes what a `Window` carries, because
+        only the member that *issues* windows decides that -- and a union
+        answers yes on the strength of a member whose windows the caller never
+        sees. See `_WINDOW_LISTER_BOUND`.
+        """
         merged = set()
         for member in self.members:
             merged |= set(member.capabilities)
+        lister = self._window_family_provider(Capability.WINDOW_LIST)
+        if lister is not None:
+            merged -= {
+                capability
+                for capability in self._WINDOW_LISTER_BOUND
+                if capability not in lister.capabilities
+            }
         return CapabilitySet(merged)
 
     # -- send_keys() key-name tables ---------------------------------------
@@ -254,6 +269,34 @@ class CompositeBackend(GUIBackend):
         }
     )
 
+    # Capabilities that describe what a `Window` carries rather than what a
+    # member can do, so a union over the members is the wrong answer: they
+    # are true only if the member that *issues* windows serves them.
+    #
+    # WINDOW_PID is the one. `find_windows(pid=...)` filters on `Window.pid`,
+    # so a composite of `cosmic`+`x11` claimed it on x11's strength while
+    # every window the caller got came from `cosmic`, which publishes no pid
+    # at all -- `supports()` answered yes and the filter silently matched
+    # nothing, which is the failure a capability set exists to prevent. KDE
+    # had the same shape before any of this: `kdotool` declines WINDOW_PID
+    # (KWin UUIDs carry no pid) while an X11 Plasma session composes `x11`
+    # alongside it. See `capabilities`.
+    _WINDOW_LISTER_BOUND = frozenset({Capability.WINDOW_PID})
+
+    # What makes a member an *authoritative* window source for its own
+    # desktop rather than one more frame enumerator: it can say which window
+    # is under a point, or publish a stream of window events. Either answer
+    # requires knowing the stacking order of every window the session has,
+    # which is knowledge only the compositor's own interface carries -- and
+    # it is exactly what distinguishes the two sides of the override below.
+    # See _window_family_provider.
+    _WINDOW_AUTHORITY = frozenset(
+        {
+            Capability.WINDOW_AT_POINT,
+            Capability.WINDOW_EVENTS,
+        }
+    )
+
     def _window_family_provider(self, capability):
         """Like provider(), but a Window-issuing member must also place windows.
 
@@ -275,12 +318,43 @@ class CompositeBackend(GUIBackend):
         (input, capture, clipboard...) is unaffected, since a member's
         priority for those has nothing to do with which one can move a
         window.
+
+        **And it steps back out for a member that is authoritative about its
+        own desktop's windows** (`_WINDOW_AUTHORITY`), which is the other
+        direction of the same hazard, measured live on COSMIC and niri. A
+        real COSMIC session sets `DISPLAY` and runs Xwayland, so a script
+        started from a terminal there composes `x11` as a member -- and `x11`
+        can place windows while `cosmic` cannot, so this override handed
+        WINDOW_LIST to `x11`, which cannot see a native Wayland client at
+        all. `windows()` returned `[]` on a desktop with windows open on it,
+        while `cosmic.windows()` named them: every window lookup in a session
+        a person actually sits in front of found nothing, and the recorder
+        resolves its clicks through this same surface. niri on KaOS shows the
+        identical split.
+
+        Preferring placement is still right against AT-SPI, which enumerates
+        frames out of the accessibility tree and can answer neither
+        WINDOW_AT_POINT nor WINDOW_EVENTS -- so a member that can answer
+        either is trusted to list windows even though something else would
+        have to place them. The alternative reading, "whoever can place
+        windows lists them", is only safe where the placer can see every
+        window, and on a Wayland session with Xwayland it provably cannot.
+
+        What this leaves is a *placement* gap rather than a lookup one:
+        `move_window` on a window `cosmic` issued still has nowhere to go,
+        because COSMIC's protocols carry no move/resize request and `x11`
+        cannot read a `zcosmic_toplevel_handle_v1` id (`_route_window`
+        re-homes what it can, and raises `WindowNotFound` where the handle
+        has no counterpart). That was already true before this; what changes
+        is that it is now reachable at all, having previously been masked by
+        a window list that was always empty.
         """
         normal = self.provider(capability)
         if (
             capability not in self._WINDOW_FAMILY
             or normal is None
             or Capability.WINDOW_PLACEMENT in normal.capabilities
+            or not self._WINDOW_AUTHORITY.isdisjoint(normal.capabilities)
         ):
             return normal
         for member in self.members:
@@ -294,22 +368,30 @@ class CompositeBackend(GUIBackend):
     def _normalize_window(self, window):
         """Re-home `window` to the family-consistent provider, if it is not already.
 
-        WINDOW_EVENTS sits outside `_WINDOW_FAMILY` on purpose: adding it
-        would not change which member answers it, since no member on a
-        COSMIC-plus-XWayland session offers both events and placement, and
-        `_window_family_provider` would still fall back to the events-only
-        one. The mismatch it leaves is real, though -- confirmed live via
-        pyguitest-recorder, replaying a script generated on exactly that
-        session. `wait_for_window`'s fast path (Capability.WINDOW_EVENTS)
-        calls straight into whichever member serves it, bypassing the family
-        check entirely, so the Window it hands back can carry a handle only
-        *that* member understands. `expect_window(...)` found a window
-        issued by `cosmic` (zcosmic_toplevel_handle_v1 ids have the high bit
-        set, e.g. 0xFF000001); the next line called `geometry()`, which
-        `_window_family_provider` correctly routes to `x11` for
-        WINDOW_PLACEMENT reasons -- and X11Backend's own `geometry()` tried
-        `(0xFF000001).get_geometry()`, an AttributeError reported as
-        "window is gone".
+        WINDOW_EVENTS sits outside `_WINDOW_FAMILY` on purpose: it is not a
+        capability a `Window` gets handed back to, so which member answers it
+        cannot create the handle mismatch this repairs. `wait_for_window`'s
+        fast path (Capability.WINDOW_EVENTS) calls straight into whichever
+        member serves it, bypassing the family check entirely, so the Window
+        it hands back can carry a handle only *that* member understands.
+
+        The live case was COSMIC plus XWayland, confirmed through
+        pyguitest-recorder replaying a script generated on that session:
+        `expect_window(...)` found a window issued by `cosmic`
+        (zcosmic_toplevel_handle_v1 ids have the high bit set, e.g.
+        0xFF000001), and the next line's `geometry()` reached `x11`, whose
+        own `geometry()` tried `(0xFF000001).get_geometry()` -- an
+        AttributeError reported as "window is gone". That particular pairing
+        no longer arises, because `_window_family_provider` now leaves the
+        family with `cosmic` (an authoritative window source), which is also
+        the member serving the events -- so the re-homing below finds the
+        window already at home and returns it untouched.
+
+        The repair stays, because the shape it covers is not COSMIC's alone:
+        on KDE the events come from `kwinevents`, whose capabilities are
+        WINDOW_EVENTS and nothing else, while the family belongs to
+        `kdotool` -- so a window found through the fast path there genuinely
+        does need re-homing before any window-family call can read it.
 
         Re-resolves by title and app_id through the family-consistent
         provider's own `windows()`, trading the event path's speed (already
@@ -347,6 +429,31 @@ class CompositeBackend(GUIBackend):
         A member that cannot list windows cannot re-home one either, and
         saying so by raising would be wrong -- this is a best-effort repair
         of a handle that may well work as it is.
+
+        **How much of this is reachable on COSMIC and niri, measured rather
+        than reasoned.** The worry was that placement there has only `x11` to
+        dispatch to while the window comes from the compositor, so every move
+        of an Xwayland window would go through this match on two fields the
+        paragraph above calls unreliable -- `app_id` in particular, which can
+        differ across an Xwayland boundary. Live on COSMIC with an `xmessage`
+        window, both members reported the same title *and* the same app_id
+        (`'Xmessage'`), so the match succeeds and the worry did not
+        materialise for the ordinary case.
+
+        What it turned up instead was that the operation does not exist on
+        those sessions at all: their X window manager is a shim that does not
+        advertise `_NET_MOVERESIZE_WINDOW`, so `X11Backend` withholds
+        `WINDOW_PLACEMENT` there and the call refuses by name long before
+        reaching this method. The re-homing hazard is therefore real in shape
+        and unreached in practice on the two desktops that made it ordinary;
+        it stays guarded because the shape outlives the session that
+        exposed it.
+
+        A real identity would retire the hazard rather than guard it.
+        `Window.pid` is the obvious one and COSMIC publishes no pid; the
+        untried candidate is the window's own rectangle, which both members
+        read in the same logical coordinate space and which two windows
+        rarely share exactly. See docs/validation.md.
         """
         if window.backend is member:
             return window
@@ -363,7 +470,58 @@ class CompositeBackend(GUIBackend):
             for candidate in candidates
             if candidate.title == window.title and candidate.app_id == window.app_id
         ]
-        return matches[0] if len(matches) == 1 else window
+        if len(matches) != 1 or self._ambiguous_at_source(window):
+            return window
+        return matches[0]
+
+    def _ambiguous_at_source(self, window):
+        """Whether the issuer sees more than one window answering to `window`.
+
+        Unique *in the destination's list* is not the same as unique, and the
+        difference moves the wrong window. On a COSMIC session with Xwayland,
+        a native Wayland window and an Xwayland one can share a title and an
+        app_id: `cosmic` lists both, `x11` lists only the second. A move of
+        the first then found exactly one candidate in x11's list -- the other
+        window -- and substituting it was a silent success on a window the
+        caller never named. The newer the window-list ordering, the more
+        likely that is: the activated window is the one `find_window` hands
+        back, and it is as likely to be the native one.
+
+        So the issuer is asked how many windows it sees with that identity,
+        and anything but one withdraws the substitution. Only a member that
+        can list windows can answer; one that cannot -- `kwinevents`, whose
+        capabilities are WINDOW_EVENTS alone -- leaves the question open
+        rather than closed, and the historic behaviour stands there. That is
+        not a gap being waved through: on KDE the events member and `kdotool`
+        speak the same KWin UUIDs, so its handle needs no translation to
+        begin with.
+        """
+        issuer = self._issuer(window)
+        if (
+            issuer is None
+            or Capability.WINDOW_LIST not in issuer.capabilities
+            or not self._implements(issuer, "windows")
+        ):
+            return False
+        try:
+            mine = issuer.windows()
+        except PyGUITestError:
+            return True
+        matches = [
+            candidate
+            for candidate in mine
+            if candidate.title == window.title and candidate.app_id == window.app_id
+        ]
+        if len(matches) != 1:
+            return True
+        # And the one match has to be *this* window. A handle outlives the
+        # window it names: close the COSMIC window and leave a same-titled
+        # Xwayland one open, and the issuer's single match is that other
+        # window -- which the destination's list also matches uniquely, so a
+        # move of the closed window moved the survivor and reported success.
+        # Comparing the backend-private handle is what separates "the window
+        # I was given, found again" from "one window with the same name".
+        return matches[0].handle != window.handle
 
     def _route_window(self, attr, capability, provider, args):
         """`(member, args)` for an operation whose first argument is a Window.
@@ -441,11 +599,21 @@ class CompositeBackend(GUIBackend):
         )
 
     def providers(self):
-        """A capability -> backend name map, for diagnostics."""
+        """A capability -> backend name map, for diagnostics.
+
+        Only what this composite actually declares, so the table cannot name
+        a member for a capability `supports()` denies -- WINDOW_PID from a
+        member whose windows the caller never sees being exactly that case.
+        `report()` stays a per-*member* view and still shows it there, which
+        is the honest answer to a different question: x11 does serve
+        WINDOW_PID, for the windows x11 issues.
+        """
+        declared = self.capabilities
         return {
             cap.name: provider.name
             for cap in Capability
-            if (provider := self._window_family_provider(cap)) is not None
+            if cap in declared
+            and (provider := self._window_family_provider(cap)) is not None
         }
 
     @staticmethod

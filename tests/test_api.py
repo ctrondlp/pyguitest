@@ -583,31 +583,27 @@ class TestWaitForWindow(unittest.TestCase):
         # See TestNormalizeWindowAcrossEventsAndPlacement in
         # test_composite.py for the unit-level coverage of the mechanism
         # itself; this confirms Session.wait_for_window actually uses it.
+        #
+        # KDE's shape rather than COSMIC's, for the reason that unit test
+        # gives: `_WINDOW_AUTHORITY` now leaves the window family with
+        # `cosmic` itself, so there the events member and the family provider
+        # are the same backend and nothing needs re-homing. `kwinevents`
+        # serves WINDOW_EVENTS and nothing else, with the family on
+        # `kdotool`, so the split this covers is still real there.
         from pyguitest.backends.composite import CompositeBackend
 
         class EventsOnly(GUIBackend):
-            name = "cosmic"
-            capabilities = CapabilitySet(
-                {
-                    Capability.WINDOW_LIST,
-                    Capability.WINDOW_STATE,
-                    Capability.WINDOW_GEOMETRY,
-                    Capability.WINDOW_ACTIVATE,
-                    Capability.WINDOW_EVENTS,
-                }
-            )
+            name = "kwinevents"
+            capabilities = CapabilitySet({Capability.WINDOW_EVENTS})
 
             def __init__(self, issued):
                 self._issued = issued
-
-            def windows(self):
-                return [self._issued]
 
             def wait_for_window(self, title, timeout):
                 return self._issued
 
         class PlacementOnly(GUIBackend):
-            name = "x11"
+            name = "kdotool"
             capabilities = CapabilitySet(
                 {
                     Capability.WINDOW_LIST,

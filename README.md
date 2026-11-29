@@ -173,7 +173,7 @@ is what `connect()` reports, what `backend.providers()` lists, and what
 
 | Session | Pointer and keys | Elements | Windows | Screenshots |
 |---|---|---|---|---|
-| X11, XWayland | `x11` (python-xlib), or a CLI tool | AT-SPI via `atspi` | X11 itself | `x11` encodes the PNG itself — the whole screen on X11, one window at a time under XWayland |
+| X11, XWayland | `x11` (python-xlib), or a CLI tool | AT-SPI via `atspi` | X11 itself — listing and activation everywhere, placement only where a window manager advertises it | `x11` encodes the PNG itself — the whole screen on X11, one window at a time under XWayland |
 | GNOME | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi` | `gnomeshell` with the extension, otherwise AT-SPI | the Screenshot portal (`connect(backend="portalcapture")` — a plain `connect()` has no path on Mutter), or the extension |
 | KDE Plasma | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi`, once toolkit accessibility is switched on | `kdotool` | `spectacle` |
 | sway, Hyprland, niri | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi` | their own sockets, standard library only | `grim` |
@@ -184,7 +184,11 @@ is what `connect()` reports, what `backend.providers()` lists, and what
 
 Two things the table cannot say. Whether an application publishes anything to
 its accessibility layer is up to the application; [testable-guis.md][testable-guis]
-is written for its developers. And which of these paths has been run against a
+is written for its developers. (And one the X11 row only hints at: on a
+Wayland session the thing managing X clients is the compositor's Xwayland
+shim, which on COSMIC and niri does not advertise the move, resize or close
+requests, so those are withheld there rather than accepted and ignored —
+[troubleshooting.md][troubleshooting] has the measurements.) And which of these paths has been run against a
 real desktop, on which versions, is recorded in
 [docs/validation.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/validation.md).
 The Windows and macOS rows in particular have been exercised on few machines
@@ -379,6 +383,7 @@ flags works unchanged.
 [recorder]: https://github.com/ctrondlp/pyguitest-recorder
 [torture]: https://github.com/ctrondlp/pyguitest-torture-test
 [testable-guis]: https://github.com/ctrondlp/pyguitest-recorder/blob/main/docs/testable-guis.md
+[troubleshooting]: https://github.com/ctrondlp/pyguitest/blob/main/docs/troubleshooting.md
 
 ## Documentation
 

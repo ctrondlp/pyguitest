@@ -1911,6 +1911,16 @@ convention is what find_window() and window_at() both resolve ties
 with; a caller doing its own filtering should take `[-1]`, not
 `[0]`. On X11 the order is `_NET_CLIENT_LIST_STACKING`'s.
 
+**Two compositors can only approximate it.** COSMIC and niri publish
+no stacking order at all -- their lists arrive in creation and window-id
+order respectively -- so there the *activated* window is moved to the
+end and the rest keep the order the compositor gave. That serves the
+tie-break, which reads only the last entry, and it is as much as those
+protocols allow; with nothing activated, two same-titled windows are
+separated by neither stacking nor focus, and `app_id` or geometry is
+the filter to reach for. Each backend's own `windows()` says which it
+is.
+
 "Every window" is the window manager's own list, which is not the
 same as what the user can see: it includes windows parked
 off-screen, and a desktop's own panels and utility toplevels --

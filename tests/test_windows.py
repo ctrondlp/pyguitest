@@ -524,12 +524,46 @@ class TestNiri(unittest.TestCase):
         self.transport = FakeNiri()
         self.gui = NiriBackend(self.transport)
 
+    def _by_title(self, title):
+        """The listed window with this title, found rather than indexed.
+
+        Position is the ordering contract's business (see
+        `test_the_focused_window_is_listed_last`), not these tests'.
+        """
+        (window,) = [w for w in self.gui.windows() if w.title == title]
+        return window
+
     def test_windows_carry_title_app_id_and_pid(self):
-        windows = self.gui.windows()
-        self.assertEqual([w.title for w in windows], ["vim", "Firefox", "Offscreen"])
-        self.assertEqual(windows[0].app_id, "foot")
-        self.assertEqual(windows[0].pid, 123)
-        self.assertEqual(windows[0].handle, 7)
+        vim = self._by_title("vim")
+        self.assertEqual(vim.app_id, "foot")
+        self.assertEqual(vim.pid, 123)
+        self.assertEqual(vim.handle, 7)
+        self.assertEqual(
+            sorted(w.title for w in self.gui.windows()),
+            ["Firefox", "Offscreen", "vim"],
+        )
+
+    def test_the_focused_window_is_listed_last(self):
+        # `Session.windows()` promises bottom-to-top and the tie-break in
+        # find_window()/window_at() reads only the last entry. niri publishes
+        # no stacking order -- its list comes back by window id, so "vim"
+        # (id 7) led it -- but it does publish `is_focused`, and that is the
+        # position the tie-break actually uses. The rest keep niri's order.
+        self.assertEqual(
+            [w.title for w in self.gui.windows()],
+            ["Firefox", "Offscreen", "vim"],
+        )
+
+    def test_with_nothing_focused_the_order_is_left_as_niri_gave_it(self):
+        # The documented residual: no focus means no better answer than the
+        # order the compositor supplied, and inventing one would be worse.
+        self.transport._windows = [
+            dict(record, is_focused=False) for record in NIRI_WINDOWS
+        ]
+        self.assertEqual(
+            [w.title for w in self.gui.windows()],
+            ["vim", "Firefox", "Offscreen"],
+        )
 
     def test_geometry_adds_the_window_offset_within_its_tile(self):
         # The tile starts at the workspace-view origin, but the window sits
@@ -568,7 +602,7 @@ class TestNiri(unittest.TestCase):
         self.assertIsNone(self.gui.window_at(5000, 5000))
 
     def test_activate_sends_focus_window_by_id(self):
-        self.gui.activate_window(self.gui.windows()[1])
+        self.gui.activate_window(self._by_title("Firefox"))
         self.assertEqual(self.transport.actions, [("FocusWindow", {"id": 8})])
 
     def test_maximize_is_not_claimed_by_a_tiler(self):
@@ -582,7 +616,7 @@ class TestNiri(unittest.TestCase):
         # niri's one graceful close -- the same request `niri msg action
         # close-window` sends -- and the first window write it serves
         # beyond resize and activate: no minimize, but close exists.
-        self.gui.close_window(self.gui.windows()[1])
+        self.gui.close_window(self._by_title("Firefox"))
         self.assertEqual(self.transport.actions, [("CloseWindow", {"id": 8})])
 
     def test_resize_sets_each_axis_with_an_absolute_size_change(self):

@@ -23,6 +23,7 @@ import warnings
 from unittest import mock
 
 from pyguitest.backends.cosmic import (
+    _STATE_ACTIVATED,
     CosmicBackend,
     HandshakeRefusalWarning,
     _bgr_rows,
@@ -32,7 +33,7 @@ from pyguitest.backends.cosmic import (
     connect_cosmic,
 )
 from pyguitest.backends.windows import for_compositor
-from pyguitest.capabilities import Capability
+from pyguitest.capabilities import Capability, CapabilitySet
 from pyguitest.errors import (
     CapabilityUnsupported,
     PyGUITestError,
@@ -798,9 +799,17 @@ class TestWindowEvents(unittest.TestCase):
 class TestWaitForWindow(unittest.TestCase):
     """The existing-window scan `wait_for_window` runs before subscribing."""
 
-    def _backend(self, titles):
+    def _backend(self, titles, activated=None):
+        # `states` is a real set rather than a Mock attribute: windows()
+        # reads it to move the activated toplevel to the end of the list,
+        # which is the tie-break Session.find_window depends on.
         toplevels = {
-            handle: mock.Mock(title=title, app_id="org.editor", closed=False)
+            handle: mock.Mock(
+                title=title,
+                app_id="org.editor",
+                closed=False,
+                states={_STATE_ACTIVATED} if handle == activated else set(),
+            )
             for handle, title in titles.items()
         }
         return CosmicBackend(mock.Mock(_events=[], _toplevels=toplevels))
@@ -818,6 +827,60 @@ class TestWaitForWindow(unittest.TestCase):
         )
         found = backend.wait_for_window("Untitled Document", timeout=0)
         self.assertEqual(found.handle, 7)
+
+    def test_the_order_survives_the_composite_and_find_window(self):
+        # The trace end to end, because the correction is only worth anything
+        # if it reaches the call a script makes: two same-titled windows
+        # announced [A, B] with A activated, through a real CompositeBackend
+        # (where `x11` is composed alongside, as a COSMIC session with
+        # Xwayland composes it) and through Session.find_window, whose
+        # documented rule is to take the last entry. A must come back.
+        import pyguitest
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.backends.composite import CompositeBackend
+
+        class Placer(GUIBackend):
+            """x11 on a Wayland session: places windows, sees none of these."""
+
+            name = "x11"
+            capabilities = CapabilitySet(
+                {
+                    Capability.WINDOW_LIST,
+                    Capability.WINDOW_STATE,
+                    Capability.WINDOW_GEOMETRY,
+                    Capability.WINDOW_ACTIVATE,
+                    Capability.WINDOW_PLACEMENT,
+                    Capability.WINDOW_AT_POINT,
+                }
+            )
+
+            def windows(self):
+                return []
+
+        backend = self._backend(
+            {5: "Untitled Document", 6: "Untitled Document"}, activated=5
+        )
+        composite = CompositeBackend([backend, Placer()])
+
+        self.assertIs(
+            composite._window_family_provider(Capability.WINDOW_LIST), backend
+        )
+        self.assertEqual([w.handle for w in composite.windows()], [6, 5])
+        gui = pyguitest.Session(composite, pyguitest.detect())
+        self.assertEqual(gui.find_window("Untitled Document").handle, 5)
+
+    def test_the_activated_window_wins_the_tie_whatever_order_it_arrived_in(self):
+        # COSMIC publishes no stacking order, so the list is creation order
+        # and the newest same-titled window used to win by accident. The
+        # activated one is the answer a user means, and it is the one thing
+        # the protocols do publish -- here it is the *first* announced, which
+        # is where creation order gets it wrong.
+        backend = self._backend(
+            {5: "Untitled Document", 6: "Calculator", 7: "Untitled Document"},
+            activated=5,
+        )
+        found = backend.wait_for_window("Untitled Document", timeout=0)
+        self.assertEqual(found.handle, 5)
 
 
 class TestWindowEventsWire(unittest.TestCase):
