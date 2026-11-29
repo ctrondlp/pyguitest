@@ -6,6 +6,7 @@ one, and the capability set is how a caller discovers the difference.
 """
 
 import os
+import struct
 import sys
 import tempfile
 import types
@@ -20,7 +21,27 @@ from pyguitest.errors import (
 )
 
 
-class _FakeRoot:
+class _AsyncErrors:
+    """Delivers a scheduled X error the way a server does: after the fact.
+
+    The requests the control paths send -- ConfigureWindow, ChangeProperty,
+    UnmapWindow, SetInputFocus, SendEvent -- expect no reply, so a real
+    server's `BadWindow` arrives later and python-xlib hands it to the
+    per-request `onerror` handler, or prints it where there is none. A double
+    that merely accepted the argument and ignored it would report these paths
+    covered while no error ever arrived, which is how they came to report
+    success on a window that had been destroyed. Setting `async_error` is how
+    a test arranges the real thing.
+    """
+
+    async_error = None
+
+    def _maybe_async_error(self, onerror):
+        if self.async_error is not None and onerror is not None:
+            onerror(self.async_error, None)
+
+
+class _FakeRoot(_AsyncErrors):
     """Stands in for the root window's identity.
 
     Also carries send_event, so _NET_MOVERESIZE_WINDOW's ClientMessage can be
@@ -35,7 +56,8 @@ class _FakeRoot:
     def __init__(self):
         self.sent_events = []
 
-    def send_event(self, event, event_mask=0):
+    def send_event(self, event, event_mask=0, onerror=None):
+        self._maybe_async_error(onerror)
         self.sent_events.append((event, event_mask))
 
     def translate_coords(self, src, x, y):
@@ -51,17 +73,46 @@ _ROOT = _FakeRoot()
 # that the root points at it and that it points at itself.
 _WM_CHECK_ID = 0xDEAD
 
+# What a compliant EWMH manager lists in `_NET_SUPPORTED`. The names rather
+# than numeric atoms, because this fake's intern_atom is the identity -- see
+# FakeDisplay. Mutter/Muffin advertises all of these on a real X11 session.
+_WM_ADVERTISED = (
+    "_NET_MOVERESIZE_WINDOW",
+    "_NET_WM_STATE",
+    "_NET_WM_STATE_MAXIMIZED_VERT",
+    "_NET_WM_STATE_MAXIMIZED_HORZ",
+    "_NET_CLOSE_WINDOW",
+)
+
 
 class FakeClientMessage:
-    """Stands in for Xlib.protocol.event.ClientMessage: a plain data holder."""
+    """Stands in for Xlib.protocol.event.ClientMessage.
+
+    Not a *plain* data holder, and that cost a bug: python-xlib 0.33
+    serializes the event during construction and packs `window` as an
+    integer, so a handle from another backend's namespace -- a KWin UUID
+    string -- raises `struct.error` right here, before any code that was
+    going to convert the failure into a typed error runs. A fake that
+    accepted anything made that path look covered when it was not, which is
+    the "fake written to the same understanding as the code" trap
+    docs/validation.md names at the top. It refuses a non-integer window
+    the way the library does.
+    """
 
     def __init__(self, window=None, client_type=None, data=None):
+        # An Xlib window resource or a bare integer id, which is what the
+        # library's own Window field packs. Anything else -- a KWin UUID
+        # string, a GNOME Shell sequence wrapped in the wrong type -- is what
+        # raises there, and what the backend has to have refused already.
+        if window is not None and not isinstance(window, (int, FakeWindow)):
+            # python-xlib's own message, from struct.pack.
+            raise struct.error("required argument is not an integer")
         self.window = window
         self.client_type = client_type
         self.data = data
 
 
-class FakeWindow:
+class FakeWindow(_AsyncErrors):
     def __init__(
         self,
         name="",
@@ -125,7 +176,8 @@ class FakeWindow:
     def get_wm_class(self):
         return self._wm_class
 
-    def set_wm_name(self, name):
+    def set_wm_name(self, name, onerror=None):
+        self._maybe_async_error(onerror)
         self._name = name
 
     def get_geometry(self):
@@ -146,10 +198,12 @@ class FakeWindow:
         rx, ry = self._root_pos
         return types.SimpleNamespace(x=sx + x - rx, y=sy + y - ry)
 
-    def configure(self, **kw):
+    def configure(self, onerror=None, **kw):
+        self._maybe_async_error(onerror)
         self.configured.update(kw)
 
-    def set_input_focus(self, revert, time):
+    def set_input_focus(self, revert, time, onerror=None):
+        self._maybe_async_error(onerror)
         self.focused = True
 
     def query_pointer(self):
@@ -183,15 +237,28 @@ class FakeWindow:
             if owner is None:
                 return None
             return types.SimpleNamespace(value=[owner])
+        if atom == "_NET_SUPPORTED":
+            # What the manager says it will honour. Answered explicitly for
+            # the same reason as the handshake above: a fake that advertises
+            # everything is how a manager that advertises nothing -- COSMIC's
+            # and niri's Xwayland shims, measured live -- went unexamined.
+            # Default is a compliant manager, like Mutter/Muffin on a real
+            # X11 session; `net_supported` narrows or empties it.
+            advertised = getattr(self, "net_supported", _WM_ADVERTISED)
+            if advertised is None:
+                return None
+            return types.SimpleNamespace(value=list(advertised))
         return types.SimpleNamespace(value=[4242])  # _NET_WM_PID
 
     def xtest_compare_cursor(self, cursor):
         return cursor == ("cursorfont", 68)  # XC_LEFT_PTR
 
-    def unmap(self):
+    def unmap(self, onerror=None):
+        self._maybe_async_error(onerror)
         self.mapped = False
 
-    def map(self):
+    def map(self, onerror=None):
+        self._maybe_async_error(onerror)
         self.mapped = True
 
     def get_attributes(self):
@@ -1030,6 +1097,100 @@ class TestWindows(X11TestCase):
             self.gui.is_window_viewable(Destroyed())
 
 
+class TestAForeignHandleOnAControlPath(X11TestCase):
+    """A Window another backend issued fails typed, not with AttributeError.
+
+    `_unreadable` covered every path that *reads* a window -- geometry,
+    viewability, maximized state, capture -- and none of the ones that act on
+    it, so one foreign handle raised `WindowNotFound` from `geometry()` and a
+    bare `AttributeError` from `move_window()`, which a caller catching
+    `PyGUITestError` cannot see coming.
+
+    Reachable wherever a member that cannot place windows is the one listing
+    them, which on a COSMIC or niri session composing `x11` alongside the
+    compositor's own backend is the normal case: those hand out
+    `zcosmic_toplevel_handle_v1` ids (high bit set) and KWin UUID strings,
+    and `CompositeBackend._rehomed` returns the original handle untouched
+    whenever it cannot find a unique counterpart to swap it for.
+    """
+
+    FOREIGN = (0xFF000001, "{uuid-1}")
+
+    def _assert_typed(self, call):
+        for handle in self.FOREIGN:
+            with self.subTest(handle=handle):
+                with self.assertRaises(WindowNotFound) as caught:
+                    call(handle)
+                self.assertIn("not an X11 window handle", str(caught.exception))
+
+    def test_move_window_refuses_it(self):
+        self._assert_typed(lambda handle: self.gui.move_window(handle, 50, 60))
+
+    def test_resize_window_refuses_it(self):
+        self._assert_typed(lambda handle: self.gui.resize_window(handle, 700, 500))
+
+    def test_activate_window_refuses_it(self):
+        self._assert_typed(self.gui.activate_window)
+
+    def test_lower_window_refuses_it(self):
+        self._assert_typed(self.gui.lower_window)
+
+    def test_set_window_title_refuses_it(self):
+        self._assert_typed(lambda handle: self.gui.set_window_title(handle, "x"))
+
+    def test_minimize_window_refuses_it(self):
+        self._assert_typed(self.gui.minimize_window)
+
+    def test_a_no_reply_request_reports_the_error_the_server_sent_later(self):
+        # The requests these paths send expect no reply, so python-xlib
+        # cannot raise at the call site: the server's BadWindow arrives
+        # afterwards and the default handler prints it. Measured on a private
+        # Xvfb against a window destroyed a moment earlier, every one of
+        # these returned with no error while "X protocol error: BadWindow"
+        # went to stderr -- a success reported for a window that was gone.
+        class Gone(Exception):
+            """Stands in for Xlib.error.BadWindow, which is also an Exception."""
+
+            def __str__(self):
+                return "BadWindow"
+
+        for label, call in (
+            ("lower_window", lambda w: self.gui.lower_window(w)),
+            ("set_window_title", lambda w: self.gui.set_window_title(w, "gone")),
+            ("minimize_window", lambda w: self.gui.minimize_window(w)),
+            ("activate_window", lambda w: self.gui.activate_window(w)),
+        ):
+            with self.subTest(call=label):
+                window = self.gui.windows()[0].handle
+                window.async_error = Gone()
+                with self.assertRaises(WindowNotFound) as caught:
+                    call(window)
+                self.assertIn("window is gone", str(caught.exception))
+                window.async_error = None
+
+    def test_a_destroyed_window_still_reads_as_gone_not_as_foreign(self):
+        # The control condition: `_controlling` wraps `Exception` rather than
+        # `AttributeError` precisely because `_unreadable` is what tells the
+        # two apart, so collapsing them into one message would be the easy
+        # mistake here. A real window that has been destroyed makes Xlib
+        # raise, and "window is gone" is the right answer for it.
+        class Destroyed:
+            def get_geometry(self):
+                raise Exception("BadWindow")
+
+            def configure(self, **kwargs):
+                raise Exception("BadWindow")
+
+        for call in (
+            lambda handle: self.gui.move_window(handle, 50, 60),
+            self.gui.lower_window,
+        ):
+            with self.assertRaises(WindowNotFound) as caught:
+                call(Destroyed())
+            self.assertIn("window is gone", str(caught.exception))
+            self.assertNotIn("not an X11 window handle", str(caught.exception))
+
+
 class TestClientDrawnShadow(X11TestCase):
     """A client-side-decorated window is smaller than its X window.
 
@@ -1683,6 +1844,100 @@ class TestCapture(X11TestCase):
 
         self.gui._display.root.get_full_property = boom
         self.assertNotIn(Capability.WINDOW_MAXIMIZE, self.gui.capabilities)
+
+    def test_a_manager_that_advertises_no_moveresize_loses_placement(self):
+        # The question after "is there a manager". Measured live on COSMIC
+        # (`Smithay X WM`) and niri (`xwayland-satellite`): both own
+        # _NET_SUPPORTING_WM_CHECK, so the handshake passes, and neither
+        # lists _NET_MOVERESIZE_WINDOW or _NET_CLOSE_WINDOW in
+        # _NET_SUPPORTED. A move against an Xwayland window there returned
+        # success and left the window where it was.
+        self.gui._display.root.net_supported = (
+            "_NET_WM_STATE",
+            "_NET_WM_STATE_MAXIMIZED_VERT",
+            "_NET_WM_STATE_MAXIMIZED_HORZ",
+        )
+        self.assertTrue(self.gui._has_window_manager)
+        caps = self.gui.capabilities
+        self.assertNotIn(Capability.WINDOW_PLACEMENT, caps)
+        self.assertNotIn(Capability.WINDOW_RESIZE, caps)
+        self.assertNotIn(Capability.WINDOW_CLOSE, caps)
+        # What it does advertise is kept: withholding that would be the
+        # opposite error.
+        self.assertIn(Capability.WINDOW_MAXIMIZE, caps)
+
+    def test_maximize_needs_the_two_maximized_states_not_just_wm_state(self):
+        # `_NET_WM_STATE` alone says the manager has a state mechanism, not
+        # that maximize is one of its states.
+        self.gui._display.root.net_supported = ("_NET_WM_STATE",)
+        self.assertNotIn(Capability.WINDOW_MAXIMIZE, self.gui.capabilities)
+
+    def test_a_compliant_manager_keeps_all_four(self):
+        # The control: Mutter/Muffin on a real X11 session advertises all of
+        # these among its 84 hints, so a session with a real manager is
+        # unaffected by the check.
+        for cap in (
+            Capability.WINDOW_PLACEMENT,
+            Capability.WINDOW_RESIZE,
+            Capability.WINDOW_MAXIMIZE,
+            Capability.WINDOW_CLOSE,
+        ):
+            with self.subTest(capability=cap):
+                self.assertIn(cap, self.gui.capabilities)
+
+    def test_an_absent_net_supported_withholds(self):
+        # Read the way the handshake reads a failure, and for the same
+        # reason: of the two wrong answers, claiming an operation that
+        # silently does nothing is the one a caller cannot recover from.
+        # EWMH requires a compliant manager to list what it supports, so an
+        # absent property is the manager's own statement.
+        self.gui._display.root.net_supported = None
+        self.assertNotIn(Capability.WINDOW_PLACEMENT, self.gui.capabilities)
+
+    def test_an_unreadable_net_supported_withholds(self):
+        # Its own test rather than a second assertion in the one above: the
+        # read is cached for a second, so a second answer inside that window
+        # would come from the cache and prove nothing.
+        def boom(atom, kind):
+            raise RuntimeError("connection reset")
+
+        self.gui._display.root.get_full_property = boom
+        self.assertNotIn(Capability.WINDOW_CLOSE, self.gui.capabilities)
+
+    def test_the_advertised_read_is_reused_rather_than_repeated(self):
+        # `capabilities` is read on every dispatched call, so three property
+        # reads and five interned names per read landed on every click: 0.79
+        # ms against a live X server where the whole of `capabilities` cost
+        # 0.12 ms. Counted here rather than timed, which is the part a test
+        # can hold.
+        reads = []
+        root = self.gui._display.root
+        original = root.get_full_property
+
+        def counting(atom, kind):
+            if atom == "_NET_SUPPORTED":
+                reads.append(atom)
+            return original(atom, kind)
+
+        root.get_full_property = counting
+        # The clock is frozen rather than trusted: against the real one, a
+        # scheduling delay between the first read and the last would expire
+        # the window and refresh legitimately, failing this on timing rather
+        # than on behaviour. The expiry test below moves `_advertised_at`
+        # back instead, so it needs no patch.
+        with mock.patch("pyguitest.backends.x11.time.monotonic", return_value=1000.0):
+            for _ in range(5):
+                self.gui.capabilities
+        self.assertEqual(len(reads), 1, "one read should serve the whole second")
+
+    def test_a_replaced_manager_is_picked_up_after_the_window(self):
+        # The cache is why the read is cheap; it must not be why a changed
+        # answer is missed. A manager being *replaced* is the only thing that
+        # changes this property, and the next read after the window sees it.
+        self.assertIn(Capability.WINDOW_PLACEMENT, self.gui.capabilities)
+        self.gui._display.root.net_supported = ("_NET_WM_STATE",)
+        self.gui._advertised_at -= self.gui._ADVERTISED_TTL + 0.01
+        self.assertNotIn(Capability.WINDOW_PLACEMENT, self.gui.capabilities)
 
     def test_no_environment_is_assumed_to_be_a_real_x_server(self):
         # A directly-constructed backend has always assumed this.

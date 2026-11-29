@@ -495,6 +495,25 @@ foreign-toplevel protocol — which is why GNOME needs the optional
 `pyguitest-window-control` extension for the full set. `pyguitest doctor`
 says whether it is installed.
 
+**On a Wayland session, an X11 connection is not a second route to window
+control.** Moving, resizing, maximizing and closing a window over X11 are
+requests to a *window manager*, and what manages X clients on a Wayland
+session is the compositor's Xwayland shim rather than a window manager in the
+X11 sense. Measured: COSMIC's `Smithay X WM` and niri's `xwayland-satellite`
+each advertise `_NET_WM_STATE` and neither `_NET_MOVERESIZE_WINDOW` nor
+`_NET_CLOSE_WINDOW`, so pyguitest withholds the operations they do not
+advertise — on COSMIC that is placement, resize and close; on niri all four,
+since its shim lists the state mechanism without the two maximized states.
+A move there used to report success and leave the window where it was.
+
+So `CapabilityUnsupported` on `move_window` is the expected answer on those
+desktops even with a real X11 connection in the composite, and it is not a
+sign the connection is broken. GNOME's own Xwayland is the counter-example
+and advertises all of them, as do real X11 managers (Mutter/Muffin,
+Metacity/Marco), so nothing changes on a genuine X session. `gui.report()`
+names the member serving each capability, and the ones withheld are simply
+absent from the table.
+
 Write against the capability rather than the desktop name:
 
 ```python

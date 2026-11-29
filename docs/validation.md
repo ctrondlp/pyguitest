@@ -5267,6 +5267,12 @@ reopening Xfce -- **not done here**, because it changes which member lists
 windows on every multi-member desktop and the Xfce box was down on the day.
 Validate it there before trusting it.
 
+> **Closed 2026-11-29.** That is the fix that landed, validated on the
+> Xfce-shaped composition the paragraph above asked for -- see
+> [The window family, asked whose answer to trust](#the-window-family-asked-whose-answer-to-trust-2026-11-29).
+> The COSMIC and niri measurements here are still the last ones taken on
+> those desktops, both of which predate the fix.
+
 ## WINDOW_CLOSE and WINDOW_MAXIMIZE, live across the fleet (2026-11-12)
 
 The two new window operations, driven end to end on real desktops the day
@@ -6182,3 +6188,429 @@ the COSMIC capture blacklist exists because that is not always true —
 `InputCaptureBackend` declares `INPUT_CAPTURE` flatly while its capture half
 is unproven, and the RemoteDesktop portal's four input capabilities are
 consent-dependent.
+
+## The window family, asked whose answer to trust (2026-11-29)
+
+Closes the open half of
+[COSMIC with an X server present](#cosmic-with-an-x-server-present-the-window-family-picks-the-blind-member-2026-11-07),
+which identified a fix and declined to make it: deferring the
+placement-preferring override for a member that serves `WINDOW_AT_POINT` or
+`WINDOW_EVENTS` "would fix COSMIC and niri without reopening Xfce — **not done
+here**, because it changes which member lists windows on every multi-member
+desktop and the Xfce box was down on the day. Validate it there before
+trusting it." That validation is what this entry is.
+
+**The rule.** `_window_family_provider` prefers a member that can *place*
+windows for the four capabilities a lister and a window-control member both
+offer, because a `Window` is backend-private and the member that lists has to
+be one that can also move. That is right against AT-SPI, which reads frames
+out of the accessibility tree. It is wrong against a compositor's own
+interface, which can list every window on the session while having no
+move/resize request at all — and on a Wayland session with Xwayland the
+placer provably cannot see the windows it was handed the listing for.
+`_WINDOW_AUTHORITY` is the discriminator: a member answering "which window is
+under this point" or publishing a window event stream knows the session's
+whole stacking order, which only the compositor's interface carries. AT-SPI
+answers neither.
+
+**Why that is narrow by construction, not by hope.** Every shipped member
+serving either authority capability also serves `WINDOW_PLACEMENT` — `x11`,
+`win32`, `macos`, `gnomeshell`, `sway`, `hyprland`, `kdotool` — so the
+override returns before the new clause is ever reached. The exceptions are
+`cosmic` and `niri`, the two desktops the bug was measured on, and
+`kwinevents`, whose capabilities are `WINDOW_EVENTS` alone so it is never the
+provider of a family capability in the first place.
+
+**Measured live on the Xfce-shaped composition, which was the blocker.**
+GhostBSD 26.1 on a real `Xorg :0`, session type x11 and `compositor none`,
+driven over ssh with `DISPLAY` and the session bus supplied from the
+session's own `~/.dbus/session-bus/*-0`. Its window manager today is **marco**
+(the box runs MATE; the 2026-11-28 audit above recorded xfwm4 on it, so the
+session had been switched between the two runs) — what matters is that it is
+the same *composition* xfwm4 produced, with no compositor-specific window
+backend anywhere in it:
+
+```
+composed: atspi+input:xdotool+capture:import+clipboard:xclip+imagesearch:compare+x11
+atspi   -> (neither authority capability)
+x11     -> WINDOW_AT_POINT
+WINDOW_LIST / WINDOW_STATE / WINDOW_GEOMETRY / WINDOW_ACTIVATE  -> x11
+```
+
+So the deferral does not fire, `windows()` is still issued by `x11`, and the
+end-to-end round trip the original Xfce entry recorded still holds against a
+real `pluma`: found by title, geometry read back, `move_window(50, 60)` plus
+`resize_window(700, 500)` settling at `(50, 61, 700, 500)`, activate,
+viewable both ways, and `window_at` hitting the same window.
+
+**Non-vacuous, by A/B on the same box in the same session.** Unmodified
+`main`, deployed beside it and swapped in for one run, answered
+`(50, 61, 700, 500)` and `WINDOW_LIST -> x11` identically. The one-pixel `y`
+is therefore marco placing a frame rather than a client area, not this change
+and not a regression — xfwm4 settled exactly, and a window manager is entitled
+to the difference. On the unit side the ten tests covering the rule fail
+without it, the window list coming back `[]` where it should name the window.
+
+**The fix direction, measured on both desktops it serves.** Both boxes came up
+later the same day, and the same A/B ran on each: the build under test and
+unmodified `main`, same session, same windows, swapped one file between runs.
+
+Pop!_OS 24.04 / cosmic-comp, session environment taken from `cosmic-panel`'s
+own `/proc/<pid>/environ` -- including the `DISPLAY=:0` the bug needs -- with
+two `zenity` windows open:
+
+| | unmodified `main` | under test |
+|---|---|---|
+| `WINDOW_LIST`/`STATE`/`GEOMETRY`/`ACTIVATE` | `x11` | **`cosmic`** |
+| `composite.windows()` | **0 windows** | **2 windows** |
+| `declares WINDOW_PID` | **True** | **False** |
+| `active_window()` | **None** | `'SecondProbe'`, and last in the list |
+
+`cosmic.windows()` named both throughout and `x11.windows()` was empty
+throughout, which is the premise rather than the finding. Every window on that
+desktop was unfindable before and is drivable after.
+
+KaOS / niri 7.1.13, which runs `xwayland-satellite` and exports `DISPLAY=:0`
+as well, with three windows open: identical in shape -- `x11` to `niri`, `0`
+windows to `3`, `active_window()` from `None` to the activated window, last in
+the list. **And `WINDOW_PID` stays True there**, because niri publishes a pid
+and fills it (1253, 924, 1360 on that run) where COSMIC publishes none. That
+is the withholding rule discriminating rather than firing blindly, which is
+the half a unit test cannot show.
+
+**Fedora 44 KDE, as the control.** `kdotool` places windows, so the deferral
+must not fire -- and the A/B diff there is **empty**: byte-identical reports
+from both builds. The `kwinevents` -> `kdotool` re-homing round trip, the one
+existing behaviour the new ambiguity guard could have taken away, still works:
+`wait_for_window` returned a window issued by `kwinevents` carrying a KWin
+UUID, and `geometry()` answered `(0, 738, 1280, 62)` through `kdotool`. Worth
+recording about that session: it composes no `x11` member at all, so the
+pre-existing `WINDOW_PID` claim described above is reasoned there rather than
+reproduced -- it needs a Plasma session that does compose `x11`, and this one
+does not.
+
+**And the typed refusals, against the real library rather than the fake.**
+GhostBSD, real python-xlib on a real `Xorg :0`: all six control calls plus
+`geometry`, each given a `zcosmic`-shaped integer and a KWin-shaped UUID
+string, refused with `WindowNotFound` naming "not an X11 window handle
+(int|str)" -- eighteen calls, no untyped exception among them. The control
+condition held too: a window genuinely destroyed (started and killed by the
+probe) reported `window is gone: BadDrawable`, not the foreign-handle message.
+That is the one fix whose unit test leans on a double that had to be corrected
+mid-round, so the library's own answer is the evidence that matters.
+
+**And what it leaves open rather than closes.** `move_window` on a window
+`cosmic` issued still has nowhere to go: COSMIC's protocols carry no
+move/resize request, and `x11` cannot read a `zcosmic_toplevel_handle_v1` id,
+so `_route_window` re-homes what it can and raises `WindowNotFound` where the
+handle has no counterpart. That was true before this change; what changes is
+that it is reachable at all, having been masked by a window list that was
+always empty.
+
+**That `WindowNotFound` had to be made true.** A CodeRabbit pass over this
+change pointed out that the sentence above described the *read* paths only:
+`_unreadable` was wired into `geometry`, `is_window_viewable`,
+`is_window_maximized` and capture, and into none of `move_window`,
+`resize_window`, `activate_window`, `lower_window`, `set_window_title` or
+`minimize_window` — so the same foreign handle raised a typed refusal on a
+read and a bare `AttributeError` on a move, which nothing catching
+`PyGUITestError` can see coming. All six now share the wrapper
+(`X11Backend._controlling`), with a control case pinning that a *destroyed*
+window still answers "window is gone" rather than being collapsed into the
+foreign-handle message. Thirteen assertions fail without it, every one of
+them an `AttributeError`.
+
+**Three more findings, from a CodeRabbit pass over this change (2026-11-29).**
+All three say the same thing from different directions: the compositor's
+window list carries less than x11's, and some of what is missing was promised
+elsewhere. None is visible in a unit test written to the same understanding as
+the code, which is why they are recorded here rather than only in the
+changelog.
+
+- **`WINDOW_PID` was claimed with nothing to carry it out.** The composite's
+  `capabilities` is a union, so `cosmic`+`x11` answered `supports(WINDOW_PID)`
+  from x11 while every window came from `cosmic`, which publishes no pid:
+  `find_windows(pid=...)` filters on `Window.pid` and silently matched
+  nothing. Withheld now unless the member that lists windows serves it
+  (`_WINDOW_LISTER_BOUND`), with `providers()` following so the table cannot
+  name a member for a capability `supports()` denies. **Pre-existing, and
+  wider than COSMIC**: `kdotool` declines `WINDOW_PID` as well, so every X11
+  Plasma session has carried the same false claim.
+
+- **The bottom-to-top ordering contract could not be kept.** `windows()`
+  promises it and `find_window()` reads only the last entry, so order decides
+  which of two same-titled windows a lookup returns. COSMIC lists toplevels
+  in announcement order and niri by window id; neither protocol publishes
+  stacking at all, so the answer was "whichever opened first". Both do
+  publish which window is activated, which is the one position the tie-break
+  uses, so that window is moved to the end and the rest keep the compositor's
+  order. The residual is documented rather than papered over: with nothing
+  activated, two same-titled windows are separated by neither stacking nor
+  focus.
+
+- **Placement of an Xwayland window looked like a regression and is not
+  one** — it is an operation that never worked on those sessions, now saying
+  so. The reasoning was that placement has only `x11` to dispatch to while
+  the window comes from the compositor, so every move would go through
+  `_rehomed`'s title-and-`app_id` match, and `app_id` can differ across an
+  Xwayland boundary. Measured on COSMIC with an `xmessage` window, both
+  members reported the same title *and* the same `app_id` (`'Xmessage'`), so
+  the match succeeds. What the same run exposed is in the entry below: the
+  move returned success and moved nothing, because the session's X window
+  manager does not honour the message. The re-homing hazard is real in shape,
+  unreached in practice here, and still guarded.
+
+**So what this release actually changes on those desktops:** a window that
+could not be found at all can now be driven, and an operation that reported
+success while doing nothing now refuses by name. Both directions move toward
+the same thing, and neither is silent.
+
+**And two findings the first round's fixes created, from a second pass
+(2026-11-29).** Both were introduced by the three above, which is the reason
+to re-review a change rather than only its subject.
+
+- **The typed refusal did not cover the EWMH routes.** `ClientMessage`'s
+  `window` field is packed as an integer *during construction* in python-xlib
+  0.33, so a KWin UUID string raised `struct.error` before the new wrapper
+  was entered -- and `_unreadable` would have called it "window is gone"
+  rather than a foreign handle. The four routes now read the handle first,
+  inside the wrapper. The deeper fix is in the test double: it had accepted
+  any `window`, so the suite reported this path covered while real
+  python-xlib refused it. It now refuses a non-integer window the way the
+  library does, and 13 assertions fail without the ordering change -- the
+  "fake written to the same understanding as the code" failure, caught on
+  itself.
+
+- **A re-homed window could be the wrong window.** `_rehomed` trusted a
+  unique title-and-`app_id` match in the destination member's list, and on a
+  COSMIC session a native Wayland window and an Xwayland one can share both:
+  `cosmic` lists the pair, `x11` lists only the second, so a move of the
+  first silently moved the other and reported success. Worse after the
+  ordering fix, not better, since the activated window is the one
+  `find_window` hands back. The issuer is now asked how many windows it sees
+  with that identity (`_ambiguous_at_source`) and anything but one withdraws
+  the substitution. A member that cannot list windows leaves the question
+  open rather than closed -- `kwinevents` is the case, and there the handle
+  needs no translation anyway, since it and `kdotool` speak the same UUIDs.
+
+**A third pass found one more, and refuted one (2026-11-29).** The fix for the
+wrong-window substitution was itself incomplete: counting the issuer's matches
+does not notice that **a handle outlives the window it names**. Close the
+COSMIC window, leave a same-titled Xwayland one open, and the issuer's single
+match is the survivor -- matched uniquely at the destination as well -- so the
+stale handle borrowed its identity and the move succeeded on a window nobody
+named. The match now has to carry the same backend-private handle it was
+asked about.
+
+The refuted one was worth checking rather than dismissing: it asked whether
+the activated-window ordering actually reaches the call a script makes, or
+only the backend method. Traced end to end -- two same-titled toplevels
+announced `[A, B]` with A activated, through a real `CompositeBackend` with
+`x11` composed alongside, through `Session.find_window` -- the composite does
+not reorder what the lister returned, `windows()` comes back `[B, A]`, and
+`find_window` answers A. There is now a test on that whole path rather than on
+`CosmicBackend.windows()` alone, which is where the question had a point: the
+backend-level tests could all have passed with the composite undoing the work.
+
+## A running window manager that had not agreed to the work (2026-11-29)
+
+Found by measuring a claim this file had made on reasoning. The 0.32.0 entry
+above predicted that placing an **Xwayland** window on COSMIC or niri would be
+refused, because placement has only `x11` to dispatch to while the window now
+comes from the compositor, and the re-homing between them matches on `app_id`,
+which can differ across an Xwayland boundary. Both halves of that turned out
+to be wrong, and the second one wrong in an interesting way.
+
+**The app_ids agree.** On Pop!_OS/COSMIC with an `xmessage` window -- a pure
+X11 client, so Xwayland -- `cosmic` and `x11` reported the same title and the
+same `app_id`, `'Xmessage'`, so `_rehomed`'s match succeeds and hands `x11` a
+drawable it can read. The hazard is real in shape and was not reached here.
+
+**And then the move did nothing, and said it had worked.**
+
+```
+geometry before: (607, 118, 67, 88)
+move_window   -> returned without error
+geometry after:  (607, 118, 67, 88)
+```
+
+Driven against the `x11` member directly, with a window `x11` itself issued,
+so neither the composite nor the re-homing is in the picture: `moved: False`.
+A raw `configure(x=200, y=210)` was ignored too, so it is not the EWMH
+message's shape or its gravity. **This predates the window-family change
+entirely** -- what that change did was make it reachable, by listing windows
+where the list had been empty.
+
+**Why 0.31.0's handshake could not see it.** That release withheld the four
+manager-dependent operations when no manager is running, decided through
+`_NET_SUPPORTING_WM_CHECK`. These sessions have a manager by that test:
+
+| session | `_NET_WM_NAME` of the check window | hints | MOVERESIZE | WM_STATE | the two maximized states | CLOSE |
+|---|---|---|---|---|---|---|
+| Pop!_OS/COSMIC | `Smithay X WM` | 24 | **no** | yes | yes | **no** |
+| KaOS/niri | `xwayland-satellite` | 5 | **no** | yes | **no** | **no** |
+| Linux Mint 22.3 | `Mutter (Muffin)` | 84 | yes | yes | yes | yes |
+| GhostBSD 26.1 | `Metacity (Marco)` | 68 | yes | yes | yes | yes |
+
+"Is there a manager" and "does that manager honour this message" are different
+questions, and a Wayland session's Xwayland shim is exactly where they diverge:
+it exists to give X clients a root window and selection handling, not to
+reposition them -- the Wayland compositor owns that, and not over X.
+
+**The fix is the manager's own answer.** EWMH requires a compliant manager to
+list every hint it supports in `_NET_SUPPORTED`, so each of the four now
+requires its message to be advertised (`X11Backend._advertises`):
+`_NET_MOVERESIZE_WINDOW` for placement and resize, `_NET_CLOSE_WINDOW` for
+close, and for maximize all three of `_NET_WM_STATE` plus the two maximized
+states -- the mechanism existing is not the same as maximize being one of its
+states, which is the distinction niri's five-hint shim lands on.
+
+Measured after the change, on the same four sessions: COSMIC withholds
+placement, resize and close and keeps maximize; niri withholds all four; Mint
+and GhostBSD keep all four, so a real manager is untouched. And the call a
+script makes:
+
+```
+move_window -> CapabilityUnsupported: WINDOW_PLACEMENT is unsupported on
+               cosmic+input:wtype+uinput+clipboard:wl-copy+x11
+```
+
+An absent or unreadable `_NET_SUPPORTED` is read as withholding, the way the
+handshake reads a failure, and for the same reason: of the two wrong answers,
+claiming an operation that silently does nothing is the one a caller cannot
+recover from. A manager that honours a message it does not advertise loses the
+operation and refuses by name, which is recoverable.
+
+**What this does not settle.** Xfce, KWin on X11 and i3 were not measured, so
+the claim that advertisement tracks reality holds for two real managers rather
+than for every one. A manager that honours `_NET_MOVERESIZE_WINDOW` without
+listing it would lose placement here; nothing in the fleet behaves that way,
+and EWMH says nothing may.
+
+**The other two platforms, since this change is in `composite.py` (2026-11-29).**
+The window family and the `WINDOW_PID` withholding live in code every platform
+shares, so Windows and macOS are exposed to them even though the desktops the
+fix is about are Linux. Both were A/B'd the same way, and both come back
+**identical** between the build under test and unmodified `main`:
+
+| | composed | lister | `WINDOW_PID` | `windows()` |
+|---|---|---|---|---|
+| Windows 10 | `uia+win32` | `win32` | **True**, kept | 0 (ssh is Session 0) |
+| macOS 26.7 | `macos+macquartz+capture:screencapture+clipboard:pbcopy` | `macos` | **True**, kept | 3, all three pids filled |
+
+Both are positive controls for the withholding rule rather than tests of it:
+each platform's lister fills `Window.pid`, so the capability must survive, and
+it does. The macOS run is the non-vacuous one -- three windows listed with
+three pids -- where Windows over ssh has no desktop to enumerate and so proves
+only that the two builds agree. Neither platform has a member that serves the
+authority capabilities while lacking `WINDOW_PLACEMENT`, so the family
+deferral cannot fire there either, and the provider table confirms it: every
+window-family capability resolves to the one window member.
+
+**What stays unmeasured, and is worth saying plainly.** The advertisement
+check above is confirmed against two real window managers, Mutter/Muffin and
+Metacity/Marco. Xfce's xfwm4, KWin on X11 and i3 were not measured: of the
+boxes up that day, only two had a window manager installed at all and the one
+with a second (Mint, which has metacity alongside muffin) has no Xvfb to run
+it on, so testing those would have meant installing packages onto a test box
+rather than measuring one. A manager that honours `_NET_MOVERESIZE_WINDOW`
+without listing it would lose placement here; EWMH says a compliant manager
+lists what it supports, and nothing in the fleet behaves otherwise.
+
+**And one hazard that is now unreachable rather than unmeasured.** The
+wrong-window substitution `_ambiguous_at_source` guards cannot be staged on
+this fleet any more: it needs `_rehomed` to run for a placement call on COSMIC
+or niri, and placement is withheld on both of those sessions by the
+advertisement check above, so the call refuses before reaching it. The guard
+stays because the shape outlives the session that exposed it, and its coverage
+is the unit tests plus the KDE round trip that proves the path it deliberately
+leaves alone still works.
+
+**And what the check costs, which is the part a correctness fix can quietly
+get wrong (2026-11-29).** `capabilities` is read on every dispatched call --
+`CompositeBackend._delegate` asks `_window_family_provider`, which reads every
+member's set -- so anything this does lands on every click. Timed against a
+live X server on Linux Mint, best of 400 per call, with unmodified `main`
+bracketed between two runs of the branch:
+
+| | `main` | first implementation | after |
+|---|---|---|---|
+| `x11.capabilities` | 0.14 ms | 0.89–1.21 ms | **0.05–0.13 ms** |
+| `pointer_position()` | 0.41 ms | 0.53 ms | **0.45 ms** |
+
+Broken down: one `get_full_property(_NET_SUPPORTED)` is 0.136 ms and one
+`intern_atom` is 0.045 ms -- python-xlib caches neither -- so five names and
+three property reads came to 0.79 ms. The atom numbers are interned once for
+the connection's life and the property re-read at most once a second, which is
+sound because the hints a manager supports cannot change without the manager
+being replaced. `_has_window_manager` is deliberately left live: a manager
+*starting* against a bare server is the case it exists to notice, and it is
+two reads rather than four.
+
+What stays slightly dearer is `gui.supports()` -- the composite's own
+`capabilities` now also resolves the window lister, so a member's set is built
+more than once per call. That is a cold path `_delegate` does not take, which
+is why `pointer_position()` comes back to parity while `supports()` does not,
+and it is left rather than contorted.
+
+## What the pull request's own review caught (2026-11-29)
+
+Five findings on PR #86, all on code this round added. Four were real and are
+fixed; one was real in substance with a proposed remedy that would have been
+worse than the problem.
+
+**The hit-test resolved a tie the opposite way from the list.** The
+activated-last ordering went into `windows()`, and `window_at()` takes its
+candidates from `_windows_with_geometry()` -- a separate override on both
+`cosmic` and `niri`, left unsorted. Since `window_at()` takes the *last*
+window covering the point, two overlapping same-titled windows had the list
+naming the activated one and the hit-test naming whichever the compositor
+announced last. Both backends now take the order from one helper, so the two
+cannot drift again, and each has a hit-test case with overlapping rectangles
+where the activated window is *not* last in the source order -- which the
+single-window hit-tests that were there could never have caught.
+
+**Every control path that sends a no-reply request reported success for a
+window that was gone.** `ConfigureWindow`, `ChangeProperty`, `UnmapWindow`
+and `SetInputFocus` expect no reply, so python-xlib cannot raise at the call
+site; the server's error arrives later and the default handler prints it.
+Reproduced on a private Xvfb against a window destroyed a moment earlier:
+
+```
+lower_window               -> returned with no error
+set_window_title           -> returned with no error
+minimize_window            -> returned with no error
+activate_window            -> returned with no error
+```
+
+-- each with `X protocol error: <class 'Xlib.error.BadWindow'>` on stderr.
+With a per-request handler passed and a flush before returning, the same four
+on the same Xvfb now answer
+`WindowNotFound: window is gone: <class 'Xlib.error.BadWindow'>`. The test
+double was the reason this looked covered: it accepted an `onerror` argument
+and ignored it, so no error ever arrived. It now delivers one when a test
+asks for it, and four assertions fail without the fix.
+
+**And one where the review was right about the hazard and wrong about the
+cure.** The suggestion was that where the issuer cannot list windows, a window
+should be resolved by its shared KWin UUID and never substituted by title.
+That assumes the two members share a handle namespace, which is true on KDE
+and false in the case the method exists for: an events-only issuer on COSMIC
+hands out `zcosmic` ids that `x11` can never match, and requiring handle
+equality there disables the translation entirely -- four existing tests, among
+them the live-found geometry case this file records, fail against that rule.
+What was adopted instead is the half that is sound everywhere: a candidate
+carrying the same handle is now preferred over any name match, so where the
+namespaces *are* shared the window is found by identity even against a
+same-titled twin. The residual is documented at the call site rather than
+closed: where the members share a namespace, a window closing between the
+event and the call can still be replaced by the one other window sharing its
+title and app_id, and `_ambiguous_at_source` closes that for every issuer that
+can answer.
+
+**The fifth was a flake in a test this round wrote**, not in the code: the
+cache-reuse test read `capabilities` five times against the real clock, so a
+scheduling delay longer than the cache window would have refreshed the
+property legitimately and failed the single-read assertion. The clock is
+frozen for that test now; the expiry test moves `_advertised_at` back instead
+and needs no patch.

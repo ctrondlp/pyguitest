@@ -1064,14 +1064,55 @@ class CosmicBackend(_WindowBackend):
         return cosmic
 
     def windows(self) -> list[Window]:
-        """Every open window."""
+        """Every open window, the activated one last.
+
+        `Session.windows()` documents its order as bottom-to-top, and
+        `find_window()`/`window_at()` resolve ties by taking the last entry,
+        so the order is load-bearing rather than cosmetic: two windows can
+        legitimately share a title, and the one a user means is the one in
+        front.
+
+        COSMIC's protocols do not publish a stacking order. The toplevel list
+        arrives in the order toplevels were announced -- creation order, which
+        no later raise reorders -- so this cannot answer bottom-to-top in
+        full, and saying otherwise would be the silent kind of wrong: a
+        same-titled lookup would hand back whichever window happened to open
+        first. What the protocols *do* publish is which toplevel is activated,
+        and that is the only position the tie-break actually reads, so the
+        activated one is moved to the end and the rest keep their announced
+        order. The sort is stable, so this is exactly that one move.
+
+        The residual limit is real and worth knowing: with no window
+        activated -- nothing focused, or focus on a layer-shell surface like
+        a panel -- the order is creation order and a tie between two
+        same-titled windows is resolved by neither stacking nor focus. Filter
+        on `app_id` or geometry where that matters.
+        """
         self.require(Capability.WINDOW_LIST)
         self._refresh()
-        return [
-            self._window(handle, toplevel)
+        return [self._window(handle, toplevel) for handle, toplevel in self._live()]
+
+    def _live(self) -> list[tuple[int, _Toplevel]]:
+        """The open toplevels, activated last. Assumes a fresh `_refresh()`.
+
+        Shared by `windows()` and `_windows_with_geometry()` because the order
+        is part of the contract and two copies of it drift: `window_at()`
+        resolves a tie by taking the *last* covering window, so a hit-test
+        reading an unordered list would answer with a different window than
+        `find_window()` for the same two overlapping toplevels. That is
+        exactly what happened when only `windows()` was sorted.
+
+        The sort is stable, so the activated toplevel moves to the end and
+        everything else keeps the order it was announced in -- see
+        `windows()` for why that is as much as COSMIC's protocols allow.
+        """
+        live = [
+            (handle, toplevel)
             for handle, toplevel in self._conn._toplevels.items()
             if not toplevel.closed
         ]
+        live.sort(key=lambda pair: _STATE_ACTIVATED in pair[1].states)
+        return live
 
     def active_window(self) -> Window | None:
         """The activated window, or None."""
@@ -1103,12 +1144,16 @@ class CosmicBackend(_WindowBackend):
         return _STATE_MINIMIZED not in self._toplevel(window).states
 
     def _windows_with_geometry(self) -> list[tuple[Window, tuple[int, int, int, int]]]:
-        """One refresh serves both the window list and every rectangle."""
+        """One refresh serves both the window list and every rectangle.
+
+        In `windows()`' order, activated last, because `window_at()` resolves
+        two overlapping windows by taking the last one that covers the point.
+        """
         self._refresh()
         return [
             (self._window(handle, toplevel), toplevel.geometry)
-            for handle, toplevel in self._conn._toplevels.items()
-            if not toplevel.closed and toplevel.geometry is not None
+            for handle, toplevel in self._live()
+            if toplevel.geometry is not None
         ]
 
     def activate_window(self, window: Window) -> None:

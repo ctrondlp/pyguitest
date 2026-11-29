@@ -757,9 +757,33 @@ class NiriBackend(_WindowBackend):
         )
 
     def windows(self):
-        """Every open window."""
+        """Every open window, the focused one last.
+
+        The same order `CosmicBackend.windows()` documents at length, for the
+        same reason and with the same limit: `Session.windows()` promises
+        bottom-to-top and the tie-break in `find_window()`/`window_at()`
+        reads only the last entry, while niri's IPC publishes no stacking
+        order -- its window list comes back by window id. It does publish
+        `is_focused`, so the focused window is moved to the end and the rest
+        keep the order niri gave; the sort is stable, so that is the only
+        change. With nothing focused the order is id order, and a tie between
+        two same-titled windows is resolved by neither stacking nor focus.
+        """
         self.require(Capability.WINDOW_LIST)
-        return [self._window(r) for r in self.transport.windows()]
+        return [self._window(record) for record in self._ordered_records()]
+
+    def _ordered_records(self):
+        """The window records niri reports, the focused one last.
+
+        Shared by `windows()` and `_windows_with_geometry()` because the order
+        is part of the contract and two copies of it drift: `window_at()`
+        resolves a tie by taking the *last* window covering the point, so a
+        hit-test over an unordered list would answer with a different window
+        than `find_window()` for the same two overlapping windows.
+        """
+        records = list(self.transport.windows())
+        records.sort(key=lambda record: bool(record.get("is_focused")))
+        return records
 
     def _output_origins(self):
         """Workspace id -> the (x, y) origin of the output holding it.
@@ -884,6 +908,9 @@ class NiriBackend(_WindowBackend):
     def _windows_with_geometry(self):
         """One windows() call and one origin lookup for the whole hit-test.
 
+        In `windows()`' order, focused last, because `window_at()` resolves
+        two overlapping windows by taking the last one that covers the point.
+
         Windows niri reports no position for are dropped rather than given a
         fake rectangle. Usually that is because they cannot be under the
         pointer, being scrolled away or on another workspace; on a niri that
@@ -893,7 +920,7 @@ class NiriBackend(_WindowBackend):
         """
         origins = self._output_origins()
         result = []
-        for record in self.transport.windows():
+        for record in self._ordered_records():
             rect = self._rect(record, origins.get(record.get("workspace_id"), (0, 0)))
             if rect is not None:
                 result.append((self._window(record), rect))
