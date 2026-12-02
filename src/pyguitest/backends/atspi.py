@@ -116,6 +116,12 @@ forever. Deep enough for any real widget hierarchy; a tree that has not
 bottomed out by here is malformed, and the node reached is still a truthful
 answer, just not the deepest one."""
 
+_OVERLAY_ROLES = ("popup menu", "menu", "tool tip")
+"""Roles a toolkit opens as their own rendering surface, logically nested
+under the control that opened them rather than exposed as a sibling of the
+frame. `_open_overlay_at` looks for one of these, open, to correct
+`_descend`'s answer when the frame's own point query cannot see it."""
+
 _APPLICATION_ROLE = "application"
 """The role of the node every toplevel hangs off -- what `_window_frame`
 stops under when no ancestor carries a window role at all."""
@@ -1787,7 +1793,7 @@ def _atspi_role_ids(role):
     return ids
 
 
-def _collection_candidates(node, role, call_timeout):
+def _collection_candidates(node, role, call_timeout, propagate_timeout=False):
     """Role-matched descendants of `node` via the AT-SPI Collection interface.
 
     Returns the candidate nodes, or None to signal "not available here, use
@@ -1804,6 +1810,16 @@ def _collection_candidates(node, role, call_timeout):
     so an app that advertises it (checked here, never assumed) implements it;
     anything that raises falls back to the walk rather than risking a short
     read.
+
+    `propagate_timeout` re-raises a `BackendCallTimeout` from the query
+    instead of answering None. The default swallow is right for the walk
+    caller (`find_elements`): a timed-out Collection query falls back to the
+    walk, which is itself bounded and re-surfaces a genuinely wedged backend.
+    A caller with no such second bounded step -- `_open_overlay_at`, whose
+    None answer lets `element_at` return the widget behind an open popup --
+    passes True so a wedge propagates rather than being read as "no overlay",
+    the invariant the rest of this module keeps that a timeout never makes a
+    wedged application look healthy.
     """
     if role is None:
         # No role filter: a Collection rule needs roles, and a name-only or
@@ -1845,6 +1861,10 @@ def _collection_candidates(node, role, call_timeout):
             0,
             True,
         )
+    except BackendCallTimeout:
+        if propagate_timeout:
+            raise
+        return None
     except Exception:  # noqa: BLE001 - a broken/absent Collection must not lose matches
         return None
 
@@ -3049,16 +3069,55 @@ class AtspiBackend(GUIBackend):
         applications = _run_bounded(
             self._call_timeout, lambda: list(self._tree.root.applications())
         )
-        hits: list[tuple[Any, bool, tuple | None]] = []
+        hits: list[tuple[Any, bool, tuple | None, Any]] = []
         for app in applications:
             if scoped and self._app_pid(app) != pid:
                 continue
             hits.extend(self._hits_in(app, x, y, scoped=scoped))
-        for node, window, _placed_by in self._on_top(hits, x, y, scoped=scoped):
+        if len(hits) > 1:
+            hits = self._resolve_placements(hits, scoped=scoped)
+        for node, window, _placed_by, _frame in self._on_top(hits, x, y, scoped=scoped):
             area = self._area(node, window)
             if best is None or area < best_area:
                 best, best_area = node, area
         return Element(best) if best is not None else None
+
+    def _resolve_placements(self, hits, scoped):
+        """Fill in `placed_by` where the trustworthy fast path skipped it.
+
+        Only called once more than one toplevel has genuinely claimed the
+        same point. `_hits_in` skips `_placement` entirely where screen coordinates are
+        already trustworthy (the ordinary X11 case): the hit position needs
+        no offset, so `placed_by` stays `None` and `_on_top` can never tell
+        two such toplevels apart -- smallest-wins decides instead, however
+        little that says about which one a pointer would actually reach.
+        The macOS backend had this exact bug for its own stacking (see the
+        CHANGELOG's "element_at now respects stacking order"), and the
+        GTK4-shaped untrustworthy path here already ranks two placed
+        toplevels -- this closes the same gap for the toplevels whose
+        coordinates were good enough to skip placement, a Qt dialog over
+        its own main window being the everyday shape of it.
+
+        Resolving every hit's listing unconditionally would pay
+        `_placement`'s ranking and inset work on every single-hit call, the
+        overwhelmingly common case -- this runs only when `element_at`
+        already found more than one toplevel claiming the point, so the
+        common path's cost is unchanged and this is paid only where
+        `_on_top` already had something to arbitrate for the scoped path.
+        """
+        resolved = []
+        for node, window, placed_by, frame in hits:
+            if placed_by is None and frame is not None:
+                try:
+                    placement = self._placement(frame, scoped=scoped)
+                except BackendCallTimeout:
+                    raise
+                except Exception:  # noqa: BLE001 - a frame gone mid-walk is not an error
+                    placement = None
+                if placement is not None:
+                    placed_by = placement[1]
+            resolved.append((node, window, placed_by, frame))
+        return resolved
 
     def _on_top(self, hits, x, y, scoped=False):
         """`hits` narrowed to the toplevel the geometry source puts on top.
@@ -3090,7 +3149,9 @@ class AtspiBackend(GUIBackend):
         is no reason to answer less than before it was wired in. One placed
         listing with nothing to hold it against stands on either path.
         """
-        listings = {placed_by for _node, _window, placed_by in hits if placed_by}
+        listings = {
+            placed_by for _node, _window, placed_by, _frame in hits if placed_by
+        }
         if not listings or (len(listings) < 2 and not scoped):
             return hits
         top = self._top_window_at(x, y)
@@ -3142,10 +3203,12 @@ class AtspiBackend(GUIBackend):
         """The deepest believable node under each of one app's toplevels.
 
         Each paired with whether it was found in WINDOW coordinates, which
-        `_area` needs to read its rectangle in the same space, and with the
+        `_area` needs to read its rectangle in the same space; with the
         geometry source's listing the toplevel was placed by (None for one
         hit-tested in screen coordinates), which `_on_top` needs to tell
-        two placed toplevels of one process apart. `scoped` is
+        two placed toplevels of one process apart; and with the frame
+        itself, which `_resolve_placements` needs to retroactively resolve
+        a listing for a hit that skipped it here. `scoped` is
         `_source_listings`': a lookup narrowed to one process does not let
         a toplevel be placed by another process's window. The point is
         moved into that space once per toplevel, up front, and every step
@@ -3167,7 +3230,7 @@ class AtspiBackend(GUIBackend):
         geometry source does not list, or a frame reaped mid-walk, must not
         cost the main window beside it its answer.
         """
-        found: list[tuple[Any, bool, tuple | None]] = []
+        found: list[tuple[Any, bool, tuple | None, Any]] = []
         try:
             frames = _run_bounded(self._call_timeout, lambda: list(app.children))
         except BackendCallTimeout:
@@ -3188,9 +3251,12 @@ class AtspiBackend(GUIBackend):
                     (ox, oy), placed_by = placement
                     window, px, py = True, x - ox, y - oy
                 if self._covers(frame, px, py, window):
-                    found.append(
-                        (self._descend(frame, px, py, window), window, placed_by)
-                    )
+                    descended = self._descend(frame, px, py, window)
+                    if not window:
+                        overlay = self._open_overlay_at(frame, px, py)
+                        if overlay is not None:
+                            descended = self._descend(overlay, px, py)
+                    found.append((descended, window, placed_by, frame))
             except BackendCallTimeout:
                 raise
             except Exception:  # noqa: BLE001 - a frame gone mid-walk is not an error
@@ -3213,6 +3279,69 @@ class AtspiBackend(GUIBackend):
                 return node
             node = child
         return node
+
+    def _open_overlay_at(self, frame, x, y):
+        """A currently-open popup/menu/tooltip covering the point, if any.
+
+        `_descend` trusts the toolkit's own `getAccessibleAtPoint`, which
+        only ever walks the surface it was asked about. A Qt popup menu is
+        a genuinely separate native window -- AT-SPI nests its items under
+        the menu item that opened it, logically, but the frame's own point
+        query cannot see into it -- so an open menu covering the same point
+        as something on the frame's own surface loses to it every time,
+        even though the menu is what is actually drawn on top. Measured
+        live: a "Tools" menu, open over the toolbar's own "100%" combo
+        box, both covering one point -- the frame answered the combo box,
+        and the menu, being the thing actually on screen there, has to win
+        instead.
+
+        Screen coordinates only, which is why there is no `window`
+        parameter: a popup is its own surface, so its WINDOW extents are
+        relative to *itself*, not to the frame whose space `_hits_in`
+        moved the point into -- comparing those would mix two spaces. The
+        trustworthy screen path is also where the gap lives: a toolkit
+        drawing its popups client-side inside the window surface (GTK4's
+        popovers) is one the frame's own point query can already see into.
+
+        Collection-gated like `_collection_candidates`, which this calls:
+        an app that does not advertise Collection is asked nothing, rather
+        than walked node by node on every single `element_at` call -- this
+        runs on every covering frame, not just once ambiguity is already
+        known to exist, so it must stay a single bounded round trip or
+        skip itself entirely. `propagate_timeout=True` because a wedge
+        during that query must raise, not read as "no overlay" and let
+        `element_at` answer the widget behind the popup -- `_hits_in`'s own
+        `BackendCallTimeout` re-raise then carries it out, as for every
+        other bounded call here.
+
+        Only a *shown* match counts -- an unopened menu reports the same
+        role with no SHOWING state and a zero-size rectangle, which
+        `_covers` already excludes, but SHOWING is checked explicitly
+        rather than relying on that alone. Smallest covering match wins
+        where more than one somehow does, the same specificity rule
+        `element_at` uses everywhere else.
+        """
+        candidates = _collection_candidates(
+            frame, list(_OVERLAY_ROLES), self._call_timeout, propagate_timeout=True
+        )
+        if not candidates:
+            return None
+        best, best_area = None, None
+        for candidate in candidates:
+            try:
+                names = _run_bounded(self._call_timeout, _node_state_names, candidate)
+                if "SHOWING" not in names:
+                    continue
+                if not self._covers(candidate, x, y):
+                    continue
+                area = self._area(candidate)
+            except BackendCallTimeout:
+                raise
+            except Exception:  # noqa: BLE001 - a popup gone mid-check is not an error
+                continue
+            if best is None or area < best_area:
+                best, best_area = candidate, area
+        return best
 
     def _past_a_container(self, coords, node, x, y, window=False):
         """A covering node one level further down, where the walk dead-ends.

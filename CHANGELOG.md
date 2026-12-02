@@ -7,6 +7,54 @@ All notable changes to pyguitest are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-02
+
+A minor for one changed answer: on X11, `element_at()` over a coordinate an
+open popup menu covers now names the item in that popup rather than the
+widget drawn behind it. No call is added or removed and no signature
+changes.
+
+Qt exposes an open popup menu to AT-SPI as a descendant of the menu item
+that opened it, inside the one application frame, not as a toplevel of its
+own — so the frame's own `getAccessibleAtPoint`, which the hit-test descent
+trusts, cannot see into the popup's separate native window and answered
+whatever sat on the frame's own surface under the same point. Measured live
+on GhostBSD/MATE: a click recorded on the `Tools` menu's `Message Boxes`
+item was attributed to the `100%` zoom combo box the menu was open on top
+of. The fix and a second, smaller stacking correction found alongside it
+are below.
+
+### Fixed
+
+- **`element_at()` on X11 answered the widget behind an open popup menu.**
+  The descent trusts the covering frame's own `getAccessibleAtPoint`, which
+  only ever walks the surface it is asked about; an open `popup menu` / `menu`
+  / `tool tip` is a separate native window, so a menu drawn over the frame's
+  own toolbar lost every hit to whatever was underneath it. `element_at()`
+  now also asks each covering frame, through the same AT-SPI Collection query
+  `find_elements()` already uses, for a currently-`SHOWING` overlay of those
+  roles covering the point and prefers it — an open popup is by definition
+  what is drawn on top. Screen coordinates only, since a popup's WINDOW
+  extents are relative to itself rather than to the frame the point was moved
+  into; a toolkit that draws its popups inside the window surface (GTK4
+  popovers) is one the frame's own query can already see into. Verified live
+  on GhostBSD at every stage with the UI open — top menu item, nested submenu
+  item, modal-dialog `OK` — with closed-menu and ordinary lookups unchanged,
+  and the COSMIC Wayland scoped path unregressed.
+
+- **`element_at()` on X11 could not rank two trustworthy overlapping
+  toplevels of one process.** Where screen coordinates are already
+  trustworthy (the ordinary X11 case) `_hits_in` skips placement entirely, so
+  two such toplevels both reached `_on_top` unplaced and smallest-rectangle
+  specificity decided between them regardless of which was actually on top —
+  a Qt dialog over its own main window being the everyday shape of it. The
+  listing a hit skipped is now filled in, but only once more than one
+  toplevel has claimed the same point, so the common single-hit path pays
+  nothing; `_on_top` can then rank them the way the untrustworthy GTK4 path
+  already could. This is the same class of bug the macOS backend's
+  stacking-order fix closed earlier, now closed on X11 for the windows whose
+  coordinates were good enough to skip placement.
+
 ## [0.32.0] — 2026-11-29
 
 A minor for one changed answer: on COSMIC and niri the window family is now
@@ -8058,7 +8106,8 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
-[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/ctrondlp/pyguitest/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/ctrondlp/pyguitest/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/ctrondlp/pyguitest/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/ctrondlp/pyguitest/compare/v0.29.0...v0.30.0
