@@ -30,6 +30,16 @@ from pyguitest.errors import (
 from pyguitest.roles import Role, spellings
 from pyguitest.session import SessionType, detect
 
+try:
+    import gi as _gi_probe
+
+    _gi_probe.require_version("Atspi", "2.0")
+    from gi.repository import Atspi as _RealAtspi  # noqa: F401
+
+    _HAVE_ATSPI = True
+except Exception:
+    _HAVE_ATSPI = False
+
 _FAKE_SCREEN_COORDS = 0
 """`Atspi.CoordType.SCREEN`'s value, as a plain int: the fakes compare it
 numerically and never need the real enum."""
@@ -438,6 +448,56 @@ class AtspiTestCase(unittest.TestCase):
         dialog.parent = self.frame.parent
         self.frame.parent.children.append(dialog)
         return [(0, 0), (100, 100)], [(800, 600), (300, 200)]
+
+    def _open_a_qt_dialog_over_the_main_window(self):
+        """Two Qt-shaped (trustworthy) toplevels of one process, overlapping.
+
+        Both cover (150, 150). The Qt-shaped counterpart of
+        `_open_a_dialog_over_the_main_window`:
+        both toplevels report a real SCREEN position with a *different*
+        WINDOW one (Qt's own X11 convention: WINDOW is relative to the
+        client window, SCREEN is where it really is) -- which is what
+        `_app_coords_trustworthy` verifies as trustworthy, so `_hits_in`
+        never calls `_placement` for either and `placed_by` stays None for
+        both without `_resolve_placements`. The main window's 20x20
+        "Hidden" button sits at screen (140, 140); the dialog's 90x60
+        "Files" panel sits at screen (110, 110) -- both cover (150, 150),
+        and the button is the smaller rectangle, so specificity alone
+        picks it even where the dialog is the one actually on top.
+        Returns the offsets and sizes the source lists, main window first.
+        """
+        self.frame._pid = 4242
+        self.frame.parent._pid = 4242
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        button = FakeNode(
+            "Hidden",
+            "push button",
+            position=(140, 140),
+            size=(20, 20),
+            window_position=(140, 110),
+        )
+        button.parent = self.frame
+        self.frame.children.append(button)
+        panel = FakeNode(
+            "Files",
+            "panel",
+            position=(110, 110),
+            size=(90, 60),
+            window_position=(10, 10),
+        )
+        dialog = FakeNode(
+            "Save As",
+            "frame",
+            [panel],
+            position=(100, 100),
+            size=(200, 300),
+            window_position=(0, 0),
+            pid=4242,
+        )
+        dialog.parent = self.frame.parent
+        self.frame.parent.children.append(dialog)
+        return [(0, 0), (100, 100)], [(800, 600), (200, 300)]
 
 
 class TestAvailability(AtspiTestCase):
@@ -3272,6 +3332,299 @@ class TestAppCoordsTrustworthy(AtspiTestCase):
             self.assertEqual(gui.element_at(150, 150).name, "Files")
         self.assertEqual(source.asked_at, [(150, 150)])
 
+    def test_element_at_keeps_specificity_for_trustworthy_windows_unranked(self):
+        # The Qt-shaped counterpart of the two tests above: both toplevels'
+        # own coordinates are trustworthy, so `_hits_in` never calls
+        # `_placement` for either and both would stay unplaced without
+        # `_resolve_placements` stepping in once more than one hit covers
+        # the point. With no `window_at` to ask, specificity still
+        # decides, exactly as it did before `_resolve_placements` existed.
+        offsets, sizes = self._open_a_qt_dialog_over_the_main_window()
+        gui = self.backend(SessionType.X11)
+        gui.set_window_geometry_source(
+            _FakeManyWindowsGeometrySource(4242, offsets, sizes=sizes)
+        )
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "Hidden")
+
+    def test_element_at_on_x11_follows_stacking_for_trustworthy_windows_too(self):
+        # What `_resolve_placements` pins: two toplevels whose trustworthy
+        # coordinates let them skip `_placement` in `_hits_in` used to
+        # leave `_on_top` with nothing to rank them by, so the rear
+        # window's smaller button always beat the dialog genuinely on top
+        # of it -- the gap the GTK4-shaped pair above never covers, since
+        # untrustworthy frames reach `_placement` anyway. With a source
+        # that can say the dialog is on top, its panel wins even though
+        # its rectangle is the larger one.
+        offsets, sizes = self._open_a_qt_dialog_over_the_main_window()
+        source = _FakeStackingGeometrySource(4242, offsets, top=1, sizes=sizes)
+        gui = self.backend(SessionType.X11)
+        gui.set_window_geometry_source(source)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "Files")
+        self.assertEqual(source.asked_at, [(150, 150)])
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_prefers_an_open_popup_the_frame_cannot_see_into(self):
+        # The bug measured live, and the reason the two tests above are not
+        # enough on their own: a Qt popup menu is not a second toplevel at
+        # all -- AT-SPI nests its items under the menu item that opened it,
+        # inside the one frame, so `_hits_in`'s per-toplevel loop never sees
+        # it as something to place or rank in the first place. The frame's
+        # own `getAccessibleAtPoint` -- what `_descend` trusts -- cannot see
+        # into that popup's separate native window either, so it answers
+        # whatever sits on its own surface at the same point: here, a
+        # toolbar combo box the menu is open on top of. `_open_overlay_at`
+        # is the fix -- a SHOWING popup/menu/tooltip covering the point
+        # overrides that answer, found via the same Collection query
+        # `find_elements` already uses, gated on the real Atspi typelib the
+        # role mapping needs.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        combo = FakeNode("100%", "combo box", position=(140, 140), size=(20, 20))
+        combo.parent = self.frame
+        self.frame.children.append(combo)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(130, 130),
+            size=(80, 60),
+            state_set=("SHOWING",),
+        )
+        item.parent = self.frame
+        self.frame.children.append(item)
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "Message Boxes")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_ignores_a_popup_that_is_not_open(self):
+        # The same shape, popup not open (no SHOWING state, the way an
+        # unopened menu's own item reports itself): the frame's own answer
+        # stands, exactly as it did before `_open_overlay_at` existed.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        combo = FakeNode("100%", "combo box", position=(140, 140), size=(20, 20))
+        combo.parent = self.frame
+        self.frame.children.append(combo)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(130, 130),
+            size=(80, 60),
+        )
+        item.parent = self.frame
+        self.frame.children.append(item)
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "100%")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_overlay_query_timeout_is_not_swallowed(self):
+        # A wedge during the overlay's own Collection query must raise, not
+        # be read as "no overlay" and let element_at answer the widget
+        # behind the open popup -- the invariant the rest of this module
+        # keeps, that a timeout never makes a wedged application look
+        # healthy. The overlay query asks `propagate_timeout=True` for
+        # exactly this; the combo box underneath is what a swallowed
+        # timeout would wrongly hand back.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        combo = FakeNode("100%", "combo box", position=(140, 140), size=(20, 20))
+        combo.parent = self.frame
+        self.frame.children.append(combo)
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+
+        def _hang(rule, order, count, traverse):
+            import time
+
+            time.sleep(999)  # pragma: no cover - never returns within the budget
+            return []
+
+        self.frame.get_matches = _hang
+        gui = self.backend(SessionType.X11, call_timeout=0.05)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            with self.assertRaises(pyguitest.BackendCallTimeout):
+                gui.element_at(150, 150)
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_open_popup_wins_a_second_window_stacked_over_its_owner(self):
+        # The PR #87 multi-window case the single-frame tests miss: an open
+        # popup is an override-redirect native window the WM does not list,
+        # so `window_at` cannot see it and names whatever managed window is
+        # topmost -- here the "Save As" dialog (`top=1`) stacked over the
+        # popup's own owner, the main window. Without the overlay-wins rule
+        # `_on_top` would drop the visible popup (its listing is the owner
+        # frame, not the named top window) and answer the dialog's "Files"
+        # panel. The popup is drawn above every window the source can rank,
+        # so it must win outright -- the same answer UIA's ElementFromPoint
+        # and the macOS front-most hit test already give. The owner frame's
+        # open overlay is a distinct "Input Dialogs", reachable only through
+        # the Collection query (not the frame's own point tree), so which
+        # one wins is unambiguous.
+        offsets, sizes = self._open_a_qt_dialog_over_the_main_window()
+        overlay_item = FakeNode(
+            "Input Dialogs",
+            "menu item",
+            position=(130, 130),
+            size=(90, 60),
+            state_set=("SHOWING",),
+        )
+        overlay_item.parent = self.frame
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [overlay_item]
+        source = _FakeStackingGeometrySource(4242, offsets, top=1, sizes=sizes)
+        gui = self.backend(SessionType.X11)
+        gui.set_window_geometry_source(source)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "Input Dialogs")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_keeps_the_frame_hit_when_the_popup_closes_mid_descent(self):
+        # A popup found open but closed before its own descent raises an
+        # ordinary read from `getAccessibleAtPoint` (dead node, not
+        # AttributeError), which `_descend` does not catch. That must fall
+        # back to the frame's own answer, not take the whole frame down with
+        # it and leave a single-frame lookup with None. The combo underneath
+        # is the frame's own answer the guard must preserve.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        combo = FakeNode("100%", "combo box", position=(140, 140), size=(20, 20))
+        combo.parent = self.frame
+        self.frame.children.append(combo)
+
+        class _PopupGoneComponent(FakeComponent):
+            def getAccessibleAtPoint(self, x, y, coord_type):
+                raise RuntimeError("popup closed between selection and descent")
+
+        class _PopupGoneNode(FakeNode):
+            def queryComponent(self):
+                return _PopupGoneComponent(self)
+
+        gone = _PopupGoneNode(
+            "Message Boxes",
+            "menu item",
+            position=(130, 130),
+            size=(90, 60),
+            state_set=("SHOWING",),
+        )
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [gone]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "100%")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_finds_a_popup_overhanging_its_owner(self):
+        # A popup is its own native window, placed in global coordinates,
+        # so its owner's rectangle does not bound it: a long menu on a
+        # short window runs past the bottom edge, a submenu flips outward
+        # at a screen edge. With the overlay query gated on the owner
+        # covering the point, a point in the overhang never ran it -- the
+        # owner contributed nothing and a single-frame lookup answered
+        # None for a menu item plainly drawn on screen. The owner here is
+        # 300x200; the open menu runs to y=300, and the point asked about
+        # is below the owner entirely.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        self.frame.size = (300, 200)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(100, 150),
+            size=(120, 150),
+            state_set=("SHOWING",),
+        )
+        item.parent = self.frame
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 250).name, "Message Boxes")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_popup_overhang_beats_the_window_behind_it(self):
+        # The same overhang with another window underneath -- the shape
+        # that misattributes rather than merely answering None. The menu's
+        # short owner is skipped at the containment check, so the rear
+        # toplevel's own button answered for a point the open menu is
+        # drawn on -- the very wrong answer `_open_overlay_at` exists to
+        # correct, just outside the owner's rectangle. The overlay hit
+        # must win outright here exactly as it does inside it.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        self.frame.size = (300, 200)
+        behind = FakeNode(
+            "Behind",
+            "push button",
+            position=(140, 240),
+            size=(20, 20),
+            window_position=(90, 140),
+        )
+        rear = FakeNode(
+            "Browser",
+            "frame",
+            [behind],
+            position=(50, 100),
+            size=(700, 400),
+            window_position=(0, 0),
+            pid=4242,
+        )
+        rear.parent = self.frame.parent
+        self.frame.parent.children.append(rear)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(100, 150),
+            size=(120, 150),
+            state_set=("SHOWING",),
+        )
+        item.parent = self.frame
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 250).name, "Message Boxes")
+
     def test_element_at_leaves_out_a_toplevel_the_source_cannot_place(self):
         # Untrusted and unplaceable -- the source lists nothing of this
         # window's size -- so the toplevel's (0, 0) frame must not claim
@@ -3785,17 +4138,6 @@ class TestRoleIsReadOnce(unittest.TestCase):
         self.assertEqual(
             node._role_reads, 1, ".role must be memoized, role is immutable"
         )
-
-
-try:
-    import gi as _gi_probe
-
-    _gi_probe.require_version("Atspi", "2.0")
-    from gi.repository import Atspi as _RealAtspi  # noqa: F401
-
-    _HAVE_ATSPI = True
-except Exception:
-    _HAVE_ATSPI = False
 
 
 class _CollectionRoot(FakeNode):
