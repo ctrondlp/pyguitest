@@ -3069,14 +3069,16 @@ class AtspiBackend(GUIBackend):
         applications = _run_bounded(
             self._call_timeout, lambda: list(self._tree.root.applications())
         )
-        hits: list[tuple[Any, bool, tuple | None, Any]] = []
+        hits: list[tuple[Any, bool, tuple | None, Any, bool]] = []
         for app in applications:
             if scoped and self._app_pid(app) != pid:
                 continue
             hits.extend(self._hits_in(app, x, y, scoped=scoped))
         if len(hits) > 1:
             hits = self._resolve_placements(hits, scoped=scoped)
-        for node, window, _placed_by, _frame in self._on_top(hits, x, y, scoped=scoped):
+        for node, window, _placed_by, _frame, _overlay in self._on_top(
+            hits, x, y, scoped=scoped
+        ):
             area = self._area(node, window)
             if best is None or area < best_area:
                 best, best_area = node, area
@@ -3106,7 +3108,7 @@ class AtspiBackend(GUIBackend):
         `_on_top` already had something to arbitrate for the scoped path.
         """
         resolved = []
-        for node, window, placed_by, frame in hits:
+        for node, window, placed_by, frame, overlay in hits:
             if placed_by is None and frame is not None:
                 try:
                     placement = self._placement(frame, scoped=scoped)
@@ -3116,7 +3118,7 @@ class AtspiBackend(GUIBackend):
                     placement = None
                 if placement is not None:
                     placed_by = placement[1]
-            resolved.append((node, window, placed_by, frame))
+            resolved.append((node, window, placed_by, frame, overlay))
         return resolved
 
     def _on_top(self, hits, x, y, scoped=False):
@@ -3148,10 +3150,23 @@ class AtspiBackend(GUIBackend):
         lookup has always applied, and a source that cannot resolve stacking
         is no reason to answer less than before it was wired in. One placed
         listing with nothing to hold it against stands on either path.
+
+        A hit reached through an open overlay wins outright, ahead of all of
+        that. A popup menu, menu or tooltip is drawn above every window the
+        geometry source can rank -- it is an override-redirect native window
+        the window manager does not list, so `window_at` structurally cannot
+        report it on top and would otherwise name a managed window stacked
+        over the popup's *owner*, dropping the visible popup for a widget
+        behind it. UIA's `ElementFromPoint` and the macOS backend's
+        front-most hit test already return the overlay for the same point;
+        this is what brings the AT-SPI screen path to the same answer. Where
+        two overlays somehow cover the point, specificity decides between
+        them back in `element_at`, as for any other surviving hits.
         """
-        listings = {
-            placed_by for _node, _window, placed_by, _frame in hits if placed_by
-        }
+        overlays = [hit for hit in hits if hit[4]]
+        if overlays:
+            return overlays
+        listings = {hit[2] for hit in hits if hit[2]}
         if not listings or (len(listings) < 2 and not scoped):
             return hits
         top = self._top_window_at(x, y)
@@ -3206,9 +3221,13 @@ class AtspiBackend(GUIBackend):
         `_area` needs to read its rectangle in the same space; with the
         geometry source's listing the toplevel was placed by (None for one
         hit-tested in screen coordinates), which `_on_top` needs to tell
-        two placed toplevels of one process apart; and with the frame
+        two placed toplevels of one process apart; with the frame
         itself, which `_resolve_placements` needs to retroactively resolve
-        a listing for a hit that skipped it here. `scoped` is
+        a listing for a hit that skipped it here; and with whether the node
+        was reached through an open overlay (a popup menu the frame's own
+        point query could not see into), which `_on_top` needs because such
+        a hit is drawn above every window the geometry source can rank and
+        must not be dropped for one stacked over its owner. `scoped` is
         `_source_listings`': a lookup narrowed to one process does not let
         a toplevel be placed by another process's window. The point is
         moved into that space once per toplevel, up front, and every step
@@ -3230,7 +3249,7 @@ class AtspiBackend(GUIBackend):
         geometry source does not list, or a frame reaped mid-walk, must not
         cost the main window beside it its answer.
         """
-        found: list[tuple[Any, bool, tuple | None, Any]] = []
+        found: list[tuple[Any, bool, tuple | None, Any, bool]] = []
         try:
             frames = _run_bounded(self._call_timeout, lambda: list(app.children))
         except BackendCallTimeout:
@@ -3252,11 +3271,26 @@ class AtspiBackend(GUIBackend):
                     window, px, py = True, x - ox, y - oy
                 if self._covers(frame, px, py, window):
                     descended = self._descend(frame, px, py, window)
+                    overlay_hit = False
                     if not window:
-                        overlay = self._open_overlay_at(frame, px, py)
-                        if overlay is not None:
-                            descended = self._descend(overlay, px, py)
-                    found.append((descended, window, placed_by, frame))
+                        # The overlay lookup and its descent are guarded
+                        # together: a popup that closes between being found
+                        # and being descended raises an ordinary read, and
+                        # that must fall back to the frame's own answer, not
+                        # lose the whole frame to the outer `continue` and
+                        # leave a single-frame lookup with nothing. A
+                        # `BackendCallTimeout` still propagates -- a wedge is
+                        # not a closed popup.
+                        try:
+                            overlay = self._open_overlay_at(frame, px, py)
+                            if overlay is not None:
+                                descended = self._descend(overlay, px, py)
+                                overlay_hit = True
+                        except BackendCallTimeout:
+                            raise
+                        except Exception:  # noqa: BLE001 - popup gone: keep the frame hit
+                            overlay_hit = False
+                    found.append((descended, window, placed_by, frame, overlay_hit))
             except BackendCallTimeout:
                 raise
             except Exception:  # noqa: BLE001 - a frame gone mid-walk is not an error

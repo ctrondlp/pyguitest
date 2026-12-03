@@ -3466,6 +3466,83 @@ class TestAppCoordsTrustworthy(AtspiTestCase):
             with self.assertRaises(pyguitest.BackendCallTimeout):
                 gui.element_at(150, 150)
 
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_open_popup_wins_a_second_window_stacked_over_its_owner(self):
+        # The PR #87 multi-window case the single-frame tests miss: an open
+        # popup is an override-redirect native window the WM does not list,
+        # so `window_at` cannot see it and names whatever managed window is
+        # topmost -- here the "Save As" dialog (`top=1`) stacked over the
+        # popup's own owner, the main window. Without the overlay-wins rule
+        # `_on_top` would drop the visible popup (its listing is the owner
+        # frame, not the named top window) and answer the dialog's "Files"
+        # panel. The popup is drawn above every window the source can rank,
+        # so it must win outright -- the same answer UIA's ElementFromPoint
+        # and the macOS front-most hit test already give. The owner frame's
+        # open overlay is a distinct "Input Dialogs", reachable only through
+        # the Collection query (not the frame's own point tree), so which
+        # one wins is unambiguous.
+        offsets, sizes = self._open_a_qt_dialog_over_the_main_window()
+        overlay_item = FakeNode(
+            "Input Dialogs",
+            "menu item",
+            position=(130, 130),
+            size=(90, 60),
+            state_set=("SHOWING",),
+        )
+        overlay_item.parent = self.frame
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [overlay_item]
+        source = _FakeStackingGeometrySource(4242, offsets, top=1, sizes=sizes)
+        gui = self.backend(SessionType.X11)
+        gui.set_window_geometry_source(source)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "Input Dialogs")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_keeps_the_frame_hit_when_the_popup_closes_mid_descent(self):
+        # A popup found open but closed before its own descent raises an
+        # ordinary read from `getAccessibleAtPoint` (dead node, not
+        # AttributeError), which `_descend` does not catch. That must fall
+        # back to the frame's own answer, not take the whole frame down with
+        # it and leave a single-frame lookup with None. The combo underneath
+        # is the frame's own answer the guard must preserve.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        combo = FakeNode("100%", "combo box", position=(140, 140), size=(20, 20))
+        combo.parent = self.frame
+        self.frame.children.append(combo)
+
+        class _PopupGoneComponent(FakeComponent):
+            def getAccessibleAtPoint(self, x, y, coord_type):
+                raise RuntimeError("popup closed between selection and descent")
+
+        class _PopupGoneNode(FakeNode):
+            def queryComponent(self):
+                return _PopupGoneComponent(self)
+
+        gone = _PopupGoneNode(
+            "Message Boxes",
+            "menu item",
+            position=(130, 130),
+            size=(90, 60),
+            state_set=("SHOWING",),
+        )
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [gone]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 150).name, "100%")
+
     def test_element_at_leaves_out_a_toplevel_the_source_cannot_place(self):
         # Untrusted and unplaceable -- the source lists nothing of this
         # window's size -- so the toplevel's (0, 0) frame must not claim
