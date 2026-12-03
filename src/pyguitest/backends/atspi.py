@@ -3227,7 +3227,12 @@ class AtspiBackend(GUIBackend):
         was reached through an open overlay (a popup menu the frame's own
         point query could not see into), which `_on_top` needs because such
         a hit is drawn above every window the geometry source can rank and
-        must not be dropped for one stacked over its owner. `scoped` is
+        must not be dropped for one stacked over its owner. The overlay is
+        looked for whether or not the frame's own rectangle covers the
+        point -- a popup overhanging its owner is the owner's to answer for
+        in a region the owner does not cover -- so a toplevel the point
+        lies outside of can still contribute a hit, through its popup
+        alone. `scoped` is
         `_source_listings`': a lookup narrowed to one process does not let
         a toplevel be placed by another process's window. The point is
         moved into that space once per toplevel, up front, and every step
@@ -3269,27 +3274,36 @@ class AtspiBackend(GUIBackend):
                         continue
                     (ox, oy), placed_by = placement
                     window, px, py = True, x - ox, y - oy
+                descended = None
                 if self._covers(frame, px, py, window):
                     descended = self._descend(frame, px, py, window)
-                    overlay_hit = False
-                    if not window:
-                        # The overlay lookup and its descent are guarded
-                        # together: a popup that closes between being found
-                        # and being descended raises an ordinary read, and
-                        # that must fall back to the frame's own answer, not
-                        # lose the whole frame to the outer `continue` and
-                        # leave a single-frame lookup with nothing. A
-                        # `BackendCallTimeout` still propagates -- a wedge is
-                        # not a closed popup.
-                        try:
-                            overlay = self._open_overlay_at(frame, px, py)
-                            if overlay is not None:
-                                descended = self._descend(overlay, px, py)
-                                overlay_hit = True
-                        except BackendCallTimeout:
-                            raise
-                        except Exception:  # noqa: BLE001 - popup gone: keep the frame hit
-                            overlay_hit = False
+                overlay_hit = False
+                if not window:
+                    # Asked whether or not the frame itself covers the
+                    # point: a popup is a separate native window placed in
+                    # global coordinates, which the owner's own rectangle
+                    # does not bound -- a long menu overhangs a short
+                    # window's bottom edge, a submenu flips outward at a
+                    # screen edge -- so gating this on the owner's coverage
+                    # lost every hit in the overhang to whatever sat behind
+                    # the popup there. The lookup and its descent are
+                    # guarded together: a popup that closes between being
+                    # found and being descended raises an ordinary read, and
+                    # that must fall back to the frame's own answer, not
+                    # lose the whole frame to the outer `continue` and
+                    # leave a single-frame lookup with nothing. A
+                    # `BackendCallTimeout` still propagates -- a wedge is
+                    # not a closed popup.
+                    try:
+                        overlay = self._open_overlay_at(frame, px, py)
+                        if overlay is not None:
+                            descended = self._descend(overlay, px, py)
+                            overlay_hit = True
+                    except BackendCallTimeout:
+                        raise
+                    except Exception:  # noqa: BLE001 - popup gone: keep the frame hit
+                        overlay_hit = False
+                if descended is not None:
                     found.append((descended, window, placed_by, frame, overlay_hit))
             except BackendCallTimeout:
                 raise
@@ -3327,7 +3341,14 @@ class AtspiBackend(GUIBackend):
         live: a "Tools" menu, open over the toolbar's own "100%" combo
         box, both covering one point -- the frame answered the combo box,
         and the menu, being the thing actually on screen there, has to win
-        instead.
+        instead. Being its own native window, placed in global
+        coordinates, the popup is not bounded by its owner's rectangle
+        either -- a long menu overhangs a short window's bottom edge, a
+        submenu flips outward at a screen edge -- which is why `_hits_in`
+        asks this of every frame and not just the ones covering the point:
+        gated on the owner's coverage, every hit in the overhang went to
+        whatever sat behind the popup there, the same wrong answer this
+        exists to correct.
 
         Screen coordinates only, which is why there is no `window`
         parameter: a popup is its own surface, so its WINDOW extents are
@@ -3340,9 +3361,10 @@ class AtspiBackend(GUIBackend):
         Collection-gated like `_collection_candidates`, which this calls:
         an app that does not advertise Collection is asked nothing, rather
         than walked node by node on every single `element_at` call -- this
-        runs on every covering frame, not just once ambiguity is already
-        known to exist, so it must stay a single bounded round trip or
-        skip itself entirely. `propagate_timeout=True` because a wedge
+        runs on every frame of every application the lookup sweeps,
+        covering or not, not just once ambiguity is already known to
+        exist, so it must stay a single bounded round trip or skip itself
+        entirely. `propagate_timeout=True` because a wedge
         during that query must raise, not read as "no overlay" and let
         `element_at` answer the widget behind the popup -- `_hits_in`'s own
         `BackendCallTimeout` re-raise then carries it out, as for every

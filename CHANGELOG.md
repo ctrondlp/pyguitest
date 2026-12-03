@@ -31,16 +31,25 @@ are below.
   only ever walks the surface it is asked about; an open `popup menu` / `menu`
   / `tool tip` is a separate native window, so a menu drawn over the frame's
   own toolbar lost every hit to whatever was underneath it. `element_at()`
-  now also asks each covering frame, through the same AT-SPI Collection query
+  now also asks each frame, through the same AT-SPI Collection query
   `find_elements()` already uses, for a currently-`SHOWING` overlay of those
   roles covering the point and prefers it — an open popup is by definition
-  what is drawn on top. Screen coordinates only, since a popup's WINDOW
-  extents are relative to itself rather than to the frame the point was moved
-  into; a toolkit that draws its popups inside the window surface (GTK4
-  popovers) is one the frame's own query can already see into. Verified live
+  what is drawn on top. Each frame, not each *covering* frame: a popup is
+  placed in global coordinates, so a long menu overhangs a short window's
+  bottom edge and a submenu flips outward at a screen edge, and a point in
+  the overhang lies over the popup while lying outside its owner — asked
+  only where the owner's own rectangle covered the point, those hits still
+  went to whatever sat behind the popup. Screen coordinates only, since a
+  popup's WINDOW extents are relative to itself rather than to the frame
+  the point was moved into; a toolkit that draws its popups inside the
+  window surface (GTK4 popovers) is one the frame's own query can already
+  see into. Verified live
   on GhostBSD at every stage with the UI open — top menu item, nested submenu
   item, modal-dialog `OK` — with closed-menu and ordinary lookups unchanged,
-  and the COSMIC Wayland scoped path unregressed.
+  and the COSMIC Wayland scoped path unregressed; the overhang A/B'd live on
+  GhostBSD/MATE and Mint/Cinnamon, where a point over an open menu below its
+  owner's bottom edge answered the desktop's own icon view before this fix
+  and the menu item after.
 
 - **`element_at()` on X11 could not rank two trustworthy overlapping
   toplevels of one process.** Where screen coordinates are already

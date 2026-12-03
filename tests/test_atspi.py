@@ -3543,6 +3543,88 @@ class TestAppCoordsTrustworthy(AtspiTestCase):
         with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
             self.assertEqual(gui.element_at(150, 150).name, "100%")
 
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_finds_a_popup_overhanging_its_owner(self):
+        # A popup is its own native window, placed in global coordinates,
+        # so its owner's rectangle does not bound it: a long menu on a
+        # short window runs past the bottom edge, a submenu flips outward
+        # at a screen edge. With the overlay query gated on the owner
+        # covering the point, a point in the overhang never ran it -- the
+        # owner contributed nothing and a single-frame lookup answered
+        # None for a menu item plainly drawn on screen. The owner here is
+        # 300x200; the open menu runs to y=300, and the point asked about
+        # is below the owner entirely.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        self.frame.size = (300, 200)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(100, 150),
+            size=(120, 150),
+            state_set=("SHOWING",),
+        )
+        item.parent = self.frame
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 250).name, "Message Boxes")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_element_at_popup_overhang_beats_the_window_behind_it(self):
+        # The same overhang with another window underneath -- the shape
+        # that misattributes rather than merely answering None. The menu's
+        # short owner is skipped at the containment check, so the rear
+        # toplevel's own button answered for a point the open menu is
+        # drawn on -- the very wrong answer `_open_overlay_at` exists to
+        # correct, just outside the owner's rectangle. The overlay hit
+        # must win outright here exactly as it does inside it.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        self.frame.size = (300, 200)
+        behind = FakeNode(
+            "Behind",
+            "push button",
+            position=(140, 240),
+            size=(20, 20),
+            window_position=(90, 140),
+        )
+        rear = FakeNode(
+            "Browser",
+            "frame",
+            [behind],
+            position=(50, 100),
+            size=(700, 400),
+            window_position=(0, 0),
+            pid=4242,
+        )
+        rear.parent = self.frame.parent
+        self.frame.parent.children.append(rear)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(100, 150),
+            size=(120, 150),
+            state_set=("SHOWING",),
+        )
+        item.parent = self.frame
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(150, 250).name, "Message Boxes")
+
     def test_element_at_leaves_out_a_toplevel_the_source_cannot_place(self):
         # Untrusted and unplaceable -- the source lists nothing of this
         # window's size -- so the toplevel's (0, 0) frame must not claim
