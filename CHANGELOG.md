@@ -7,6 +7,44 @@ All notable changes to pyguitest are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.34.0] — 2026-12-04
+
+A minor for a changed answer: a session that names no desktop but has a live
+one — the shape an SSH shell onto a Wayland box takes — now identifies its
+compositor from the session bus, so `connect()` composes the compositor's own
+backends and `supports()` reports what they add where it previously fell back
+to a generic session with none of them. No call is added or removed and no
+signature changes.
+
+### Fixed
+
+- **An SSH session no longer detects a live KDE desktop as `OTHER`.**
+  Compositor detection read only the desktop-name variables
+  (`XDG_CURRENT_DESKTOP` and friends), which are login-session decorations
+  an SSH shell never inherits — so a shell onto a KDE box with just
+  `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` exported detected
+  `OTHER` and silently composed without every KWin member (no kdotool, no
+  kwinevents, no kscreen; measured live 2026-11-26). Where those variables
+  name nobody and a compositor provably exists, detection now asks the
+  session bus — `org.kde.KWin`, then `org.gnome.Shell`, the two names the
+  kwinevents and gnomeshell backends already depend on — through a
+  `dbus-send` subprocess (never in-process Gio, for
+  `toolkit_accessibility`'s documented reason), and keeps `OTHER` when the
+  question cannot be asked or nothing is owned. The bare-X `NONE` answers
+  deliberately do not probe: the session bus is per-user, not per-display,
+  so a private Xvfb on a desktop box would misdetect as that desktop's
+  compositor. A/B live on three boxes, each swapping one file between runs:
+  Fedora 44 KDE detected `OTHER` before and `KWIN` after — and the composed
+  backend went from six members at 13 capabilities to nine at 22, the three
+  KWin members (`kdotool`, `kwinevents`, `kscreen`) that the old `OTHER`
+  silently dropped; Debian GNOME detected `OTHER` before and `MUTTER` after
+  (`org.gnome.Shell` owned); and Pop!_OS COSMIC stayed `OTHER` both ways,
+  since neither name is owned there — the probe declines rather than
+  guessing, which is why COSMIC is omitted from it. An explicitly named
+  desktop is still authoritative — COSMIC with its own
+  `XDG_CURRENT_DESKTOP` still composes `cosmic` — the bus is a fallback,
+  not a veto.
+
 ## [0.33.0] — 2026-12-02
 
 A minor for one changed answer: on X11, `element_at()` over a coordinate an
@@ -8115,7 +8153,8 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
-[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.33.0...HEAD
+[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/ctrondlp/pyguitest/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/ctrondlp/pyguitest/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/ctrondlp/pyguitest/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/ctrondlp/pyguitest/compare/v0.30.0...v0.31.0
