@@ -1699,6 +1699,72 @@ def _desktop_name(env: Mapping[str, str]) -> str:
     )
 
 
+# Well-known session-bus names whose owner identifies the compositor, in
+# the order they are asked. Only names this package already depends on
+# elsewhere: kwinevents scripts against `org.kde.KWin`, and the gnomeshell
+# extension lives on `org.gnome.Shell` -- so an owner here is the same
+# process those backends talk to, not a guess about naming conventions.
+# COSMIC is deliberately absent: no bus name of cosmic-comp's has been
+# measured as reliably present, and a wrong entry would turn "unknown"
+# into a confident misidentification.
+_COMPOSITOR_BUS_NAMES: tuple[tuple[str, Compositor], ...] = (
+    ("org.kde.KWin", Compositor.KWIN),
+    ("org.gnome.Shell", Compositor.MUTTER),
+)
+
+
+def _compositor_from_bus(env: Mapping[str, str]) -> Compositor | None:
+    """Ask the session bus who is compositing, where the env names nobody.
+
+    The fallback for a session reached over SSH with only
+    `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` exported -- the
+    desktop-name variables are login-session decorations an SSH shell does
+    not inherit, and without them a live KDE box detects as OTHER, which
+    silently composes without every KWin member (measured 2026-11-26). The
+    bus address points into the same `/run/user/<uid>` session the
+    compositor owns, so an owner of one of the names above is that
+    session's compositor.
+
+    Asked through `dbus-send`, a subprocess, never in-process Gio:
+    `toolkit_accessibility` documents why -- GDBus caches the session bus
+    for the life of the process, which breaks any test that swaps
+    `$DBUS_SESSION_BUS_ADDRESS` for a private daemon.
+
+    None -- not a Compositor -- when the question cannot be asked (no bus
+    address in `env`, no `dbus-send`, a timeout) or no name is owned; the
+    caller keeps its own answer then. Reply parsed from the measured shape
+    of `--print-reply=literal`: `boolean true` on its own line.
+    """
+    address = env.get("DBUS_SESSION_BUS_ADDRESS")
+    if not address:
+        return None
+    for name, compositor in _COMPOSITOR_BUS_NAMES:
+        try:
+            result = subprocess.run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply=literal",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.NameHasOwner",
+                    f"string:{name}",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=_GSETTINGS_TIMEOUT,
+                # The given mapping's address, not this process's: detect()
+                # answers for the env it was handed.
+                env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": address},
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode == 0 and result.stdout.split() == ["boolean", "true"]:
+            return compositor
+    return None
+
+
 def _compositor(env: Mapping[str, str], session_type: SessionType) -> Compositor:
     """Identify the compositor family from the desktop name."""
     if session_type is SessionType.WIN32:
@@ -1751,8 +1817,16 @@ def _compositor(env: Mapping[str, str], session_type: SessionType) -> Compositor
         return Compositor.WLROOTS
     # WAYLAND_DISPLAY being set proves a compositor is running even when
     # none of the desktop-name variables identify which one -- NONE means
-    # "no compositor", which would be a contradiction here.
+    # "no compositor", which would be a contradiction here. Before settling
+    # for OTHER, ask the session bus: a compositor provably exists on this
+    # path, so an owned org.kde.KWin / org.gnome.Shell names it. The bare-X
+    # NONE branches above deliberately do NOT probe -- the session bus is
+    # per-user, not per-display, so a private Xvfb on a desktop box would
+    # misdetect as that desktop's compositor.
     if haystack.strip() or env.get("WAYLAND_DISPLAY"):
+        probed = _compositor_from_bus(env)
+        if probed is not None:
+            return probed
         return Compositor.OTHER
     return Compositor.NONE
 

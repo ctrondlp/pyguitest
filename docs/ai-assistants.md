@@ -122,6 +122,14 @@ rules below are one shape of that mistake.
 
 ## A correct script, end to end
 
+This is the shape of a correct script rather than one to run: the element
+names belong to an imagined editor, because no stock GNOME Text Editor
+presents a `Document` text field, a `Save` button, or a label that answers
+`Saved` — what matters here is the shape an assistant should produce. For a
+script that runs as written,
+[`examples/04_drive_an_editor.py`](../examples/04_drive_an_editor.py)
+launches a real editor, types into it and closes it.
+
 ```python
 import unittest
 

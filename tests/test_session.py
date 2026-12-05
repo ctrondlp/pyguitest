@@ -296,9 +296,117 @@ class TestCompositorDetection(unittest.TestCase):
     def test_unnamed_wayland_compositor_is_other_not_none(self):
         # Regression: NONE means "no compositor", which contradicts
         # WAYLAND_DISPLAY being set at all -- a Wayland session cannot exist
-        # without one, even when nothing names which one.
+        # without one, even when nothing names which one. No bus address is
+        # passed, so the fallback probe has nothing to ask either.
         e = linux_detect(env(WAYLAND_DISPLAY="wayland-0"))
         self.assertIs(e.compositor, Compositor.OTHER)
+
+    @staticmethod
+    def _bus_owning(owned_name):
+        """A subprocess.run double answering NameHasOwner for one owner.
+
+        Refuses any command that is not the probe's dbus-send: nothing
+        else in detect()'s path runs a subprocess, and this keeps it that
+        way.
+        """
+
+        def run(args, **kwargs):
+            if args[0] != "dbus-send":
+                raise AssertionError(f"unexpected subprocess in detect(): {args}")
+            asked = args[-1].removeprefix("string:")
+            answer = "true" if asked == owned_name else "false"
+            return subprocess.CompletedProcess(
+                args, 0, stdout=f"   boolean {answer}\n", stderr=""
+            )
+
+        return run
+
+    def test_an_unnamed_wayland_session_with_a_bus_asks_the_bus(self):
+        # The SSH shape: WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS
+        # exported from /run/user/<uid> and nothing else -- the
+        # desktop-name variables are login-session decorations an SSH
+        # shell never inherits. The bus address reaches the same session
+        # the compositor owns, so an owned org.kde.KWin names KWin where
+        # the env named nobody (a live KDE box detected OTHER here and
+        # silently composed without every KWin member, 2026-11-26).
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=self._bus_owning("org.kde.KWin")
+        ):
+            e = linux_detect(
+                env(
+                    WAYLAND_DISPLAY="wayland-0",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.KWIN)
+
+    def test_the_bus_fallback_identifies_mutter_past_an_unowned_kwin_name(self):
+        # org.kde.KWin is asked first and answers false; the probe must
+        # read that as "keep asking", not as an owner.
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=self._bus_owning("org.gnome.Shell")
+        ):
+            e = linux_detect(
+                env(
+                    WAYLAND_DISPLAY="wayland-0",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.MUTTER)
+
+    def test_a_bus_owning_no_compositor_name_stays_other(self):
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=self._bus_owning("nothing")
+        ):
+            e = linux_detect(
+                env(
+                    WAYLAND_DISPLAY="wayland-0",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.OTHER)
+
+    def test_a_missing_dbus_send_stays_other(self):
+        # No dbus-send on the box is the probe's problem, never the
+        # caller's: the answer falls back to OTHER exactly as before.
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=OSError("no dbus-send")
+        ):
+            e = linux_detect(
+                env(
+                    WAYLAND_DISPLAY="wayland-0",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.OTHER)
+
+    def test_a_recognized_desktop_name_never_asks_the_bus(self):
+        # The env is authoritative where it names a compositor; the bus is
+        # a fallback, not a veto.
+        with mock.patch.object(session.subprocess, "run") as run:
+            e = linux_detect(
+                env(
+                    WAYLAND_DISPLAY="wayland-0",
+                    XDG_CURRENT_DESKTOP="KDE",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.KWIN)
+        run.assert_not_called()
+
+    def test_a_bare_x_session_never_asks_the_bus(self):
+        # The session bus is per-user, not per-display: a private Xvfb on
+        # a desktop box would misdetect as the desktop's own compositor if
+        # the NONE branches probed. They deliberately do not.
+        with mock.patch.object(session.subprocess, "run") as run:
+            e = linux_detect(
+                env(
+                    DISPLAY=":99",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.NONE)
+        run.assert_not_called()
 
 
 class TestDesktopName(unittest.TestCase):

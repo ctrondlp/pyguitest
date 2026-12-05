@@ -20,6 +20,7 @@ X11::GUITest. For what it is and how to install it, start at the
 | [api.md](api.md) | Every public class, method and enum, with the capability each one requires. Generated from the source |
 | [install.md](install.md) | What each backend needs, per distribution — the companion to `pyguitest doctor` |
 | [input.md](input.md) | Injecting pointer and keyboard input: permissions, keymap safety, libei, the portal |
+| [security.md](security.md) | Trust boundaries: what privilege each injection path needs, what it can reach, and what a recording holds |
 | [validation.md](validation.md) | What has actually been run against a real desktop, and what has not |
 | [ai-assistants.md](ai-assistants.md) | Rules for a coding assistant generating pyguitest code |
 
