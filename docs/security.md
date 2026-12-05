@@ -27,9 +27,13 @@ keyboard hook, for instance), but nothing an application does in its normal
 event handling tells them apart, and detection is not the security boundary
 in any case. The question that matters is "who is allowed to inject, and what
 can they reach once they are", and the answer differs sharply by path.
-pyguitest never silently picks a more privileged one than it has to: it
-composes a backend from what the session already permits, and refuses rather
-than escalating when it cannot.
+pyguitest composes a backend from what the session already grants *without
+prompting*, and never escalates to a privilege it has not been given. That
+is not the same as always minimizing reach: because the consent-gated paths
+(libei, portal) are opt-in — a dialog would block an unattended run — a
+plain `connect()` settles on the in-process paths (uinput, XTEST), which are
+the broader-reaching ones. Choosing the narrower, consent-gated path is a
+decision you make by naming it, covered below.
 
 ## The Linux paths, weakest boundary first
 
@@ -107,8 +111,13 @@ grant is filed under Accessibility in System Settings but is specifically
 assuming the broader Accessibility privilege implies it. The boundary is
 Apple's per-app consent: the specific binary running pyguitest (the terminal,
 the IDE, the CI agent) must be granted it, and that grant is visible and
-revocable in System Settings. Reading the pointer position needs no grant;
-only posting does.
+revocable in System Settings. One catch over SSH, where much test driving
+happens: TCC attributes the grant to the process that spawned the run, and an
+SSH session's is the SSH service (commonly surfaced as `sshd-keygen-wrapper`),
+not the terminal you granted — so an SSH-launched run can stay blocked even
+with the terminal authorized, and the grant has to be given to whatever TCC
+actually names. Reading the pointer position needs no grant; only posting
+does.
 
 ## Reading is a capability too
 
@@ -119,8 +128,11 @@ exported trees, text fields included. This is independent of the display
 server: it holds on a native Wayland session exactly as on X11, because the
 bus, not the compositor, is what exposes the tree. What Wayland narrows is
 different, and narrower than it may seem — a client is not told where other
-windows sit on screen, so element *geometry* is withheld
-(`ELEMENT_GEOMETRY`), not the tree's *contents*. The boundary for reading is
+windows sit on screen, so element *geometry* is withheld by default
+(`ELEMENT_GEOMETRY`), not the tree's *contents*. (That withholding lifts when
+something can supply the missing window positions — the GNOME Shell extension
+does, and then geometry is answered even on Wayland.) The boundary for
+reading is
 access to the accessibility bus; treat reaching it as the ability to read
 every registered application's UI.
 

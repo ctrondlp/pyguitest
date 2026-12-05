@@ -143,6 +143,8 @@ class SaveTest(unittest.TestCase):
         cls.gui = pyguitest.connect()
         if not cls.gui.supports(Capability.ELEMENT_ACTION):
             raise unittest.SkipTest("no accessible elements on this session")
+        if not cls.gui.supports(Capability.WINDOW_LIST):
+            raise unittest.SkipTest("no window listing on this session")
 
     @classmethod
     def tearDownClass(cls):
