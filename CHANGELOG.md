@@ -7,6 +7,22 @@ All notable changes to pyguitest are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Windows `wait(timeout=...)` could ask the kernel for one millisecond
+  more than the caller gave it.** The deadline was computed as
+  `monotonic() + timeout`, and `(now + 5.0) - now` exceeds `5.0` by one ulp
+  of `now` whenever the sum crosses a binade boundary and rounds up — which
+  the deliberate round-up to whole milliseconds then inflated into a full
+  extra millisecond. Whether that happened depended on the host's clock
+  magnitude, so the suite's own `[0, 5000]` pin passed or failed by lottery;
+  a `windows-latest` runner drew the losing float and measured `[0, 5001]`.
+  The slice is now computed from the elapsed time,
+  `timeout - (now - start)`, which two reads on the same coarse-clock tick
+  subtract to exactly zero, so the wait never exceeds the timeout asked for
+  on any host — pinned by a regression test whose clock value provably
+  inflated under the old arithmetic.
+
 ## [0.34.0] — 2026-12-04
 
 A minor for a changed answer: a session that names no desktop but has a live

@@ -240,6 +240,28 @@ class TestWaitTimeouts(unittest.TestCase):
         self.assertEqual(process.wait(timeout=5), 1)
         self.assertEqual(kernel32.asked_ms, [0, 5000])
 
+    def test_the_slice_never_exceeds_the_timeout_whatever_the_clock_reads(self):
+        """A clock value must not buy the caller an extra millisecond.
+
+        The deadline used to be computed as `monotonic() + timeout`, and
+        `(now + 5.0) - now` exceeds 5.0 by one ulp of `now` whenever the sum
+        crosses a binade boundary and rounds up -- which `math.ceil` then
+        inflates to a whole extra millisecond. Whether that happens depends
+        on the host's clock magnitude, so the test above passed or failed by
+        lottery: measured on a windows-latest runner as `[0, 5001]`. This
+        value is one that provably inflated under the old arithmetic, read
+        twice on the same tick the way a coarse clock answers two close
+        calls.
+        """
+        poisoned = (2.0**20 - 5.0) + 3 * 2.0**-33  # (x + 5.0) - x == 5.0 + 2**-33
+        kernel32 = _FakeKernel32(waits=[winapp._WAIT_TIMEOUT, winapp._WAIT_OBJECT_0])
+        process = packaged(kernel32)
+        with mock.patch.object(
+            winapp.time, "monotonic", side_effect=[poisoned, poisoned]
+        ):
+            self.assertEqual(process.wait(timeout=5), 1)
+        self.assertEqual(kernel32.asked_ms, [0, 5000])
+
     def test_a_zero_timeout_asks_the_kernel_before_refusing(self):
         # A process can be gone without this object having latched a
         # returncode for it, and the deadline check used to run first -- so
