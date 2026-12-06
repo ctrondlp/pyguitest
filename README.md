@@ -413,8 +413,15 @@ flags works unchanged.
   distribution, and how capture picks a path
 - [docs/input.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/input.md) — injecting pointer and keyboard input:
   permissions, daemons, keymap safety, libei and the portal
+- [python-libei](https://github.com/ctrondlp/python-libei) — the sibling
+  package behind the `eiinput` backend: ctypes bindings for libei, EIS and
+  the portal negotiation
+- [docs/macos.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/macos.md) — the Mac, symptom first: which grant
+  each failure names, and the locked-machine trap
 - [docs/validation.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/validation.md) — what has been run against a real
   desktop, and what has not
+- [docs/glossary.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/glossary.md) — the vocabulary, defined once:
+  element vs window, injection vs capture, backend, capability, session types
 - [docs/ai-assistants.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/ai-assistants.md) — rules for a coding
   assistant generating pyguitest code
 - [testable-guis.md][testable-guis] — how to build a GUI that can be tested

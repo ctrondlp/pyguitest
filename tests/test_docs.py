@@ -56,6 +56,42 @@ def heading_slug(heading):
     return re.sub(r"-+", "-", text.replace(" ", "-")).strip("-")
 
 
+def github_slugs(text):
+    """Every anchor GitHub's own slugger mints for a page, byte-exact.
+
+    `heading_slug` above is deliberately forgiving so its callers can ask "is
+    there a section for this"; this is the other question — "does this exact
+    anchor exist on github.com" — and the differences are precisely what the
+    forgiving form forgives: leading and trailing dashes are *kept* (a heading
+    naming `--flag` slugs to `#--flag`), dash runs are kept, and a repeated
+    heading gets `-1`, `-2`, … suffixes in document order. The recorder repo
+    shipped a contents entry that resolved under the forgiving comparison and
+    scrolled nowhere on GitHub, which is the failure this exists to catch.
+    Explicit `<a id>` anchors are included as written.
+    """
+    slugs = set(_EXPLICIT_ANCHOR.findall(text))
+    in_code = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        match = re.match(r"^#{1,6} (.+)$", line)
+        if not match:
+            continue
+        heading = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", match.group(1).strip())
+        heading = heading.replace("`", "")
+        slug = re.sub(r"[^\w\- ]", "", heading.lower(), flags=re.ASCII)
+        slug = slug.replace(" ", "-")
+        candidate, n = slug, 0
+        while candidate in slugs:
+            n += 1
+            candidate = f"{slug}-{n}"
+        slugs.add(candidate)
+    return slugs
+
+
 def declared_extras():
     """Extra names from [project.optional-dependencies], without a TOML parser.
 
@@ -322,6 +358,47 @@ class TestLinksAndAnchorsResolve(unittest.TestCase):
                         f"{page.name} links to #{target} with no such heading",
                     )
         self.assertGreater(seen, 20)
+
+    def test_every_anchor_is_byte_exact_on_github(self):
+        """The failure the forgiving comparison forgives: a wrong-by-a-dash anchor.
+
+        `heading_slug` collapses dash runs and trims the ends so the tests
+        above can ask "is there a section"; GitHub's slugger does neither, so
+        an anchor can pass them all and still scroll nowhere on the rendered
+        page — a heading naming a `--flag` slugs with both dashes kept. This
+        asks the byte-exact question for every in-page anchor and every
+        cross-page fragment, against `github_slugs`.
+        """
+        slugs_for = {
+            page.resolve(): github_slugs(page.read_text(encoding="utf-8"))
+            for page in self.pages()
+        }
+        seen = 0
+        cross = 0
+        for page in self.pages():
+            text = page.read_text(encoding="utf-8")
+            for target in _INLINE_LINK.findall(text):
+                if target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                path, _, fragment = target.partition("#")
+                if not fragment:
+                    continue
+                destination = (page.parent / path).resolve() if path else page.resolve()
+                cross += bool(path)
+                if destination not in slugs_for:
+                    continue
+                seen += 1
+                with self.subTest(page=page.name, target=target):
+                    self.assertIn(
+                        fragment.lower(),
+                        slugs_for[destination],
+                        f"{page.name} links to #{fragment}, which is not the "
+                        "anchor GitHub mints for any heading there",
+                    )
+        self.assertGreater(seen, 20)
+        # Cross-page fragments are the half that silently vanishes when path
+        # resolution stops matching the page set; prove some were checked.
+        self.assertGreater(cross, 5)
 
     def test_a_link_lands_on_the_entry_its_label_names(self):
         """The failure every test above is blind to: the *wrong* heading.
