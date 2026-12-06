@@ -280,10 +280,10 @@ class PackagedAppProcess:
             self._wait_slice(_INFINITE, None)
             assert self.returncode is not None
             return self.returncode
-        deadline = time.monotonic() + timeout
+        start = time.monotonic()
         self._wait_slice(0, timeout)
         while self.returncode is None:
-            remaining = deadline - time.monotonic()
+            remaining = timeout - (time.monotonic() - start)
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(self.args, timeout)
             # Rounded up, not truncated: `int()` turns the sub-millisecond
@@ -291,6 +291,12 @@ class PackagedAppProcess:
             # shorter than the caller asked for, and a timeout that expires
             # early is the bug this method is otherwise fixing. The deadline
             # re-check above is what keeps the rounding from overshooting.
+            # Computed from the elapsed time rather than from an absolute
+            # deadline, because `(now + timeout) - now` can exceed `timeout`
+            # by one ulp of `now` -- and the ceil then inflates that ulp into
+            # a whole extra millisecond. Two clock reads on the same tick
+            # subtract to exactly zero, so `remaining` never exceeds the
+            # timeout asked for, whatever the clock's magnitude on this host.
             slice_ms = min(math.ceil(remaining * 1000), _MAX_WAIT_MS)
             self._wait_slice(slice_ms, timeout)
         return self.returncode
