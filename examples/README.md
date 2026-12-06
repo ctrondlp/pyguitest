@@ -29,8 +29,9 @@ needs.
 Every script checks `gui.supports(...)` before it acts and exits with an
 explanation if the desktop cannot do it. That is the intended pattern: what
 is available differs by desktop, and a script should say so rather than fail
-obscurely. On macOS, the examples that inject input need `macquartz`, which a
-plain `connect()` does not select — see
+obscurely. On macOS, the examples that inject input need the PostEvent
+grant: a plain `connect()` composes `macquartz`, but it preflights rather
+than asks, so input capabilities appear only once the grant is on — see
 [install.md](../docs/install.md#connecting-with-input).
 
 `06_a_real_test.py` is a `unittest` file rather than a top-to-bottom script,
@@ -47,7 +48,7 @@ The leading digit matters only if you widen the pattern to include the file
 -- a discovered module has to be importable, and `06_a_real_test` is not a
 valid module name. Your own test files will have neither problem.
 
-What each desktop supports is summarised in the project
+What each desktop supports is summarized in the project
 [README](../README.md#what-works-where); setup for elements, input and
 capture is in [install.md](../docs/install.md) and
 [input.md](../docs/input.md).

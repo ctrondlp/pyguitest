@@ -72,8 +72,9 @@ assistive-technology client reads every widget of every application, with
 each widget's extents. On Wayland those extents are *window-relative*,
 because a client is never told its own position on screen. Add the
 toplevel's origin and they become screen coordinates. Without it, a GUI
-test can find the OK button and cannot click it — the two halves are one
-addition apart.
+test can find the OK button and cannot click it *as a user would* — the
+accessible action still fires, but nothing can aim a real pointer at it —
+and the two halves are one addition apart.
 
 **What we do today.** `AtspiBackend` refuses. On a Wayland session it
 withdraws `WINDOW_GEOMETRY` from its own capability set rather than

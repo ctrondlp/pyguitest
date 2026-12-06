@@ -17,7 +17,7 @@ Run this and paste the full output below:
 
     pyguitest debug
 
-(or `python3 -m pyguitest debug` from a checkout). Add --json if you would
+(or `PYTHONPATH=src python3 -m pyguitest debug` from a checkout). Add --json if you would
 rather attach a file. This reports package/Python versions, every
 environment probe -- not only the ones that came back true -- each
 detected tool's own --version, and whether the process is running inside a

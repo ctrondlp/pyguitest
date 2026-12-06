@@ -48,15 +48,17 @@ set through the same API. Discovering which one you are on is what
   X11 and Wayland — the one layer needing no backend matrix.
 - **The X11 backend is a peer, not a legacy path.** It is the surest route to
   the BSDs and Solaris — python-xlib speaks the wire protocol in pure Python and
-  assumes no kernel — and the only backend serving tier-6 capabilities at all.
-  Less is Linux-only than it looks: `/dev/uinput` and libei are kernel
+  assumes no kernel — and the only backend serving tier-6 capabilities on a
+  Linux desktop (`win32` serves them on Windows, and `macos` the pointer
+  read). Less is Linux-only than it looks: `/dev/uinput` and libei are kernel
   interfaces, but compositor IPC is a unix socket and JSON, and sway, grim and
-  wtype are all in FreeBSD ports. Nothing here gates on the platform; nothing
-  off Linux is tested either.
-- **Compositor IPC fills the geometry hole.** sway, Hyprland and niri report
-  window rectangles, which no Wayland protocol exposes — and once every
-  rectangle is known, hit-testing a coordinate is arithmetic rather than a
-  compositor query.
+  wtype are all in FreeBSD ports. Nothing here gates on the platform, and
+  off-Linux is tested too: windows-latest and macos-latest jobs gate every
+  push, and a FreeBSD VM runs the suite nightly.
+- **Compositor IPC fills the geometry hole.** sway, Hyprland, niri and COSMIC
+  report window rectangles, which no cross-desktop Wayland protocol exposes —
+  and once every rectangle is known, hit-testing a coordinate is arithmetic
+  rather than a compositor query.
 - **No hard dependencies.** Every mechanism is probed at runtime and degrades to
   an unsupported capability rather than an import error. Extras are per-backend,
   so a real install is the package plus one extra.
@@ -64,7 +66,7 @@ set through the same API. Discovering which one you are on is what
 ## Further reading
 
 - [wayland-audit.md](wayland-audit.md) — the full 50-export classification this
-  page summarises
+  page summarizes
 - [ADR 001](adr-001-dependencies.md) — why these libraries
 - [ADR 002](adr-002-transports.md) — why sockets replaced CLI tools
 - [structure.md](structure.md) — how a call flows through the layers

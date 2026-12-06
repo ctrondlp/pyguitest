@@ -77,9 +77,9 @@ before filing one.
   [docs/input.md](docs/input.md).
 - **`run_command()` on the sway IPC transports passes a command straight to
   the compositor by design** — `SwaySocket` and `SwayCLI` in
-  `src/pyguitest/ipc.py`. It is not in `__all__`, but it is reachable;
-  handing it an untrusted string is the caller's bug, the same as with
-  `subprocess`.
+  `src/pyguitest/ipc.py`. Neither is exported from `pyguitest`'s own
+  `__all__`, but both are reachable; handing one an untrusted string is the
+  caller's bug, the same as with `subprocess`.
 
 The companion [`pyguitest-recorder`](https://github.com/ctrondlp/pyguitest-recorder)
 observes input desktop-wide — that is what recording is — and its saved

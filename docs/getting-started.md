@@ -10,7 +10,7 @@ Python 3.10 or newer. Pick the line for your platform:
 
 ```sh
 pip install "pyguitest[atspi]"     # Linux and the BSDs — element automation
-pip install "pyguitest[x11]"       # X11 or XWayland — native capture, and the reads only X11 allows
+pip install "pyguitest[x11]"       # X11 or XWayland — the reads only X11 allows, plus native capture (whole-screen on a real X session, per-window under XWayland)
 pip install "pyguitest[windows]"   # Windows
 pip install "pyguitest[macos]"     # macOS
 ```
@@ -183,7 +183,7 @@ is delivered, and the application puts its prompt up a moment later, so a
 lookup that does not wait finds nothing. And the prompt is met rather than
 assumed: `close_window` posts the same request the title-bar button does,
 so an application with unsaved work answers with its own prompt rather than
-exiting — which is the behaviour a test usually wants to meet head-on. But
+exiting — which is the behavior a test usually wants to meet head-on. But
 Windows 11's Notepad, left on its default *Open content from the previous
 session* setting, keeps unsaved text for the next launch and closes without
 asking, so a script that *requires* the prompt fails on a stock machine.
@@ -288,7 +288,7 @@ what an outside program may do.
 | **Wayland** (GNOME, KDE, sway, Hyprland, niri) | Elements and input, plus whatever window control that specific compositor exposes. Input injection needs consent or device permission | Window operations vary *by compositor*, not by "Wayland". GNOME and sway are as different from each other as either is from X11 |
 | **XWayland** | An X11 client inside a Wayland session. X11 operations work for X11 clients only, and native Wayland clients are invisible to them | The one that catches people out: `xdotool` sees half your desktop and reports success |
 | **Windows** | Window control, input, capture and elements, through Win32 and UI Automation, with no daemon or permission to set up | Injected input into an elevated window is dropped silently unless the test runs elevated too |
-| **macOS** | Elements, input and capture behind a privacy grant in System Settings; window control, the screen list and the pointer position need no grant | A gated capability is withdrawn rather than raised when its grant is missing, so `supports()` is the only honest answer — and an ungated one answers on a Mac with nothing granted at all |
+| **macOS** | Elements, input and capture behind a privacy grant in System Settings; listing, measuring and activating windows, the screen list and the pointer position need no grant, while moving, resizing, minimizing and closing a window need Accessibility | A gated capability is withdrawn rather than raised when its grant is missing, so `supports()` is the only honest answer — bar window capture, which is declared either way and raises `PermissionRequired` naming Screen Recording |
 
 `pyguitest` reports which one you are on:
 
@@ -325,8 +325,9 @@ input just sent — `libei` is the only backend that can answer it.
 call defaults to — means wait indefinitely; there is no session-wide default. Whether
 a window wait is answered by an event or by a poll depends on the platform:
 notified through `SetWinEventHook` on Windows and by the compositor on GNOME
-Shell, KWin, sway and niri, polling every `interval` on macOS and on every X11
-session. [api.md](api.md#waiting) has the table.
+Shell, KWin, COSMIC, sway and niri, polling every `interval` on macOS, on
+every X11 session, and on any wait that names `app_id` or `pid` rather than
+a title. [api.md](api.md#waiting) has the table.
 
 The full list, and when each one is the right one, is in
 [recipes.md](recipes.md#waiting-instead-of-sleeping).

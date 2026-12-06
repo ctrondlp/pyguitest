@@ -23,6 +23,7 @@ here, `pyguitest debug` collects everything a bug report needs — see
 - [`wait_for_window` hands back a window with no position yet](#wait_for_window-hands-back-a-window-with-no-position-yet)
 - [Pointer and key-state reads look stale](#pointer-and-key-state-reads-look-stale)
 - [Focus assertions never match anything](#focus-assertions-never-match-anything)
+- [On GNOME, clicks work but typing and Tab do nothing](#on-gnome-clicks-work-but-typing-and-tab-do-nothing)
 - [The clipboard reads back empty](#the-clipboard-reads-back-empty)
 - [Screenshots fail, or contain the wrong thing](#screenshots-fail-or-contain-the-wrong-thing)
 - [Template matching is slow, or times out](#template-matching-is-slow-or-times-out)
@@ -80,7 +81,7 @@ accessibility bus at startup, so those applications publish no elements at
 all. Nothing errors: the bus is healthy, `libatspi` is installed,
 `gui.windows()` lists the windows from the compositor, and only the element
 queries come back empty. GTK4 ignores the variable, which makes the gap look
-selective rather than total and so much harder to recognise.
+selective rather than total and so much harder to recognize.
 
 Shells, containers, CI images and tool runners often export it to silence
 GTK's "couldn't connect to accessibility bus" warning, so it may have been
@@ -114,7 +115,7 @@ gi.require_version("Gtk", "3.0")
 at import time, whatever toolkit your application uses, so without that
 typelib the import raises *"Namespace Gtk not available"*. dogtail is an
 optional dependency, so pyguitest declines to treat its absence as an error
-and composes without the element backend — correct behaviour that is very
+and composes without the element backend — correct behavior that is very
 hard to read from the outside. Confirm it directly:
 
 ```sh
@@ -128,7 +129,7 @@ GNOME or KDE desktop has GTK 3 long before you get here, so this is a
 Qt-only or minimal-system problem — measured on KaOS, where everything else
 was installed and correct.
 
-Two neighbours worth ruling out while you are here: `NO_AT_BRIDGE` (above)
+Two neighbors worth ruling out while you are here: `NO_AT_BRIDGE` (above)
 stops GTK3 and Qt publishing in the first place, and on macOS a **locked or
 sleeping machine** produces the same shape — `gui.windows()` keeps listing
 windows from the window server while the accessibility tree answers nothing
@@ -289,6 +290,11 @@ detection when only keymap-unsafe ones are present. Prefer `wdotool`,
 `wtype`, or the libei backend; on X11 the X11 backend resolves characters
 through the server's own keymap. [input.md](input.md#keymap-safety) explains
 the ranking, and `pyguitest doctor` says which tools you have.
+
+From a script, `gui.keymap_safe` is the read for this: `False` means this
+session's route injects below the compositor, so skip or branch rather than
+assert on typed text. `gui.type_text(text, allow_keymap_unsafe=False)`
+refuses at the call instead.
 
 On X11, characters that need a group switch (AltGr on many layouts) are
 typed by holding the server's own group-switch key. If the X server's keymap
@@ -476,7 +482,7 @@ window present, and `hyprctl clients` shows that window at a
 surface such as a bar or launcher — holds keyboard focus, and no window can
 take it until that releases. `wait_window_focus` returns False in that
 state, and it is worth checking its return value rather than assuming the
-request was honoured.
+request was honored.
 
 ## CapabilityUnsupported on a window operation
 
@@ -598,10 +604,13 @@ same wrong space, so every containment and corroboration check passes. A
 click computed from those numbers lands near the top-left of the screen.
 
 Affected: `extents()`, `element_at()`, and `Element.double_click()`, which
-locates by rectangle. **Not** affected: `Element.click()`, `focus()`,
-`set_text()`, `select()` and the rest, which perform an accessible action and
-use no coordinates — so prefer those on Wayland, and they are the better
-style anyway. `Session.geometry()` is unaffected too; it reads the
+locates by rectangle. **Not** affected: `focus()`, `set_text()`, `select()`
+and the rest, which perform an accessible action and use no coordinates —
+and `Element.click()` wherever the element publishes an action; spell that
+`click(via="action")` on Wayland, since a plain `click()` falls back to the
+rectangle on an element that publishes none, which puts it back in the
+affected set. Prefer the action paths on Wayland — they are the better style
+anyway. `Session.geometry()` is unaffected too; it reads the
 compositor, not AT-SPI.
 
 Detail, and why the fix is not a simple one, in
@@ -723,11 +732,11 @@ which one you are on decides the fix. See
 **A window screenshot includes what is on top of it.** There are two
 mechanisms and the difference is visible in the image: where a backend
 serves `WINDOW_CAPTURE` the window's own pixels are read — its X11 drawable,
-`PrintWindow` on Windows, `screencapture -l` on macOS, or the GNOME Shell
-extension's own actor — so anything stacked over it is absent; everywhere
-else, the Linux tools that have no per-window mode among them, the rectangle
-is looked up and cut out of a full-screen capture, which includes whatever
-covers it.
+`PrintWindow` on Windows, `screencapture -l` on macOS, COSMIC's own toplevel
+source, or the GNOME Shell extension's own actor — so anything stacked over
+it is absent; everywhere else, the Linux tools that have no per-window mode
+among them, the rectangle is looked up and cut out of a full-screen capture,
+which includes whatever covers it.
 
 On macOS both of those routes need the **Screen Recording** grant, and a
 denied grant fails *successfully* — `screencapture` exits 0 and writes a

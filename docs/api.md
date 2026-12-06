@@ -2930,7 +2930,7 @@ environment. `**kwargs` go to `subprocess.run`.
 
 ## Waiting
 
-Every `wait_*` call polls on an interval unless the backend can do better: a window wait is answered by real notification — `SetWinEventHook` on Windows, a compositor event stream on GNOME Shell, KWin, COSMIC, sway or niri — but only when it matches a `title`. On macOS, which has no event feed here yet, on every X11 session, and on any wait that names `app_id`, that same call polls every `interval` seconds instead. `timeout` bounds the wait in seconds, and `timeout` left `None` — which every `wait_*` here defaults to, `sync` excepted — waits indefinitely; there is no session-level default to fall back on.
+Every `wait_*` call polls on an interval unless the backend can do better: a window wait is answered by real notification — `SetWinEventHook` on Windows, a compositor event stream on GNOME Shell, KWin, COSMIC, sway or niri — but only when it matches a `title`. On macOS, which has no event feed here yet, on every X11 session, and on any wait that names `app_id` or `pid`, that same call polls every `interval` seconds instead. `timeout` bounds the wait in seconds, and `timeout` left `None` — which every `wait_*` here defaults to, `sync` excepted — waits indefinitely; there is no session-level default to fall back on.
 
 Which one you want follows from what you are waiting for, and the index below is in that order; [choosing.md](choosing.md#which-wait) is the same list read from the condition rather than the call. `wait(seconds)` is the one to avoid: it is simultaneously too short on a loaded machine and wasted time on a fast one, which is how a suite ends up both flaky and slow.
 

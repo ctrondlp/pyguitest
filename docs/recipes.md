@@ -15,6 +15,7 @@ signatures see [api.md](api.md); for a first script see
 - [Scrolling and dragging](#scrolling-and-dragging)
 - [Asserting the UI is accessible at all](#asserting-the-ui-is-accessible-at-all)
 - [Writing a test suite](#writing-a-test-suite)
+- [Pinning a minimum pyguitest version](#pinning-a-minimum-pyguitest-version)
 - [Running in CI](#running-in-ci)
 - [X11::GUITest cheat sheet](#x11guitest-cheat-sheet)
 
@@ -181,7 +182,7 @@ with gui.start_app(["Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"]) as app:
 ```
 
 Neither path offers pipes (`stdout=`/`stderr=` raise rather than being
-dropped); macOS additionally honours `env=`, Windows activation cannot.
+dropped); macOS additionally honors `env=`, Windows activation cannot.
 The full measurements live in `pyguitest.macapp`/`pyguitest.winapp` and
 docs/validation.md's 2026-11-05 entries.
 
@@ -236,8 +237,8 @@ to surprise you — see
 gui.type_text("Hello")  # characters
 gui.send_keys("^(a)^(c)")  # Ctrl-A, Ctrl-C
 gui.tap_key("Return")
-gui.press_key("shift")
-gui.release_key("shift")
+gui.press_key("Shift_L")
+gui.release_key("Shift_L")
 
 gui.press_tab()  # advance focus
 gui.press_tab(reverse=True)  # Shift+Tab
@@ -255,10 +256,9 @@ names** section](api.md#key-names) lists every alias and the two modifier
 prefixes that differ per platform. `quote_for_type()` escapes a string that
 contains those characters literally.
 
-**Check before you rely on focus.** Some desktops — GNOME Shell among them —
-do not publish per-widget keyboard focus to the accessibility bus at all; the
-shell holds it for the whole session. The assertions above are then correct
-but can never match:
+**Check before you rely on focus.** Some desktops do not publish per-widget
+keyboard focus to the accessibility bus at all — only a toplevel ever claims
+it. The assertions above are then correct but can never match:
 
 ```python
 if gui.focus_tracking_works():
@@ -372,8 +372,11 @@ which is what `supports()` and `require()` above are for.
 Most of a GUI test suite needs a display server, and a CI runner usually
 has none. Three arrangements work:
 
-- **Xvfb** — a private X server. Everything works, including the tier-6
-  readback operations, because it is a real X11 session.
+- **Xvfb** — a private X server. The tier-6 readback operations work,
+  because it is a real X11 session. Start a window manager against it too if
+  the suite moves, resizes, maximizes or closes windows: those four are EWMH
+  messages a *manager* carries out, and pyguitest withholds them when none
+  is running.
 - **A headless compositor** — `gnome-shell --headless` and friends. Closer to
   what users run; this repository drives one in
   [CONTRIBUTING.md](../CONTRIBUTING.md#the-headless-gnome-session).

@@ -51,9 +51,20 @@ been tried at all". The same record sorted that way instead:
 - **COSMIC and niri as a user actually has them** — [the window family picks
   the blind member](#cosmic-with-an-x-server-present-the-window-family-picks-the-blind-member-2026-11-07):
   a real session on either sets `DISPLAY`, which composes `x11` and changes
-  which member lists windows. One fault fixed, one still open, and the
-  configuration every earlier COSMIC round here was driven in is not the one
-  a person at the desktop gets.
+  which member lists windows. One fault fixed on the day, the other left for
+  validation the Xfce box was down for — and closed below on 2026-11-29 —
+  and the configuration every earlier COSMIC round here was driven in is not
+  the one a person at the desktop gets.
+- **The window family, asked whose answer to trust** — [the 2026-11-29
+  round](#the-window-family-asked-whose-answer-to-trust-2026-11-29) that
+  closed the half above: `_WINDOW_AUTHORITY` hands the window family to the
+  member that knows the session's stacking order, measured on six boxes —
+  `windows()` on COSMIC and niri went from empty to naming what is open.
+  Validating it is also what caught [a window manager that had not agreed to
+  the work](#a-running-window-manager-that-had-not-agreed-to-the-work-2026-11-29):
+  X11 claimed placement a Wayland shim never honors, a move returned success
+  and moved nothing, and the four EWMH operations are now withheld unless
+  `_NET_SUPPORTED` advertises each one.
 - **Seven desktops at once, recorded on two of them** — [the
   cross-platform replay matrix](#macos-input-in-automatic-composition-and-a-cross-platform-replay-matrix-2026-11-06):
   whether a script recorded on one desktop drives the same controls on
@@ -438,7 +449,7 @@ been tried at all". The same record sorted that way instead:
   The caveat: `SCREEN_INFO` still rides on `GnomeShellBackend`, which
   refuses to construct without the `pyguitest-window-control` extension.
   So a plain GNOME session without it gets no `screens()` either, even
-  though Mutter would answer. That is an artefact of where the method
+  though Mutter would answer. That is an artifact of where the method
   lives, not of what Mutter allows, and splitting it into its own
   extension-free backend is the fix if anyone wants outputs without window
   control.

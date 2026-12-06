@@ -9,26 +9,38 @@ pyguitest/
 ├── LICENSE                     GPL-2.0-or-later
 ├── pyproject.toml              packaging, ruff and pytest config
 ├── .pre-commit-config.yaml     ruff lint + format on commit
-├── .github/workflows/ci.yml    tests on 3.10-3.14, lint, types, D-Bus, a
-│                               windows-latest job, and a headless GNOME
-│                               compositor nightly
+├── .github/workflows/ci.yml    tests on 3.10-3.14, lint, types, D-Bus,
+│                               windows-latest and macos-latest jobs, a
+│                               headless GNOME compositor job on main, and
+│                               FreeBSD in a VM nightly
 ├── README.md                   what this is, install, usage
 ├── CONTRIBUTING.md             tests, lint, types, CI
+├── CHANGELOG.md                every user-facing change, newest first
+├── AGENTS.md                   working conventions for AI-assisted sessions
+├── SECURITY.md                 reporting, and what is in scope
 ├── examples/                   runnable scripts, simplest first
 ├── scripts/                    generators and live-validation helpers
 │   ├── gen-api-docs.py         writes docs/api.md from the source
+│   ├── pre-commit-test.sh      the local gate: tests, lint, format, types
+│   ├── capability-audit.py     classifies every capability claim as probed or asserted
 │   ├── headless-session.sh     runs a command inside a private headless GNOME
+│   ├── headless-sway-session.sh the same, inside a headless sway
+│   ├── validate-gnome-extension.sh drives the Shell extension live
+│   ├── validate-kwin-events.sh drives the KWin event script live
+│   ├── diagnose-x11-capture.py measures which X11 capture paths answer here
 │   ├── probe-window.py         one plain window for the checks to point at
 │   └── clipboard-reader.py     a native Wayland client that reads the clipboard
 ├── gnome-shell-extension/       pyguitest-window-control; opt-in, live-verified
 ├── docs/
 │   ├── README.md               index into this folder, for anyone landing here directly
 │   ├── getting-started.md      five minutes from nothing to a working script
+│   ├── choosing.md             one decision table per fork the API offers
 │   ├── recipes.md              task-shaped answers, and the X11::GUITest cheat sheet
 │   ├── troubleshooting.md      symptom first: what broke, why, what to do
 │   ├── api.md                  generated reference: every public name and its capability
 │   ├── install.md              what each backend needs, per distribution
 │   ├── input.md                injecting input: permissions, keymaps, libei
+│   ├── security.md             what injection can reach, path by path
 │   ├── validation.md           what has been run against a real desktop
 │   ├── ai-assistants.md        rules for a coding assistant writing pyguitest code
 │   ├── assets/                 the demo GIF the README shows
@@ -55,11 +67,15 @@ pyguitest/
 │   ├── errors.py               typed failures
 │   ├── session.py              the Environment: which session this is
 │   ├── app.py                  a launched program, and stopping it again
+│   ├── winapp.py               launching a Windows packaged app by AUMID
+│   ├── macapp.py               launching a macOS .app bundle as itself
+│   ├── sendkeys.py             the send_keys() {} grammar, parsed one call at a time
+│   ├── inspect.py              the accessible tree, as data and as text
 │   ├── tools.py                external CLI registry, ranked
 │   ├── ipc.py                  sway, Hyprland and niri socket protocols
 │   ├── png.py                  writing a PNG from raw pixels, stdlib only
 │   ├── __init__.py             public API: connect(), send_keys(), Session
-│   ├── __main__.py             the `pyguitest` command: report, doctor, debug, migrate
+│   ├── __main__.py             the `pyguitest` command: report, doctor, debug, inspect, migrate, record
 │   └── backends/
 │       ├── base.py             the backend interface; send_keys()'s key tables
 │       ├── __init__.py         registry, selection, composition, opt-in gating
@@ -69,6 +85,8 @@ pyguitest/
 │       ├── cosmic.py           COSMIC window control, a stdlib Wayland client
 │       ├── gnomeshell.py       window control via a GNOME Shell extension
 │       ├── kwinevents.py       window events on KDE, via an ad hoc KWin script
+│       ├── _kwin_window_events.js  the KWin script kwinevents loads
+│       ├── kscreen.py          output size and scale on KDE, via kscreen-doctor
 │       ├── displayconfig.py    Mutter's DisplayConfig, no shell extension needed
 │       ├── portalrequest.py    the XDG portal request/response dance, shared
 │       ├── portal.py           input via the RemoteDesktop XDG portal
@@ -78,8 +96,10 @@ pyguitest/
 │       ├── atspi.py            element automation via dogtail
 │       ├── uia.py              Windows elements via UI Automation
 │       ├── win32.py            Windows windows, events, input, capture, clipboard
+│       ├── _winapi.py          the Win32 prototypes and structures, shared
 │       ├── macos.py            macOS elements, windows and screens, via AX/CoreGraphics
 │       ├── macquartz.py        macOS pointer and keyboard, via CGEventPost
+│       ├── _macapi.py          the macOS prototypes and TCC preflights, shared
 │       ├── input.py            injection via CLI tools; ydotool's evdev codes
 │       ├── uinput.py           injection in-process via python-evdev
 │       ├── capture.py          screenshots via desktop tools
@@ -146,8 +166,8 @@ a tool adapter while the caller sees one object.
     pyguitest.connect()
             │
             ▼
-    session.detect()                  probes env vars, libraries,
-            │                         /dev/uinput, PATH, portals
+    session.detect()                  probes env vars, the session bus,
+            │                         libraries, /dev/uinput, PATH, portals
             ▼
     backends.select(environment)      asks each registered factory,
             │                         highest priority first
@@ -188,8 +208,9 @@ whatever answers. Priority decides who wins a contested capability.
 | 58 | `clipboard` | clipboard text through `wl-clipboard`, `xclip`, `xsel` or `pbcopy`/`pbpaste` |
 | 58 | `portalcapture` *(opt-in)* | screenshots via the Screenshot portal, needing no tool installed |
 | 57 | `kwinevents` | window events on KDE, via an ad hoc KWin script pushing to a D-Bus service this backend hosts; `kdotool` has no subscription mechanism of its own |
+| 56 | `kscreen` | output size and scale on KDE, through `kscreen-doctor --json`; KWin's `windows` member reports no outputs of its own |
 | 55 | `imagesearch` | locating a template image, via ImageMagick's `compare` or its IM7 dispatcher `magick` |
-| 40 | `x11` | everything, on X11 and XWayland sessions only |
+| 40 | `x11` | everything the running window manager advertises, on X11 and XWayland sessions only |
 | — | `null` | fallback when nothing else answers |
 
 `windows` outranks `atspi` deliberately: both can list windows, but only
@@ -361,7 +382,7 @@ plain layer over it:
 | `gui.click()` / `type_text()` / `move_mouse()` | input, with the session's delays |
 | `gui.send_keys(keys)` | the `SendKeys` `{}` grammar -- modifiers, named keys, `{PAUSE}` |
 | `gui.glide(x, y, duration=, via=)` | the same move as a stream of events, for what watches the pointer on the way |
-| `gui.drag(start, end)` | press, glide, release -- a drag a toolkit actually recognises |
+| `gui.drag(start, end)` | press, glide, release -- a drag a toolkit actually recognizes |
 
 The finders raise rather than returning `None`, so a script fails where the
 mistake is rather than several lines later on an attribute of `None`. Role
@@ -369,7 +390,7 @@ strings come from `roles.Role` so a typo fails at import.
 
 ## Adding a backend
 
-1. Subclass `GUIBackend`; override `capabilities` and the methods you can honour.
+1. Subclass `GUIBackend`; override `capabilities` and the methods you can honor.
 2. Call `self.require(Capability.X)` first in each method, so an unsupported
    call raises rather than half-executing.
 3. Guard the import: return `None` from your factory when the library or tool is

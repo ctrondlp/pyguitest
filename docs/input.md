@@ -3,10 +3,11 @@
 Input is the one area where the mechanism you get decides what your typing
 actually produces, so it is worth knowing which one you are on. In rough
 order of preference: `eiinput` (keymap-safe, needs libei), the `wdotool` /
-`wtype` CLI tools (keymap-safe, wlroots or GNOME), `uinput` and `ydotool`
-(keymap-*unsafe*), `xdotool` and XTest (needs an X connection, so X11 or
-XWayland -- but under XWayland it reaches only that session's X clients,
-never its native Wayland ones).
+`wtype` CLI tools (keymap-safe; `wdotool` wherever the RemoteDesktop portal
+answers, `wtype` on wlroots and COSMIC), `xdotool` and XTest (keymap-safe
+too, but needs an X connection, so X11 or XWayland -- and under XWayland it
+reaches only that session's X clients, never its native Wayland ones), then
+`uinput` and `ydotool` (keymap-*unsafe*).
 
 None of those is a choice on Windows or macOS, where there is no uinput and no
 X server to type through: `win32` sends Unicode through `SendInput` and
@@ -285,7 +286,7 @@ the legend printed on it where X11 names the modifier:
 | `BackSpace` / `Delete` | `delete` / `forwarddelete` | a collision, not a spelling difference |
 
 The last row is the trap. Lower-cased, X11's `Delete` is this table's `delete`,
-which on a Mac is the key labelled **delete** — the one X11 calls `BackSpace`.
+which on a Mac is the key labeled **delete** — the one X11 calls `BackSpace`.
 Telling them apart is why the lookup is case-sensitive, so a chord written with
 the wrong spelling plays back the wrong key instead of failing loudly.
 Everything else is matched case-insensitively and needs no translation:
@@ -394,7 +395,7 @@ own `Start()` reply, and the caller must save that one in place of the old:
 the portal is free to answer with a different token, and code that keeps
 reusing the original would eventually present a stale one. (Measured
 2026-09-01 on GNOME: the same token comes back on every restore. That is one
-portal's behaviour, not a guarantee to rely on.)
+portal's behavior, not a guarantee to rely on.)
 
 This is implemented, on both `portal` and `eiinput`, and is opt-in: a plain
 `connect(backend="portal")` sends neither option and prompts every time, so
@@ -486,7 +487,7 @@ watches the pointer on the way:
 - **Hover.** Enter/leave crossings, tooltips, hover-reveal buttons,
   drop-target highlighting. A teleport *into* a widget does cross into it; a
   teleport *through* one never happens.
-- **Velocity.** Kinetic scrolling, flick gestures and gesture recognisers all
+- **Velocity.** Kinetic scrolling, flick gestures and gesture recognizers all
   derive speed from event timestamps.
 - **Approach.** Hot corners and pointer barriers fire before arrival.
 

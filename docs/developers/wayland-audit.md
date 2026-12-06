@@ -99,7 +99,7 @@ Two protocols cover part of this — `ext-foreign-toplevel-list-v1` (read-only: 
 | IsWindowViewable | IsViewable attribute | `minimized` state flag, with the same caveat as WaitWindowViewable | T3 |
 | GetWindowPid | _NET_WM_PID property | Not carried by either foreign-toplevel protocol. KWin scripting or a GNOME extension only. Frequently unavailable | T3 |
 | GetWindowsFromPid | scan tree for _NET_WM_PID | Inherits the above. Consider matching on `app_id` instead — it is always present and more stable than a pid | T3 |
-| GetWindowPos | XTranslateCoordinates + XGetWindowAttributes | **No protocol reports this.** A client is not told where it is on screen, and no protocol tells a third party either. Compositor scripting only | T3 |
+| GetWindowPos | XTranslateCoordinates + XGetWindowAttributes | **No cross-desktop protocol reports this.** A client is not told where it is on screen. A compositor's own interface can tell a third party — COSMIC's `zcosmic_toplevel_handle_v1.geometry`, or sway/Hyprland/niri IPC — else compositor scripting only | T3 |
 | MoveWindow | XMoveWindow | No protocol. KWin scripting or a GNOME extension. Placement is the compositor's prerogative | T3 |
 | ResizeWindow | XResizeWindow | No protocol. Same compositor-scripting escape hatch | T3 |
 | RaiseWindow | XRaiseWindow | Approximate with *activate*, which also transfers focus. There is no raise-without-focus operation | T3 |
@@ -107,7 +107,7 @@ Two protocols cover part of this — `ext-foreign-toplevel-list-v1` (read-only: 
 | GetInputFocus | XGetInputFocus | The `activated` state flag on wlroots toplevels. Absent from `ext-foreign-toplevel-list-v1`, which carries no state at all | T3 |
 | IconifyWindow | XIconifyWindow | *set_minimized*. One of the few window operations with a real protocol call | T3 |
 | UnIconifyWindow | XMapWindow | *unset_minimized* | T3 |
-| GetWindowFromPoint | stacking-order scan of child geometry | Requires per-window geometry and stacking order, neither of which is exposed. Compositor scripting only | T3 |
+| GetWindowFromPoint | stacking-order scan of child geometry | Requires per-window geometry and stacking order, which only a compositor's own interface exposes (COSMIC's toplevel-info, sway/Hyprland/niri IPC) — else compositor scripting only | T3 |
 | ClickWindow | GetWindowPos + MoveMouseAbs + click | Inherits the geometry gap and the injection permission both. Replace with an AT-SPI element click, which needs neither | T3 |
 
 ## The window tree
@@ -136,7 +136,7 @@ These are not awaiting a protocol. Each one is a capability Wayland removed on p
 | IsMouseButtonPressed | XQueryPointer mask | As above — global input state is not observable | T6 |
 | SetWindowName | XSetWMName, XSetWMIconName | A title belongs to the client that owns the surface. Nothing can rewrite another application's title — that is impersonation, and the protocol has no request for it | T6 |
 | LowerWindow | XLowerWindow | No foreign-toplevel protocol offers a lower or restack operation. Only activate exists, and only upward | T6 |
-| IsWindowCursor | XTestCompareCursorWithWindow | Cursor shape is negotiated privately between client and compositor. No protocol, no portal, no scripting interface reports it. No Wayland workaround exists — though X11 keeps `XTestCompareCursorWithWindow`, so this one survives on that backend alone | T6 |
+| IsWindowCursor | XTestCompareCursorWithWindow | Cursor shape is negotiated privately between client and compositor. No protocol, no portal, no scripting interface reports it. No Wayland workaround exists — though X11 keeps `XTestCompareCursorWithWindow`, so this one survives on that backend — and on `win32`, where `GetCursorInfo` answers it directly | T6 |
 
 ## What the design note got wrong about the module
 
@@ -156,6 +156,8 @@ The note proposes uinput as the input backend. That was the right answer several
 The emulated-input stack Wayland compositors actually adopted — supported by Mutter and KWin, brokered through the portal so it needs no root and no device nodes. **This should be the primary input backend**, with uinput kept only for compositors and BSDs that lack it.
 
 Reaches native Wayland clients, which XTest under XWayland never will.
+
+**What was settled since.** libei landed as the `eiinput` backend and is the best path when asked for by name, but it is `opt_in` — constructing it can raise a consent dialog — so the keymap-safe tools remain what a plain `connect()` composes, with uinput the fallback.
 
 ### The RemoteDesktop portal
 
