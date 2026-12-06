@@ -28,7 +28,7 @@ be the end state of a task:
   is for *scheduling* a fix, never for retiring the question.
 
 **Phrases to treat as alarms in your own output.** "Left open and
-characterised", "reported rather than changed", "recorded here rather than
+characterized", "reported rather than changed", "recorded here rather than
 fixed", "awaits a future round", "documented from the SDK", "out of scope
 for this change", "pre-existing, so not mine". Each of these has been
 written in this repo about something that was then fixed in an hour. When
@@ -45,7 +45,7 @@ race to find, not a flake to retry around.
 them end in asking rather than writing:
 
 1. **The fix is the maintainer's call, not yours** — it changes a public
-   contract, an API shape, or behaviour another repo in the family depends
+   contract, an API shape, or behavior another repo in the family depends
    on (a `torture_contract` set six drivers key off, a `Capability` a
    backend advertises). Say what is wrong, say what the fix is, and ask.
 2. **You are genuinely blocked** — the platform is unreachable this
@@ -104,7 +104,7 @@ after every edit.
 ## Cross-platform compatibility is the product, not a side effect
 
 The portable surface — `role=`, `Capability`, the key spellings, the window
-kinds — is what this package sells. A behaviour that differs between
+kinds — is what this package sells. A behavior that differs between
 backends has the same standing as a crash: close it, or measure it into an
 honest, documented absence. What it must never be is silent divergence that
 a script discovers on the platform its author does not have.

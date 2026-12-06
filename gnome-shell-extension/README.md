@@ -1,11 +1,13 @@
 # pyguitest-window-control
 
 A GNOME Shell extension with no UI of its own. It gives pyguitest's
-`GnomeShellBackend` a way to list, move, resize, activate and minimize
-windows on GNOME, which nothing else can do on a pure Wayland session (no
-XWayland), because Mutter implements no foreign-toplevel protocol. It also
-captures a single window's pixels without a consent prompt, and reports
-window open, close and title-change events.
+`GnomeShellBackend` a way to list, place, resize, activate, minimize,
+maximize and close windows on GNOME, and to hit-test a coordinate — the
+geometry and placement half of which nothing else can do on a pure Wayland
+session (no XWayland), because Mutter implements no foreign-toplevel
+protocol. (AT-SPI can list and activate windows without it; it cannot say
+where any of them is.) It also captures a single window's pixels without a
+consent prompt, and reports window open, close and title-change events.
 
 It is optional: without it, pyguitest on GNOME still has elements, input,
 and whole-screen capture through the Screenshot portal, but less window
@@ -110,6 +112,14 @@ name to own, since this runs inside the shell process, which already owns
 | Object path | `/org/gnome/Shell/Extensions/Pyguitest` |
 | Interface | `org.gnome.Shell.Extensions.Pyguitest` |
 
+The interface carries nine methods and one signal: `ListWindows`,
+`MoveResizeWindow(id, x, y, width, height, moveX, moveY, resizeW, resizeH) → ok`,
+`ActivateWindow`, `MinimizeWindow`, `MaximizeWindow`, `IsWindowMaximized`,
+`CloseWindow`, `WindowAtPoint(x, y) → id` — the window the compositor says is
+topmost at a coordinate, which is what backs `window_at()` on GNOME —
+`CaptureWindow(id, path)`, and the `WindowEvent` signal behind
+`window_events()`.
+
 `GnomeShellBackend` talks to this over ordinary PyGObject (`gi.repository.Gio`)
 — the same dependency the `atspi` extra already needs, so there is nothing
 new to install on the Python side once the extension itself is enabled.
@@ -207,7 +217,7 @@ is why this is documented rather than refused. Flatpak confines bus access
 with `xdg-dbus-proxy`, and that proxy is a *host* process: asking the bus for
 a proxied connection's owner with `GetConnectionUnixProcessID` returns the
 proxy's pid, not the application's, and `/proc/<pid>/root/.flatpak-info` —
-the usual way a service recognises a sandboxed caller — is absent, because
+the usual way a service recognizes a sandboxed caller — is absent, because
 the proxy does not live in the sandbox. Measured directly against
 `xdg-dbus-proxy --filter --talk=org.gnome.Shell` on 2026-11-02. Anything
 built on parsing another process's command line would not be a security

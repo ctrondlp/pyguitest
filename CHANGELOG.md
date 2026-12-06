@@ -7295,7 +7295,7 @@ loops, and the node and depth budgets -- instead of one live finding at a time.
 
   One limitation worth knowing: this rides on `GnomeShellBackend`, which
   will not construct without the `pyguitest-window-control` extension, so a
-  GNOME session without it gets no `screens()` either -- an artefact of
+  GNOME session without it gets no `screens()` either -- an artifact of
   where the method lives rather than of what Mutter allows.
 - `primary=True` on `get_clipboard()`/`set_clipboard()`, reaching the
   X11/Wayland PRIMARY selection -- what a middle-click paste reads --

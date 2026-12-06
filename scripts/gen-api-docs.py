@@ -257,7 +257,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
         "Shell, KWin, COSMIC, sway or niri — but only when it matches a "
         "`title`. On "
         "macOS, which has no event feed here yet, on every X11 session, and "
-        "on any wait that names `app_id`, that same call polls every "
+        "on any wait that names `app_id` or `pid`, that same call polls every "
         "`interval` seconds instead. `timeout` bounds the wait in seconds, "
         "and `timeout` left `None` — which every `wait_*` here defaults to, "
         "`sync` excepted — waits indefinitely; there is no session-level "

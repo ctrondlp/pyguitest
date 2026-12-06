@@ -25,7 +25,7 @@ rather than an error.
 | Backend | Serves | pip extra | From your distribution | On `PATH` |
 |---|---|---|---|---|
 | `atspi` | elements — buttons, text fields, dropdowns; windows on GNOME | `[atspi]` (dogtail) | PyGObject, pyatspi, at-spi2-core | — |
-| `windows` | window control on sway, Hyprland, niri and COSMIC | — | — | — (unix sockets, stdlib only) |
+| `windows` | window control on sway, Hyprland, niri and COSMIC (placement excepted on the last two) | — | — | — (unix sockets, stdlib only) |
 | `windows` (KWin) | window control on KDE | — | — | `kdotool` |
 | `kwinevents` | window open/close/title events on KDE | — | PyGObject | — (loads an ad hoc KWin script at runtime; nothing to install) |
 | `kscreen` | outputs with their size and KWin's scale factor, on KDE | — | — | `kscreen-doctor` (ships with plasma-workspace) |
@@ -39,7 +39,7 @@ rather than an error.
 | `imagesearch` | finding a control by a picture of it | — | — | `compare` or `magick` (ImageMagick) |
 | `clipboard` | clipboard text | — | — | `wl-copy`/`wl-paste`, `xclip` or `xsel` (`pbcopy`/`pbpaste` on macOS) |
 | `inputcapture` *(opt-in)* | reading the pointer position when it crosses a screen edge, via the InputCapture portal | `[eiinput]` | `libei` | — |
-| `x11` | everything, including tier-6, on X11 and XWayland | `[x11]` (python-xlib) | — | — |
+| `x11` | everything, including tier-6, on a real X11 session — under XWayland minus screen capture, and the four manager-performed window operations only where the window manager advertises each in `_NET_SUPPORTED` | `[x11]` (python-xlib) | — | — |
 
 The `windows` *backend* (compositor window control on Linux) is unrelated to
 the `[windows]` *extra* (UI Automation on Microsoft Windows); the names
@@ -50,8 +50,12 @@ mypy) is covered in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 Two rows need less than they appear to. `windows` on sway, Hyprland, niri and
 COSMIC needs **nothing at all**: window control speaks their unix sockets
-using only the standard library. And `x11` with python-xlib installed captures and
-encodes PNGs itself, so it needs no screenshot tool either.
+using only the standard library — though placement is the one operation niri
+and COSMIC leave out, since a scrolling tiler never places a window and
+COSMIC's protocols carry no move request. And on a real X11 session `x11`
+with python-xlib installed captures and encodes PNGs itself, so it needs no
+screenshot tool either; under XWayland that one capability is withdrawn (see
+[How capture picks a path](#how-capture-picks-a-path)).
 
 ### The extras, all of them
 
@@ -61,7 +65,7 @@ package runs with none of them and reports what is missing.
 | Extra | Adds | Platform |
 |---|---|---|
 | `atspi` | the element tree (dogtail) | Linux, the BSDs |
-| `x11` | the X11 backend — windows, input, native capture and the tier-6 reads, on X11 and XWayland | Linux, the BSDs |
+| `x11` | the X11 backend — windows, input, the tier-6 reads, and native capture (whole-screen on a real X session, per-window under XWayland) | Linux, the BSDs |
 | `uinput` | in-process pointer and keyboard through `/dev/uinput` (evdev) | Linux, the BSDs |
 | `eiinput` | keymap-safe input over libei, and the InputCapture portal | Linux, the BSDs |
 | `windows` | the element tree (UI Automation, via comtypes) | Windows |
@@ -81,9 +85,9 @@ the Screenshot and Clipboard portals need only PyGObject.
 
 | Desktop | What you install |
 |---|---|
-| sway / Hyprland / niri | `pip install pyguitest` — nothing else |
+| sway / Hyprland / niri | `pip install pyguitest` — window control needs nothing else; `wtype` (keymap-safe typing) and `grim` (capture) come from your distribution, and elements want `'pyguitest[atspi]'` plus the GNOME row's packages |
 | COSMIC | `pip install 'pyguitest[uinput]'` + `wtype` — windows, capture and screens need nothing; `wtype` adds keymap-safe typing, and uinput adds keyboard input. **Do not count on a pointer here** — see [the note below](#the-pointer-on-wayland-measured-rather-than-assumed) |
-| GNOME | `pip install 'pyguitest[atspi]'` + three distribution packages |
+| GNOME | `pip install 'pyguitest[atspi]'` + four distribution packages |
 | GNOME, pure Wayland (no XWayland) | as GNOME, plus the [pyguitest-window-control extension](../gnome-shell-extension/README.md) for window placement/minimize |
 | KDE | as GNOME, plus `kdotool` for windows, and `gsettings set org.gnome.desktop.interface toolkit-accessibility true` or no application publishes any elements — [see below](#on-kde-one-more-step-that-is-not-a-package). `kscreen-doctor` is what answers `screens()`; it ships with Plasma, so it is normally already there |
 | X11 | `pip install 'pyguitest[x11]'` for windows, input, capture and tier-6 — add `'pyguitest[atspi]'` too for elements, since AT-SPI works on X11 exactly as it does on GNOME |
@@ -265,7 +269,7 @@ Security**, and `pyguitest doctor` lists whichever are missing.
 | Grant | Pane | Needed for | Without it |
 |---|---|---|---|
 | Accessibility | Accessibility | elements, window control | element queries come back empty rather than raising |
-| Screen Recording | Screen Recording | screenshots, image search, window titles | `screencapture` writes a black image, so pyguitest raises `PermissionRequired` before calling it |
+| Screen Recording | Screen Recording | screenshots and image search — plus the Window Server's own copy of window titles, which still arrive through Accessibility without it | `screencapture` writes a black image, so pyguitest raises `PermissionRequired` before calling it |
 | PostEvent | Accessibility (listed in the same pane) | injected pointer and keyboard input | posted events are dropped silently |
 
 A grant is recorded against an application, not against you: usually the app
@@ -479,13 +483,13 @@ Which input tool you get, and what it does to your typing, is
 
 ## Environment variables
 
-Two, both optional, both honoured on every platform. Nothing here changes
+Two, both optional, both honored on every platform. Nothing here changes
 which capability is available; they are the only two knobs the package reads
 from the environment.
 
 | Variable | What it does |
 |---|---|
-| `PYGUITEST_SCREENSHOT_DIR` | Where `screenshot()` writes its file when it is not given a `path`, and where `capture_on_failure()` writes its bundle when it is not given a `directory`. Falls back to the system temporary directory, which is why a failure bundle can be hard to find after a long run. |
+| `PYGUITEST_SCREENSHOT_DIR` | Where `capture_on_failure()` writes its bundle when it is not given a `directory`. Falls back to the system temporary directory, which is why a failure bundle can be hard to find after a long run. A `screenshot()` with no `path` goes to the system temporary directory regardless. |
 | `PYGUITEST_DOGTAIL_LOGS` | Set it to anything non-empty and the noise `dogtail` prints while it is imported is let through instead of swallowed. It is swallowed because it includes a multi-line complaint about `gnome-ponytail-daemon` that alarms a first-time reader; that complaint is worth reading when element geometry is what is failing, which is what this is for. |
 
 Neither is in the environment block `pyguitest debug` prints. That block lists

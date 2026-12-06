@@ -19,9 +19,10 @@ run where.
 
 ## What injection is, and is not
 
-Every input backend synthesizes events that an ordinary application handles
-exactly as it would a human at the keyboard and mouse — that is the whole
-point of the mechanism. Some platforms do mark injected events for code that
+Every input backend that injects synthesizes events that an ordinary
+application handles exactly as it would a human at the keyboard and mouse —
+that is the whole point of the mechanism. (One backend receives instead:
+`inputcapture`, covered below.) Some platforms do mark injected events for code that
 specifically inspects them (Windows sets `LLKHF_INJECTED` for a low-level
 keyboard hook, for instance), but nothing an application does in its normal
 event handling tells them apart, and detection is not the security boundary
@@ -29,11 +30,14 @@ in any case. The question that matters is "who is allowed to inject, and what
 can they reach once they are", and the answer differs sharply by path.
 pyguitest composes a backend from what the session already grants *without
 prompting*, and never escalates to a privilege it has not been given. That
-is not the same as always minimizing reach: because the consent-gated paths
-(libei, portal) are opt-in — a dialog would block an unattended run — a
-plain `connect()` settles on the in-process paths (uinput, XTEST), which are
-the broader-reaching ones. Choosing the narrower, consent-gated path is a
-decision you make by naming it, covered below.
+is not the same as always minimizing reach: because the consent-gated
+backends (libei, portal) are opt-in — a dialog would block an unattended run
+— a plain `connect()` prefers whichever keymap-safe transport the session
+already has (`wdotool`, itself a libei client under the RemoteDesktop
+portal, then `wtype`, or `xdotool` on X11) and falls back to in-process
+uinput, the broadest-reaching path, when none is installed;
+`backend.providers()` reports which you got. Choosing the narrower,
+consent-gated path is a decision you make by naming it, covered below.
 
 ## The Linux paths, weakest boundary first
 
@@ -90,6 +94,15 @@ restore-token handling are the one place consent is deliberately remembered;
 `PERSIST_UNTIL_REVOKED` keeps the grant until the user takes it back, so it
 is the setting to understand before enabling it on a shared machine
 ([input.md](input.md#portal-input-through-xdg-desktop-portal)).
+
+**`inputcapture` receives rather than injects, and is consent-gated and
+opt-in.** `Capability.INPUT_CAPTURE` negotiates the InputCapture portal, so
+the compositor decides; while one activation is live, the devices it chose
+to divert stop reaching the desktop until
+`wait_for_pointer_activation()` reads the answer and the activation is
+released. It is never composed by a plain `connect()` —
+`connect(backend="inputcapture")` is how you ask — and what it hands back is
+a pointer position, not keystrokes.
 
 ## Windows and macOS
 

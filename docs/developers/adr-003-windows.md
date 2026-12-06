@@ -107,7 +107,7 @@ surprise, and finding it later costs more. The gate
 
 | Alternative | Why not |
 |---|---|
-| `pywin32` for the window, input, capture and clipboard calls | Every call needed here is one `ctypes` call away; it is a binary wheel whose availability tracks CPython releases; and taking both it and `comtypes` gives a project two COM initialisation strategies, of which one is always wrong |
+| `pywin32` for the window, input, capture and clipboard calls | Every call needed here is one `ctypes` call away; it is a binary wheel whose availability tracks CPython releases; and taking both it and `comtypes` gives a project two COM initialization strategies, of which one is always wrong |
 | `pywinauto` as the element layer | It wraps the same APIs, so it does not remove the translation work; it has its own element vocabulary to translate into ours; and it is a tree-walking convenience rather than a capability model, which is the whole design here. Its value is as a reference implementation to read |
 | `uiautomation` (the pure-Python wrapper) | Proof that UI Automation is reachable from `ctypes` + `comtypes` without a framework, and a good argument for not copying its element model |
 | `pynput`, `keyboard` | Input hooks and injection that `SendInput` gives directly. `pynput`'s Windows module is worth reading when the recorder's backend is written; neither is worth depending on |
@@ -213,10 +213,11 @@ distinction the Linux implementation insists on (`OpenProcess`'s
 `ERROR_ACCESS_DENIED` is the "cannot read" case; anything else failing the open
 reads as "gone").
 
-Not yet: the recorder's Windows backend. (`WINDOW_CAPTURE` through
-`PrintWindow` landed 2026-09-27 — see docs/validation.md for what the live run
-measured, including the flag that makes DirectComposition content appear at
-all.)
+Landed since: the recorder's Windows backend, through
+`WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks in its own repository. (`WINDOW_CAPTURE`
+through `PrintWindow` landed 2026-09-27 — see docs/validation.md for what the
+live run measured, including the flag that makes DirectComposition content
+appear at all.)
 
 **A gap this document's own audit missed, now closed with a documented cut:**
 `Session.wait_for_process` -- `PROCESS_LAUNCH`/`TIMING`, which section 6.4 of
@@ -248,10 +249,13 @@ previously impossible, while the argument case has a good answer already
 (start the process yourself and hand `wait_for_idle` the pid). Revisit only if
 WMI's cost can be paid once rather than per poll.
 
-**None of the above has been run on a Windows machine.** Every Windows-specific
-prototype, structure layout and probe is transcribed from the documentation, and
+**Written without a Windows machine, and since run on one.** Every
+Windows-specific prototype, structure layout and probe was transcribed from the
+documentation, and
 [docs/validation.md](../../docs/validation.md) is where each claim is retired as
-it is measured — which is why the phase order put everything that can be
-reviewed without a machine first.
+it is measured — the suite has since run green on a real Windows 11 box,
+live runs are on record for Windows 10 as well, and `windows-latest` is a CI
+gate. The phase order put everything that can be reviewed without a machine
+first, which is why that was possible.
 
 

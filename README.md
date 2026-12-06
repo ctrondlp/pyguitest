@@ -175,7 +175,8 @@ is what `connect()` reports, what `backend.providers()` lists, and what
 |---|---|---|---|---|
 | X11, XWayland | `x11` (python-xlib), or a CLI tool | AT-SPI via `atspi` | X11 itself — listing and activation everywhere, placement only where a window manager advertises it | `x11` encodes the PNG itself — the whole screen on X11, one window at a time under XWayland |
 | GNOME | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi` | `gnomeshell` with the extension, otherwise AT-SPI | the Screenshot portal (`connect(backend="portalcapture")` — a plain `connect()` has no path on Mutter), or the extension |
-| KDE Plasma | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi`, once toolkit accessibility is switched on | `kdotool` | `spectacle` |
+| KDE Plasma | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi`, once toolkit accessibility is switched on | `kdotool`, plus window events through KWin scripting | `spectacle` |
+| COSMIC | `wtype` for keymap-safe typing, `uinput` for keys — the compositor drops a synthetic pointer, so clicks go through accessible actions | AT-SPI via `atspi` | `cosmic` — COSMIC's own toplevel protocols, spoken over the Wayland socket, standard library only | `cosmic` again — the compositor's copy-capture globals, whole screen or one window, no tool needed |
 | sway, Hyprland, niri | a CLI tool, `uinput`, or libei (`eiinput`) | AT-SPI via `atspi` | their own sockets, standard library only | `grim` |
 | Any desktop with a portal | the RemoteDesktop portal (`portal`) | — | — | the Screenshot portal (`portalcapture`) |
 | Unattended CI | `x11` under Xvfb, or a headless session | AT-SPI, where a bus is running | `gnomeshell` on a headless GNOME | `x11` |
@@ -186,8 +187,9 @@ Two things the table cannot say. Whether an application publishes anything to
 its accessibility layer is up to the application; [testable-guis.md][testable-guis]
 is written for its developers. (And one the X11 row only hints at: on a
 Wayland session the thing managing X clients is the compositor's Xwayland
-shim, which on COSMIC and niri does not advertise the move, resize or close
-requests, so those are withheld there rather than accepted and ignored —
+shim, which on COSMIC does not advertise the move, resize or close requests
+— and on niri not the maximize ones either — so each is withheld there
+rather than accepted and ignored —
 [troubleshooting.md][troubleshooting] has the measurements.) And which of these paths has been run against a
 real desktop, on which versions, is recorded in
 [docs/validation.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/validation.md).
@@ -200,11 +202,11 @@ measured.
 record each platform's design.
 
 Much of what validation.md records comes from one deliberately hostile test
-target: [pyguitest-torture-test][torture], a **702-widget** Qt application
-built as the worst case for this library — 61 distinct widget classes and 95
-menu and toolbar actions across nine tabs, every control carrying a stable
+target: [pyguitest-torture-test][torture], a **701-widget** Qt application
+built as the worst case for this library — 60 distinct widget classes and 95
+`QAction`s across nine tabs, every control carrying a stable
 accessible name, and a status bar that reports each action so a test can
-prove an interaction *landed* rather than assume it. Its 105 uniquely-named
+prove an interaction *landed* rather than assume it. Its 104 uniquely-named
 controls are each driven and status-bar-verified, plus the whole menu bar,
 across the Linux, BSD, Windows and macOS fleet — including the first
 widget-level drives on wlroots (Hyprland) and niri, sway having been
@@ -297,16 +299,17 @@ gui.screenshot("corner.png", region=(0, 0, 400, 300))
 own rectangle syntax; whichever tool the session picked gets its own built
 for it. `window` is served two ways, and the difference shows in the image:
 where the session serves `WINDOW_CAPTURE` the window's own pixels are read —
-its X11 drawable, `PrintWindow` on Windows, `screencapture -l` on macOS, or
-the GNOME Shell extension's own actor — so anything stacked on top of it is
+its X11 drawable, `PrintWindow` on Windows, `screencapture -l` on macOS,
+COSMIC's own copy-capture globals, or the GNOME Shell extension's own actor
+— so anything stacked on top of it is
 absent, and a window hanging off the edge of a display comes back whole;
 everywhere else, the Linux tools with no per-window mode among them, the
 rectangle is looked up and cut out of a full-screen shot, which does include
 whatever is covering it and does clip what is offscreen.
 `gui.supports(Capability.WINDOW_CAPTURE)` tells you which you are getting.
 
-**Automatically, when a test fails.** Nothing captures on its own — a
-screenshot has to be taken while the failure is still propagating, because
+**Automatically, when a test fails.** Nothing captures on its own — the
+evidence has to be taken while the failure is still propagating, because
 by the time an `except:` block runs the application under test is usually
 gone. Wrap the part you want documented:
 
@@ -316,13 +319,15 @@ with gui.capture_on_failure("artifacts"):
     assert gui.element(name="Saved")
 ```
 
-Nothing is written when the block succeeds. On failure the image lands in
-`artifacts/` (or `$PYGUITEST_SCREENSHOT_DIR`, or the temporary directory),
-its path is attached to the exception as `.screenshot`, and the original
-exception is re-raised untouched, so the test runner still reports the real
-failure. A screenshot that itself fails is recorded on the exception as
-`.screenshot_error` and swallowed — it never replaces the failure it was
-trying to document.
+Nothing is written when the block succeeds. On failure a bundle lands in
+`artifacts/` (or `$PYGUITEST_SCREENSHOT_DIR`, or the temporary directory) —
+the screenshot, the accessible tree, the active window and whatever had
+keyboard focus — each path attached to the exception under its own name
+(`.screenshot`, `.accessibility_tree`, `.active_window`,
+`.focused_element`), and the original exception is re-raised untouched, so
+the test runner still reports the real failure. An artifact that itself
+fails is recorded on the exception as `.<name>_error` and swallowed — it
+never replaces the failure it was trying to document.
 
 ## Examples
 
@@ -369,7 +374,7 @@ the `:CONST` integers (`M_RIGHT` is `click(3)`, `M_UP` a `scroll(dy=1)`
 detent) are explained alongside the 50 functions. Give it a directory and it
 walks the Perl sources under it; `--json` emits the same report as data. It
 exits non-zero on the two kinds of call a human has to decide about rather
-than translate -- the ones Wayland refuses, and the two with no replacement
+than translate -- the ones Wayland refuses, and the one with no replacement
 anywhere -- so a port can be gated in CI.
 
 `pyguitest record` is an alias for [pyguitest-recorder][recorder], which

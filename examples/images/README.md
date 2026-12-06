@@ -11,12 +11,13 @@ writes two PNGs here and searches one for the other:
 
 | file | what it is |
 |---|---|
-| `haystack.png` | 240x160, every pixel a different colour |
+| `haystack.png` | 240x160, every pixel a different color |
 | `button.png` | 24x16, cut from the haystack at (96, 60) |
 
-It needs no screenshot, no desktop and no window -- only ImageMagick's
-`compare` -- so it is the fastest way to confirm template matching works on
-this machine before trying it against a real screen. The colours are
+It needs no screenshot, no desktop and no window -- only ImageMagick
+(`compare`, or ImageMagick 7's `magick`) -- so it is the fastest way to
+confirm template matching works on
+this machine before trying it against a real screen. The colors are
 position-unique on purpose: a flat image would match anywhere, and a demo
 that passes for that reason teaches nothing.
 
@@ -32,7 +33,7 @@ Put crops of your own screen here too -- `.gitignore` covers them.
     python3 examples/09_gui_spy.py --find images/my-button.png
 
 A real template has to come from **your** screen: it carries the theme,
-font rendering, scaling and colour profile of wherever it was cropped, so
+font rendering, scaling and color profile of wherever it was cropped, so
 one made on another machine usually will not match. Take a screenshot with
 example 05, then crop the control out of it tightly. That is the whole
 reason the demo pair above is synthetic rather than a picture of a button

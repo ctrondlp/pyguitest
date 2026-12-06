@@ -170,7 +170,7 @@ explicit that the Accessibility privilege is not what event posting requires:
 > [Developer Forums thread 744440](https://developer.apple.com/forums/thread/744440)
 
 So `macquartz`, which posts events with `CGEventPost` and never touches an AX
-API, preflights **PostEvent** and not Accessibility; `macax`, which reads and
+API, preflights **PostEvent** and not Accessibility; `macos`, which reads and
 writes AX attributes, preflights Accessibility. Conflating the two would make
 the input backend refuse itself on a machine that had granted exactly what it
 needs, and would make §6's reduced capability set withdraw the wrong half. The *request* forms are reachable only from a named
@@ -197,7 +197,7 @@ below.
 `capabilities` is a property `Session` and `--debug` both trust, so a `macos`
 backend built without Accessibility declares the CGWindowList-shaped subset —
 `WINDOW_LIST`/`WINDOW_STATE`/`WINDOW_GEOMETRY`/`WINDOW_ACTIVATE`/`WINDOW_PID`/
-`WINDOW_AT_POINT` — rather than a set it cannot honour. This is the same rule
+`WINDOW_AT_POINT` — rather than a set it cannot honor. This is the same rule
 `tools.py` already applies when it refuses to select `wtype` on Mutter:
 installed is not the same as able.
 
@@ -215,8 +215,8 @@ and `IMAGE_LOCATE`, which is ImageMagick on a file. The input capabilities are
 gated on **PostEvent**, per §4, so they are withdrawn when *that* preflight
 says no and not when Accessibility does. Only `ELEMENT_TREE`, `ELEMENT_ACTION`,
 `ELEMENT_GEOMETRY` and the AX-backed window writes
-(`WINDOW_PLACEMENT`/`WINDOW_RESIZE`/`WINDOW_MINIMIZE`) are Accessibility's to
-take away.
+(`WINDOW_PLACEMENT`/`WINDOW_RESIZE`/`WINDOW_MINIMIZE`/`WINDOW_CLOSE`) are
+Accessibility's to take away.
 
 **7. Four refusals are permanent, and are refusals for the same reason Wayland's
 are.** `WINDOW_TITLE_SET` (`kAXTitleAttribute` is read-only for a foreign
@@ -442,7 +442,7 @@ the image carries the drop shadow as padding unless `-o` is passed — 388x340 a
 a `geometry()` of 320x272 without it, exactly 320x272 with it — so the argv passes
 `-o` and the image is the rectangle `geometry()` reports, the same rectangle the
 Windows route sizes from. The properties this route was chosen *for* were measured in
-the same run: the window's own pixels with another window covering its centre (where
+the same run: the window's own pixels with another window covering its center (where
 the same rectangle cut out of a screen shot held the occluder's, and `window_at()`
 named that occluder), and an offscreen window whole at full size where the region
 route clamped instead — 320x272 against 260x197 for a `(-60, 603, 320, 272)` window on
@@ -464,7 +464,7 @@ Mac** — a macOS 26.7 machine reached over SSH, with Accessibility switched on 
 the tree moved by `scp`, the machine having neither git nor the Xcode command-line
 tools. That retires the list this paragraph used to carry: the AX-to-CGWindowList
 join, deep-tree cost (17 nodes, 0.031 s for Terminal's window), whether
-`CGEventKeyboardSetUnicodeString` is honoured per toolkit, the TCC attribution rules
+`CGEventKeyboardSetUnicodeString` is honored per toolkit, the TCC attribution rules
 for a process launched from a terminal, and which service gates a listen-only event
 tap. The last of those decides which permission the recorder asks for, and the answer
 is that it asks `kTCCServiceListenEvent`, whose authorization composes up the chain

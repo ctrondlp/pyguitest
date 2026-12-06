@@ -20,7 +20,7 @@ tried is itself a contribution, and so is writing down what it did.
   new extra or a newly discovered tool from reaching main undocumented, so a
   docs change is a tested change.
 - **Adding tests** — the suite needs nothing installed and no display, which
-  makes a test that pins a behaviour the cheapest contribution here.
+  makes a test that pins a behavior the cheapest contribution here.
 - **Fixing a bug** — a fix with a regression test beside it is the easiest
   thing to review.
 - **Adding or improving a backend** — a platform, a compositor, or an
@@ -57,8 +57,8 @@ has not.
   to be separate targets.
 - **The BSDs** — the suite runs on FreeBSD and GhostBSD; the live record is
   the thin part.
-- **Windows** — one desktop so far: the UIA element tree, `win32` input, and
-  `PrintWindow` capture.
+- **Windows** — two desktops so far, one Windows 10 and one Windows 11: the
+  UIA element tree, `win32` input, and `PrintWindow` capture.
 - **macOS** — one machine so far: the Accessibility tree, `macquartz`, and
   `screencapture`.
 
@@ -206,7 +206,9 @@ two Windows backends are covered by the fake-driven unit tests plus the live
 runs recorded in [docs/validation.md](docs/validation.md); what was decided
 about them, and why, is
 [ADR 003](docs/developers/adr-003-windows.md). `python -c "import
-pyguitest.backends.win32"` is what says a given install carries the platform.
+pyguitest.backends.win32 as w; print(w.available())"` is what says a given
+*session* can use the platform — the module itself imports everywhere, by
+design.
 
 ```sh
 pip install -e '.[dev,windows]'
@@ -253,11 +255,11 @@ them, and why, is [ADR 004](docs/developers/adr-004-macos.md).
 pip install -e '.[dev,macos]'
 ```
 
-Two things about that install. `macquartz` (input) is `opt_in`, so a plain
-`connect()` on a Mac composes `macos` (elements and windows, where the
-Accessibility grant is on), the capture tool and the clipboard, but no
-injection — name it with `connect(backend=["macquartz", "macos"])`. And the
-grants do not travel: not in a repo, not in a container,
+Two things about that install. A plain `connect()` on a Mac composes
+`macquartz` (input) alongside `macos` (elements and windows), the capture
+tool and the clipboard — `macquartz` preflights rather than asks, so it
+reports input capabilities only where the PostEvent grant is already on. And
+the grants do not travel: not in a repo, not in a container,
 not in a tarball, and not reliably across a recreated virtualenv, since TCC
 records consent against a binary. That is also why a missing grant usually
 looks like a withheld capability rather than an exception — no Accessibility
@@ -266,8 +268,9 @@ but not move it, and `pyguitest doctor` names the grant either way. Screen
 Recording is the exception: `screencapture` answers a denial with exit 0 and a
 black image, so `capture.py` refuses the call first, with a
 `PermissionRequired` naming the interpreter you are running as.
-`python -c "import pyguitest.backends.macos"` is what says a given install
-carries the platform.
+`python -c "import pyguitest.backends.macos as m; print(m.available())"` is
+what says a given *session* can use the platform — the module itself imports
+everywhere, by design.
 
 ## Lint, format, types
 
@@ -306,11 +309,15 @@ Almost nothing in this package can be exercised against the real thing
 automatically — there is no compositor, no session bus, no X server, no
 consent dialog anyone can click — so the tests drive stand-ins for
 python-xlib, Gio and the portal, and running them everywhere is the cheapest
-guard against those stand-ins drifting from what they imitate. Two jobs go further:
+guard against those stand-ins drifting from what they imitate. Three jobs go further:
 
 - The **portal** job installs `python3-dbusmock` and `dbus-daemon` and
   negotiates against a real private session bus. It fails if those tests
   *skip*, since a green job that proved nothing is worse than a red one.
+- The **imagemagick** job installs ImageMagick and runs the image-search
+  tests against the real `compare`, so the region arithmetic a mocked runner
+  cannot confirm is checked. It fails if those tests skip, for the portal
+  job's reason.
 - The **compositor** job runs the GNOME Shell extension validation inside
   `headless-session.sh`: window control, capture and events against a real
   headless GNOME Shell. It runs on pushes to main, nightly and on demand, but
