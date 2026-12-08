@@ -259,6 +259,66 @@ class TestAvailability(unittest.TestCase):
         self.assertEqual(recorder.touched, set(xkb._REQUIRED_SYMBOLS))
 
 
+class TestKeysymForCodepoint(unittest.TestCase):
+    """`xkb_utf32_to_keysym` on its own, with no keymap to compile.
+
+    Which of the keysyms that denote a character a keyboard layout actually
+    binds is a question with one authoritative answer, and the X11 backend
+    needs it without having a compositor keymap to hand: `keysym_to_keycode`
+    matches exactly, so asking for Unicode's arithmetic
+    `0x01000000 | codepoint` where the layout's symbol files name the legacy
+    keysym finds no keycode and refuses the character.
+    """
+
+    EXPECTED = {
+        "ś": 0x1B6,  # sacute -- what a Polish layout binds
+        "ф": 0x6C6,  # Cyrillic_ef
+        "ä": 0xE4,  # adiaeresis, where keysym == codepoint anyway
+        "€": 0x20AC,  # EuroSign
+        "a": 0x61,
+        "中": 0x01004E2D,  # no legacy keysym: the arithmetic form
+    }
+
+    def test_the_measured_keysyms(self):
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        for char, keysym in self.EXPECTED.items():
+            with self.subTest(char=char):
+                self.assertEqual(xkb.keysym_for_codepoint(ord(char)), keysym)
+
+    def test_the_library_is_loaded_once_and_reused(self):
+        # `x11._char_keysym` calls this per character typed above U+00FF,
+        # and a fresh `ctypes.CDLL` each time cost 3.6 us of the 4.5 us this
+        # call took -- against the 33 us `type_text` spends on a whole
+        # character. CDLL never dlcloses either, so the uncached version
+        # added a dlopen reference per character for the life of the
+        # process.
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        xkb._LIBRARY.clear()
+        self.addCleanup(xkb._LIBRARY.clear)
+        with unittest.mock.patch.object(
+            xkb.ctypes, "CDLL", wraps=xkb.ctypes.CDLL
+        ) as load:
+            for _ in range(5):
+                self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0x1B6)
+        self.assertEqual(load.call_count, 1)
+
+    def test_zero_where_the_library_will_not_load(self):
+        # The same "ask something else" answer `available()` gives: every
+        # caller has an arithmetic fallback, and a wrong keysym is worse
+        # than no keysym.
+        with unittest.mock.patch.object(xkb, "_library", return_value=None):
+            self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0)
+
+    def test_zero_where_the_library_is_too_old_for_the_symbol(self):
+        # The Fedora-19 shape again: a library that dlopens but is missing
+        # a name must not raise AttributeError out of a lookup.
+        fake = _FakeLib(missing_symbol="xkb_utf32_to_keysym")
+        with unittest.mock.patch.object(xkb, "_library", return_value=fake):
+            self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0)
+
+
 class TestNeededMods(unittest.TestCase):
     """The modifier-mask decode, pinned where a real keymap cannot reach it.
 

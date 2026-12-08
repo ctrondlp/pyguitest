@@ -349,6 +349,22 @@ class WindowedBackend(GUIBackend):
         return [Window("a", self, title="Calculator", pid=4242)]
 
 
+class _FakeComError(Exception):
+    """`comtypes.COMError`, as far as `launch_app_id` reads one.
+
+    The real class lives in `_ctypes` and exists only on Windows; what matters
+    here is its shape -- base `Exception` and emphatically NOT `OSError`,
+    which is why the activation's old `except OSError` could never catch it,
+    plus the `(hresult, text, details)` triple whose str carries the HRESULT.
+    """
+
+    def __init__(self, hresult, text, details):
+        super().__init__(hresult, text, details)
+        self.hresult = hresult
+        self.text = text
+        self.details = details
+
+
 class _FakeComtypes:
     """Just the comtypes surface `launch_app_id` touches.
 
@@ -359,6 +375,7 @@ class _FakeComtypes:
     """
 
     CLSCTX_LOCAL_SERVER = 4
+    COMError = _FakeComError
 
     def __init__(self, pid=4242, changed_mode=False):
         self.pid = pid
@@ -445,6 +462,29 @@ class TestActivation(unittest.TestCase):
         ):
             with self.assertRaises(OSError):
                 self.activate(comtypes, created=2000)
+        self.assertEqual(comtypes.uninitializes, 1)
+
+    def test_a_com_refusal_is_raised_as_the_documented_oserror(self):
+        """A failed HRESULT arrives as COMError, whose base is Exception.
+
+        The `except OSError` around the activation could never catch the
+        failure it existed for: the docstring's "Raises OSError ... with the
+        HRESULT in the message" was dead on the common path, and the raw
+        COMError escaped `start_app` untyped -- the same escape the uia
+        backend's `_root_node` calls out as a bug.
+        """
+        comtypes = _FakeComtypes()
+        refusal = comtypes.COMError(
+            -2147221003, "Invalid class string", (None, None, None, 0, None)
+        )
+        with mock.patch.object(
+            _FakeManager, "ActivateApplication", side_effect=refusal
+        ):
+            with self.assertRaises(OSError) as caught:
+                self.activate(comtypes, created=2000)
+        self.assertIn("refused to activate", str(caught.exception))
+        self.assertIn("-2147221003", str(caught.exception))
+        # The COM balance holds through this exit path too.
         self.assertEqual(comtypes.uninitializes, 1)
 
     def test_the_manager_is_released_before_the_apartment_closes(self):

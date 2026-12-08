@@ -18,30 +18,59 @@ grim wants "x,y WxH", ImageMagick wants "WxH+X+Y", and gnome-screenshot and
 spectacle have no exact-rectangle syntax at all, only an interactive selector
 that would hang an unattended run. Callers pass the same `(x, y, width,
 height)` tuple `geometry()` returns and this picks the mechanism: the tool's
-own flag where one exists, and otherwise a whole-screen capture cropped down
-with ImageMagick.
+own flag where one is both present and safe, and otherwise a whole-screen
+capture cropped down with ImageMagick -- see `_CROPS_REGIONS`, which `import`
+is in despite having a flag, because its flag checks no bounds.
+
+A region is also in different *units* from the image it is cropped out of
+wherever the desktop is scaled -- logical coordinates against device pixels
+-- so the crop path converts it rather than assuming the two agree. That
+conversion, the one fit every bounds-knowing capture path shares, and the
+refusal where the two sizes cannot be reconciled all live in
+`fit_to_capture`, which the Screenshot-portal backend calls too.
 """
 
+import contextlib
+import math
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 
 from ..capabilities import Capability, CapabilitySet
-from ..errors import CapabilityUnsupported, PermissionRequired, PyGUITestError
+from ..errors import (
+    CapabilityUnsupported,
+    CaptureRegionUnsupported,
+    PermissionRequired,
+    PyGUITestError,
+)
 from ..png import png_size
 from . import _macapi
 from . import crop as _crop
+from . import displayconfig as _displayconfig
 from .base import GUIBackend, check_region, fit_region
 
 __all__ = ["ToolCaptureBackend"]
 
 _SUBPROCESS_TIMEOUT = 15
 
-# Tools with no exact-rectangle mode. Their region flags (-a, -r) open an
-# interactive selector, so a region here is served by capturing the whole
-# screen and cropping instead of by anything on their command line.
-_NO_REGION_FLAG = {"gnome-screenshot", "spectacle"}
+_CROPS_REGIONS = {"gnome-screenshot", "spectacle", "import"}
+"""Tools whose regions are served by a whole-screen capture plus a crop.
+
+Two of them have no exact-rectangle mode at all: gnome-screenshot's and
+spectacle's region flags (-a, -r) open an interactive selector, which would
+hang an unattended run, so there is nothing on their command line to ask.
+
+`import` is here for the opposite reason -- it has the flag and the flag is
+not safe. `import -window root -crop WxH+X+Y` is one command and applies no
+bounds check of its own: ImageMagick answers a rectangle hanging over an
+edge with a silently smaller image on a zero exit, and one wholly outside
+with a 1x1 image and a warning. That is the plausible-looking picture of the
+wrong thing `fit_region` exists to refuse, and the only way to put the fit in
+front of the crop is to take the root shot first and cut it afterwards. grim
+stays out: its -g is served by the compositor, which refuses what it cannot
+give rather than resizing the answer."""
 
 # Whole-screen capture to a named file, plus each tool's own region syntax
 # where it has one. `region` arrives as a validated (x, y, width, height).
@@ -53,11 +82,10 @@ _COMMANDS = {
     ),
     "gnome-screenshot": lambda path, region: ["gnome-screenshot", "-f", path],
     "spectacle": lambda path, region: ["spectacle", "-b", "-n", "-f", "-o", path],
-    "import": lambda path, region: (
-        ["import", "-window", "root", "-crop", "{2}x{3}+{0}+{1}".format(*region), path]
-        if region
-        else ["import", "-window", "root", path]
-    ),
+    # No -crop here, and `region` is accepted only to match the others:
+    # `import`'s own rectangle flag checks no bounds, so a region arrives
+    # through `_capture_then_crop` instead -- see `_CROPS_REGIONS`.
+    "import": lambda path, region: ["import", "-window", "root", path],
     # macOS, and the one entry here that ships with the platform rather than
     # with a desktop. Its argv is built by `screencapture_argv` below rather
     # than inline, because a second caller wants a window id rather than a
@@ -247,22 +275,219 @@ def _check_written(path, tool_name):
         )
 
 
-def _fit_to_screenshot(full, region, tool):
-    """`fit_region` against the whole-screen capture's own dimensions.
+_SCALE_SLACK = 1
+"""Device pixels per axis a derived scale may disagree by.
 
-    ImageMagick does not refuse an out-of-bounds crop: a rectangle hanging
-    over an edge comes back as a smaller image, and one wholly outside as a
-    1x1 image with a warning and a zero exit -- a plausible-looking picture
-    of the wrong thing, the outcome `check_region` exists to prevent. So
-    the shared fit runs here first: one pixel of covering overhang is
-    fitted back, anything further is refused -- see `fit_region` for the
-    policy. A capture that is not a PNG this can read is left to the crop,
-    as before, with the region unchanged.
+A logical size is the panel's mode divided by the scale and *rounded* (see
+displayconfig.logical_monitors), so multiplying it back by the same scale
+can miss the pixel size by one. More than that is not rounding."""
+
+_LENT = threading.local()
+"""The envelope source a caller has lent this module, if any.
+
+Thread-local because two threads can capture at once and each is inside
+its own caller's `envelope_hint`; a module-level slot would let one
+session's desktop answer another's crop."""
+
+
+@contextlib.contextmanager
+def envelope_hint(source):
+    """Lend `logical_envelope` a source it cannot reach on its own.
+
+    `source` is a callable answering `(width, height)` or None, not a
+    value, and that is the point: it is invoked only if the probe below
+    comes up empty *and* a region is actually being cropped, so the
+    desktop that already worked pays nothing for it and a whole-screen
+    capture pays nothing at all.
+
+    It exists because the two halves of the question live in different
+    places. A capture backend knows pixels -- a screenshot tool answers a
+    file, and so does the Screenshot portal -- while the logical size of
+    the desktop is something a SCREEN_INFO backend knows and a capture
+    one has no route to. Only a composite holds both, so
+    `CompositeBackend._grab` lends its own answer around the member doing
+    the cropping. Passed this way rather than as a `capture()` argument:
+    every backend implements that signature, and most of them would be
+    carrying a parameter they can do nothing with.
+
+    Restored on the way out, exception or not, so a bare backend built
+    later is never answered with a stale desktop from whichever composite
+    happened to run before it.
     """
-    size = png_size(full)
+    previous = getattr(_LENT, "source", None)
+    _LENT.source = source
+    try:
+        yield
+    finally:
+        _LENT.source = previous
+
+
+def logical_envelope():
+    """The logical size of the whole desktop, or None when nothing can say.
+
+    Best-effort by design, and `None` is an ordinary answer.
+
+    Mutter's own DisplayConfig is asked first, because it is the one
+    source that is multi-output aware: it reports every logical monitor's
+    origin as well as its size, so `layout_size` can add them up into a
+    real bounding box. It is core Mutter and needs no extension, no
+    portal and no consent -- and it simply is not there on KDE, wlroots,
+    X11-without-GNOME or a machine without PyGObject.
+    `displayconfig.layout_size` already collapses every way of not
+    knowing into None, so there is nothing to catch here.
+
+    Where it says nothing, whatever a caller lent through
+    `envelope_hint` answers -- on a composite, its own SCREEN_INFO
+    member. That is how this reaches a scaled KDE or wlroots session at
+    all; asked alone, a capture backend has no second source and the
+    conversion would be a GNOME-only feature.
+
+    Asked per region capture rather than cached, for the reason a monitor
+    can be plugged in halfway through a run: the answer is a fact about
+    the moment, and the call costs one bus round trip against a crop that
+    spawns ImageMagick.
+    """
+    measured = _displayconfig.layout_size()
+    if measured is not None:
+        return measured
+    source = getattr(_LENT, "source", None)
+    if source is None:
+        return None
+    # Best-effort for the same reason the probe above is: the envelope
+    # improves a crop that already worked without one, so a lender whose
+    # own lookup fails -- kscreen not running, a compositor that dropped
+    # the connection -- must leave the capture doing what it did before,
+    # not turn a working screenshot into an error.
+    try:
+        return source()
+    except Exception:  # noqa: BLE001 -- see above
+        return None
+
+
+def capture_scale(size, envelope):
+    """The one scale that maps a logical `envelope` onto an image `size`.
+
+    `1.0` where the two are the same size, give or take the pixel the
+    logical division rounded away -- and `1.0` too for an image *smaller*
+    than the envelope, which is not a picture of the whole desktop at all
+    (a per-output grab, a cropped frame) and says nothing about any scale.
+
+    Any genuine excess is read as a scale, however small. There was a
+    floor here of 1.25, reasoned from GNOME's fractional steps being
+    quarters -- but the envelope this reads can now be lent by the
+    composite from `screens()`, which is what carries the path onto KDE
+    and wlroots, and those scale by arbitrary amounts. `kscreen-doctor
+    output.DP-1.scale.1.1` is a real thing to type, and under a 1.25 floor
+    a 1920x1080 output at 110% derived 1.1003, fell under the floor, and
+    cropped the region unconverted -- the pre-fix wrong rectangle, under a
+    zero exit, reached through the very code added to prevent it. One
+    pixel of slack is all the rounding can justify, and it is what
+    `_SCALE_SLACK` already expresses.
+
+    `None` where the image is genuinely bigger but no single scale
+    accounts for it: a 400x100 image of a 200x100 layout is twice as wide
+    and the same height, and there is no conversion that can be right for
+    both axes. The caller refuses rather than picking one, because either
+    choice is a rectangle nobody asked for.
+    """
+    width, height = size
+    logical_width, logical_height = envelope
+    if logical_width <= 0 or logical_height <= 0:
+        # An envelope with no area is not a layout; it is a reading that
+        # means nothing, and refusing a capture over it would be refusing
+        # over an answer nobody gave. Treated as "nothing to measure
+        # against", like no envelope at all.
+        return 1.0
+    if (
+        abs(width - logical_width) <= _SCALE_SLACK
+        and abs(height - logical_height) <= _SCALE_SLACK
+    ):
+        # The same size, give or take the pixel the division dropped.
+        return 1.0
+    scale = width / logical_width
+    if scale <= 1.0:
+        return 1.0
+    if abs(round(logical_height * scale) - height) > _SCALE_SLACK:
+        return None
+    return scale
+
+
+def _scale_region(region, scale):
+    """A logical rectangle in the device pixels of a scaled capture.
+
+    Covered outward, the same policy `check_region` applies to a
+    fractional region and for the same reason: the origin floors and the
+    far edge ceils, so every pixel the caller named is inside the result
+    rather than shaved off the right and bottom edges.
+    """
+    x, y, width, height = region
+    left, top = math.floor(x * scale), math.floor(y * scale)
+    right = math.ceil((x + width) * scale)
+    bottom = math.ceil((y + height) * scale)
+    return (left, top, right - left, bottom - top)
+
+
+def fit_to_capture(image, region, source):
+    """Fit `region` for cropping out of `image`, in the image's own units.
+
+    Two things that are easy to conflate, and were. `fit_region` refuses a
+    rectangle the image does not contain, because ImageMagick does not: a
+    crop hanging over an edge comes back as a smaller image on a zero exit
+    and one wholly outside as a 1x1, each a plausible-looking picture of
+    the wrong thing. That part is unchanged.
+
+    The other part is that the two rectangles were not measured in the
+    same units. A region reaches here in *logical* coordinates -- from
+    `geometry()`, from `screens()`, or from a window rectangle the
+    composite resolved -- and those are the units the global coordinate
+    space is made of, which on a scaled desktop are not pixels. The image
+    is pixels. On a 200% display the region named a quarter of the area it
+    meant, at half the offset, and `fit_region` could not notice: a
+    logical rectangle always fits inside the larger image it does not
+    belong to, so the fit passed and the crop answered with the wrong
+    rectangle under a success.
+
+    So the scale is derived rather than assumed -- the logical desktop
+    Mutter reports against the image's own IHDR -- and the region is
+    converted before it is cropped. The fit then runs twice, which is
+    deliberate: once in logical units against the logical desktop, because
+    the covering in `check_region` can put a region one *logical* pixel
+    past an edge and one logical pixel is `scale` device pixels, more than
+    the one pixel a fit allows; and once in device units against the image,
+    which catches the rounding in the conversion.
+
+    Where the two sizes cannot be reconciled at all this raises
+    `CaptureRegionUnsupported` rather than cropping something -- see
+    `capture_scale`, and the raise below for why that type. Where nothing can
+    report a logical size, the region is fitted and cropped exactly as
+    before: there is no scale to derive, and the old answer is the only
+    one available. A capture that is not a PNG this can read is left to
+    the crop with the region untouched, as before.
+    """
+    size = png_size(image)
     if size is None:
         return region
-    return fit_region(region, size, f"screenshot {tool} took")
+    envelope = logical_envelope()
+    if envelope is not None:
+        scale = capture_scale(size, envelope)
+        if scale is None:
+            # CaptureRegionUnsupported, not the base class: this says
+            # nothing is wrong with the *mechanism*, which a composite
+            # would otherwise blacklist for the rest of the session --
+            # including for the whole-screen captures it serves perfectly,
+            # since those crop nothing and never come through here. See
+            # CompositeBackend._grab for the two it tells apart.
+            raise CaptureRegionUnsupported(
+                f"the {source} is {size[0]}x{size[1]}, which no single scale "
+                f"maps the {envelope[0]}x{envelope[1]} logical desktop onto -- "
+                "so a region measured in logical coordinates cannot be "
+                "converted into this image's pixels, and cropping it anyway "
+                "would return a different rectangle than the one asked for"
+            )
+        if scale != 1.0:
+            region = fit_region(region, envelope, "logical desktop")
+            region = _scale_region(region, scale)
+    return fit_region(region, size, source)
 
 
 class ToolCaptureBackend(GUIBackend):
@@ -300,7 +525,7 @@ class ToolCaptureBackend(GUIBackend):
     @property
     def crops_regions(self):
         """Whether a region here costs a whole-screen capture plus a crop."""
-        return self.tool.name in _NO_REGION_FLAG
+        return self.tool.name in _CROPS_REGIONS
 
     def _run(self, argv):
         """Run `argv`, raising if the tool reports failure or hangs.
@@ -366,7 +591,7 @@ class ToolCaptureBackend(GUIBackend):
         try:
             self._runner(self._build(full, None))
             _check_written(full, self.tool.name)
-            region = _fit_to_screenshot(full, region, self.tool.name)
+            region = fit_to_capture(full, region, f"screenshot {self.tool.name} took")
             _crop.crop(full, region, path, runner=self._runner)
             _check_written(path, self.tool.name)
         finally:

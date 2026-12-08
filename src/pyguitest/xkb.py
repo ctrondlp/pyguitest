@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import ctypes
 
-__all__ = ["Keymap", "available"]
+__all__ = ["Keymap", "available", "keysym_for_codepoint"]
 
 _XKB_CONTEXT_NO_FLAGS = 0
 _XKB_KEYMAP_FORMAT_TEXT_V1 = 1
@@ -78,12 +78,34 @@ compositors that sanity-check input. These are only ever used after the
 keymap itself confirms they produce the modifier."""
 
 
+_LIBRARY: list = []
+"""The loaded library, or a recorded `None`. See `_library`.
+
+A one-slot list rather than a module global so that a test patching
+`_library` itself still bypasses this entirely, which every caller's tests
+do."""
+
+
 def _library():
-    """Load libxkbcommon, or return None where it is not present."""
-    try:
-        return ctypes.CDLL("libxkbcommon.so.0")
-    except OSError:
-        return None
+    """Load libxkbcommon once, or return None where it is not present.
+
+    Cached because `keysym_for_codepoint` is called per character typed
+    above U+00FF, and a fresh `ctypes.CDLL` for each one is not free:
+    measured here at 3.6 us of the 4.5 us that call took, against the
+    33 us `x11.type_text` spends on a whole character. `CDLL` also never
+    `dlclose`s what it opened, so the uncached version added a dlopen
+    reference per character for the life of the process.
+
+    A failure to load is cached too, and deliberately: a machine without
+    the library does not grow one mid-session, and `available()` is asked
+    on paths that must not pay for finding that out twice.
+    """
+    if not _LIBRARY:
+        try:
+            _LIBRARY.append(ctypes.CDLL("libxkbcommon.so.0"))
+        except OSError:
+            _LIBRARY.append(None)
+    return _LIBRARY[0]
 
 
 _REQUIRED_SYMBOLS = (
@@ -120,6 +142,39 @@ def available() -> bool:
     if lib is None:
         return False
     return all(hasattr(lib, name) for name in _REQUIRED_SYMBOLS)
+
+
+def keysym_for_codepoint(codepoint: int) -> int:
+    """The keysym libxkbcommon assigns a Unicode codepoint, or 0.
+
+    The whole of `xkb_utf32_to_keysym` and none of the keymap machinery
+    around it, because the question it answers is useful on its own and to
+    a caller with no keymap string to compile: *which* of the two or three
+    keysyms that denote a character is the one a keyboard layout actually
+    binds. Unicode gives every character the arithmetic keysym
+    `0x01000000 | codepoint`, but a layout's own symbol files predate that
+    rule and use the legacy name -- Polish s-acute is `sacute` (0x1b6),
+    Russian ef is `Cyrillic_ef` (0x6c6), the euro sign is `EuroSign`
+    (0x20ac) -- and libxkbcommon ships the full table mapping one to the
+    other. Measured against libxkbcommon here: those three codepoints
+    answer exactly those legacy values, and U+4E2D, which no legacy keysym
+    covers, answers the arithmetic 0x1004e2d.
+
+    0 where the library is absent or too old to export the symbol, which
+    is the same "ask something else" answer `available()` exists to give:
+    every caller has an arithmetic fallback, and a wrong keysym would be
+    worse than no keysym.
+    """
+    lib = _library()
+    if lib is None:
+        return 0
+    try:
+        resolve = lib.xkb_utf32_to_keysym
+    except AttributeError:
+        return 0
+    resolve.argtypes = [ctypes.c_uint32]
+    resolve.restype = ctypes.c_uint32
+    return int(resolve(codepoint))
 
 
 def _bind(lib):

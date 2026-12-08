@@ -4159,6 +4159,18 @@ class TestAssertFocused(unittest.TestCase):
         with self.assertRaises(FocusMismatch):
             self.gui.assert_focused(predicate=lambda e: e.role == Role.COMBO_BOX)
 
+    def test_an_empty_name_filter_is_reported_not_dropped(self):
+        # The truthiness defect _locator_text was fixed for in 0.30.0, in
+        # this method's own failure message: assert_focused(name="")
+        # genuinely filters on a name that is exactly empty -- usually a
+        # variable that came back empty -- so the message must say
+        # `name=''` rather than claim "any element" was wanted.
+        self.gui.backend.elements[0].focused = True  # "OK"
+        with self.assertRaises(FocusMismatch) as caught:
+            self.gui.assert_focused(name="")
+        self.assertIn("name=''", str(caught.exception))
+        self.assertNotIn("any element", str(caught.exception))
+
 
 class TestPressTab(unittest.TestCase):
     def setUp(self):
@@ -4252,10 +4264,6 @@ class TestBackendOptions(unittest.TestCase):
     def test_no_options_still_calls_the_factory_plainly(self):
         self.backends.select(None, "optiontest")
         self.assertEqual(self.seen, {})
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestTierOneAlwaysAvailable(unittest.TestCase):
@@ -4847,3 +4855,7 @@ class TestAFailedLookupNamesEveryFilter(unittest.TestCase):
         self.assertEqual(
             self.text(name="Save", within=within), "name='Save', within=<element>"
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

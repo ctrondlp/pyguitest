@@ -87,3 +87,23 @@ workspace.windowAdded.connect(function (window) {
 workspace.windowRemoved.connect(function (window) {
     notify("close", window.internalId, window.caption);
 });
+
+// Liveness, and deliberately the LAST statement in the file: KWin answers
+// loadScript()/run() about the script being accepted and started, not about
+// its JavaScript having run, so a failure on any line above -- a renamed
+// scripting API, a Plasma release this script has not been updated for --
+// leaves a script that is resident, reports isScriptLoaded true, and never
+// calls Notify again. kwinevents.py waited for events that could not come,
+// with WINDOW_EVENTS advertised the whole time; it now waits for this call
+// instead and refuses the session when it does not arrive. Last, because
+// reaching it is what proves every line before it ran -- including the walk
+// over already-open windows above, which is the statement this file's header
+// records as having reliably broken execution when it was written as
+// workspace.windowList(). (stackingOrder is the spelling that does not: see
+// the header. The liveness call is what would now catch a Plasma release on
+// which that flips again.)
+//
+// "hello" is a liveness signal and not a window change: the Python side
+// recognizes it (kwinevents.py's _HELLO, which this string must match) and
+// forwards it to nobody.
+notify("hello", "", "");

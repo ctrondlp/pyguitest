@@ -783,6 +783,49 @@ def _run_event_pump(callback, ready, result):
             lib.UnhookWinEvent(hook)
 
 
+class _WindowEventSubscription:
+    """One live WinEvent subscription: hooks installed, pump running, seeded.
+
+    Built by `Win32Backend._subscribe_window_events`, and an object rather
+    than generator-local state so the subscription can *exist* before anything
+    else happens: the hook-before-seed ordering `_classify_window_event`'s
+    docstring relies on, extended to `wait_for_window`, whose existing-windows
+    scan has to run with the hooks already listening.
+
+    `close()` is idempotent, because two owners share the duty of calling it:
+    the consuming generator's `finally`, and `wait_for_window`'s own --
+    whichever path returns first, including the scan satisfying the wait
+    before the generator ever starts, when a `finally` inside the generator
+    is no protection at all (a generator that never ran its first line has
+    nothing to unwind).
+    """
+
+    def __init__(self, lib, sink, known, pump, thread_id):
+        """Carry what consuming and closing need; built only by the backend."""
+        self.sink = sink
+        self.known = known
+        self._lib = lib
+        self._pump = pump
+        self._thread_id = thread_id
+        self._closed = False
+
+    def close(self):
+        """Stop the pump and so unhook -- once, however many owners ask.
+
+        Posting `WM_QUIT` ends `_run_event_pump`'s message loop, whose own
+        `finally` unhooks; the join bounds how long a teardown can hang on a
+        pump that will not die. Guarded by `_closed` rather than left
+        re-entrant: a thread id can be recycled once the pump has exited, and
+        a second `WM_QUIT` would then land in an innocent thread's queue.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        if self._thread_id:
+            self._lib.PostThreadMessageW(self._thread_id, _winapi.WM_QUIT, 0, 0)
+        self._pump.join(timeout=2.0)
+
+
 def available():
     """Whether this backend can be constructed here.
 
@@ -1502,7 +1545,17 @@ class Win32Backend(GUIBackend):
             return 1
 
         callback = _winapi.WNDENUMPROC(collect)
-        self._lib().EnumWindows(callback, 0)
+        # An enumeration that failed and one that found nothing are the same
+        # empty list, and they mean opposite things -- the distinction
+        # `screens()` draws for the same reason: "no windows" sends a caller
+        # looking at their application for a fault that is in the call, and an
+        # empty answer here also empties `window_events`' seed and
+        # `wait_for_window`'s scan. EnumWindows fails on a secure desktop and
+        # during logoff, never because the desktop is merely empty.
+        if not self._lib().EnumWindows(callback, 0):
+            raise PyGUITestError(
+                "EnumWindows failed, so this session's windows could not be listed"
+            )
         # Reversed, not sorted: EnumWindows' order *is* the stacking order,
         # top down, and this package's is bottom up. See the docstring.
         return [self._window(handle) for handle in reversed(handles)]
@@ -1952,8 +2005,42 @@ class Win32Backend(GUIBackend):
         its D-Bus subscription. `SetWinEventHook` failing outright (a
         misdeclared flag, a desktop policy) raises `PyGUITestError` rather
         than yielding nothing forever, which is `_run_event_pump`'s "result"
-        dict crossing back over the thread boundary once, before this
-        generator does anything else observable.
+        dict crossing back over the thread boundary once, before anything
+        else observable happens.
+
+        A generator function, so the subscription opens on the first
+        `next()` -- the same point every other backend's `window_events`
+        opens its own, and what `Session.window_events` documents without
+        naming a platform. Deliberately *not* eager: these hooks are
+        system-wide, so an iterator a caller takes and abandons would hold
+        them until it was collected, and the capability refusal would move
+        from the first read to the call.
+
+        The setup is split out all the same, into `_subscribe_window_events`
+        and `_window_event_stream`, because `wait_for_window` needs the
+        subscription to exist *before* it scans the existing windows -- a
+        window created in the gap between that scan and the hook install
+        used to be reported by neither half. That ordering belongs to the
+        one method that scans; see `wait_for_window`.
+        """
+        subscription = self._subscribe_window_events()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        yield from self._window_event_stream(subscription, deadline)
+
+    def _subscribe_window_events(self):
+        """A live subscription: hooks installed, pump running, `known` seeded.
+
+        Every part of the setup that must happen *before* a caller looks at
+        the desktop, which is all of it -- see `_classify_window_event` for
+        why the hook has to precede the seed, and `wait_for_window` for the
+        same ordering carried one step further.
+
+        The seed is guarded rather than bare: `windows()` can raise (an
+        `EnumWindows` that failed, a window dying mid-enumeration), and from
+        the moment the pump starts the hooks are system-wide -- unwound
+        without this, they stayed installed for the life of the process, the
+        daemon thread pumping forever and the sink queue growing unboundedly
+        with no consumer.
         """
         self.require(Capability.WINDOW_EVENTS)
         sink: queue.Queue = queue.Queue()
@@ -1970,18 +2057,36 @@ class Win32Backend(GUIBackend):
         if result["error"] is not None:
             pump.join(timeout=2.0)
             raise result["error"]
-        deadline = None if timeout is None else time.monotonic() + timeout
+        subscription = _WindowEventSubscription(
+            self._lib(), sink, set(), pump, result["thread_id"]
+        )
+        seeded = False
         try:
-            # Seeded inside the try, not before it: `windows()` can raise (a
-            # transient EnumWindows failure, a window dying mid-enumeration
-            # surfacing as an error), and from this point the system-wide
-            # hooks and their pump thread are live -- unwound without the
-            # finally below they stayed installed for the life of the
-            # process, the daemon thread pumping forever and the sink queue
-            # growing unboundedly with no consumer. The hook-before-seed
-            # ordering `_classify_window_event`'s docstring relies on is
-            # unchanged.
-            known = {window.handle for window in self.windows()}
+            subscription.known.update(window.handle for window in self.windows())
+            seeded = True
+        finally:
+            if not seeded:
+                subscription.close()
+        return subscription
+
+    def _window_event_stream(self, subscription, deadline):
+        """Yield `subscription`'s events until `deadline` (None: forever).
+
+        The yielding half of `window_events`, and the half that owns the
+        teardown: whichever way this ends -- the deadline, an exhausted
+        `get`, a `close()` from the consumer -- the `finally` stops the pump,
+        which is what unhooks.
+
+        `deadline` is an absolute `time.monotonic()` reading rather than a
+        duration, so each caller decides when its own clock started. That
+        matters only for `wait_for_window`, which starts it *after* its
+        existing-windows scan, so the scan is the caller's own first check
+        rather than part of their wait. It buys `window_events` nothing: a
+        generator function's body does not run until the first `next()`, so
+        a duration converted there would start at the same instant this
+        deadline is computed -- the first read, not the call.
+        """
+        try:
             while True:
                 remaining = None
                 if deadline is not None:
@@ -1989,10 +2094,10 @@ class Win32Backend(GUIBackend):
                     if remaining <= 0:
                         return
                 try:
-                    event, hwnd = sink.get(timeout=remaining)
+                    event, hwnd = subscription.sink.get(timeout=remaining)
                 except queue.Empty:
                     return
-                change = self._classify_window_event(event, hwnd, known)
+                change = self._classify_window_event(event, hwnd, subscription.known)
                 if change is None:
                     continue
                 if change == "close":
@@ -2001,10 +2106,7 @@ class Win32Backend(GUIBackend):
                     window = self._window(hwnd)
                 yield WindowEvent(change=change, window=window)
         finally:
-            thread_id = result["thread_id"]
-            if thread_id:
-                self._lib().PostThreadMessageW(thread_id, _winapi.WM_QUIT, 0, 0)
-            pump.join(timeout=2.0)
+            subscription.close()
 
     def _classify_window_event(self, event, hwnd, known):
         """The `WindowEvent` verb for one raw WinEvent, updating `known` in place.
@@ -2121,16 +2223,72 @@ class Win32Backend(GUIBackend):
         that several windows share as naming the topmost of them. Taking the
         first would make this method and `find_window` disagree about which
         window one title means, on the one platform where both are reachable.
+
+        The subscription is opened **before** that check, which is the whole
+        reason `window_events`' setup is split out into
+        `_subscribe_window_events`. Scanning first left a window
+        created in the gap between the scan and the hook install reported by
+        neither half: its CREATE fired with no hook listening, and the seed
+        that followed put it in `known` as something already open, so the
+        stream never called it "new" -- the wait then burned its entire
+        timeout with the window on screen. `_classify_window_event` orders
+        hook before seed for exactly this reason, and this entry point used
+        to defeat it from outside.
+
+        A scan that satisfies the wait therefore has a subscription to close,
+        and closes it here rather than in the stream's `finally`: that
+        `finally` belongs to a generator which, on this path, was never
+        created -- and a generator that has not run its first line has
+        nothing to unwind.
+
+        A subscription that cannot be *established* falls back to the scan
+        rather than taking the answer with it. `SetWinEventHook` fails for
+        reasons that say nothing about enumeration -- a process not
+        attached to an interactive window station, which is the ordinary
+        state of a service, a scheduled task and an ssh session here, where
+        `EnumWindows` still answers -- and subscribing first put that
+        refusal in front of a scan that needed no hook at all: a window
+        already on screen became unreachable through this method, where the
+        old ordering returned it. So the scan still runs, and the refusal is
+        raised only once it has found nothing: there is then no stream to
+        wait on, and a bare None would read as "the window never appeared".
+        Nothing is lost to the race this ordering exists for, either --
+        catching a window that opens during the scan needs a working
+        subscription, which is exactly what this path does not have.
         """
+        # Asked here as well as in `_subscribe_window_events`, so that a
+        # backend without WINDOW_EVENTS is refused outright rather than
+        # reaching the fallback below -- that fallback is for a subscription
+        # that failed, not for a capability this backend does not have.
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
-        existing = [w for w in self.windows() if pattern.search(w.title)]
-        if existing:
-            return existing[-1]
-        for event in self.window_events(timeout=timeout):
-            if event.change in ("new", "title") and pattern.search(event.window.title):
-                return event.window
-        return None
+        try:
+            subscription = self._subscribe_window_events()
+        except PyGUITestError:
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            if existing:
+                return existing[-1]
+            raise
+        try:
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            if existing:
+                return existing[-1]
+            # Measured from here, not from the subscription: the scan above is
+            # the caller's own first check rather than part of their wait,
+            # which is the budget this method has always given them.
+            deadline = None if timeout is None else time.monotonic() + timeout
+            events = self._window_event_stream(subscription, deadline)
+            try:
+                for event in events:
+                    if event.change in ("new", "title") and pattern.search(
+                        event.window.title
+                    ):
+                        return event.window
+            finally:
+                events.close()
+            return None
+        finally:
+            subscription.close()
 
     # -- tier 6: the four a Wayland compositor refuses ---------------------
     #

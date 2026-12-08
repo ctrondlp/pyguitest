@@ -77,6 +77,40 @@ _IFACE_XML = f"""
   </interface>
 </node>"""
 
+_HELLO = "hello"
+"""The change `_kwin_window_events.js` reports once it has finished starting.
+
+Must match the script's own closing `notify("hello", ...)` exactly, the
+same way `_BUS_NAME`/`_OBJECT_PATH`/`_INTERFACE` must.
+
+It exists because `loadScript` and `run` answering normally say that KWin
+accepted the *file*, not that its JavaScript ran: a runtime failure part
+way through -- a renamed scripting API, a Plasma this script has not been
+updated for -- leaves the script resident and `isScriptLoaded` True with
+no `Notify` ever sent. `WINDOW_EVENTS` was then advertised and
+permanently silent, which from a caller's side is indistinguishable from
+a desktop where nothing is happening: every `wait_for_window` simply ran
+out its timeout. The hello is the script's last statement, so its
+arrival proves every line above it ran -- including the walk over
+already-open windows, which is the statement this module's header and the
+script's own record as having reliably broken execution when it was
+written as `workspace.windowList()`. `workspace.stackingOrder` is the
+spelling that does not; the hello is what would catch a Plasma release on
+which that stops being true.
+
+A liveness signal and not a window change, so `_handle_method_call`
+records it and forwards nothing: queued as an event it would surface as
+a window nobody opened, with an empty handle.
+"""
+
+_LIVENESS_TIMEOUT = 2.0
+"""How long construction waits for the script's hello before refusing.
+
+Generous for a local D-Bus call a script makes as it starts, and short
+enough that a KWin whose scripting is broken costs a connect() two
+seconds rather than a session of silence."""
+_LIVENESS_POLL = 0.02
+
 _OWN_NAME_TIMEOUT = 5.0
 _SUBPROCESS_TIMEOUT = 5.0
 _SWEEP_TIMEOUT = 2.0
@@ -208,6 +242,13 @@ class KWinEventsBackend(GUIBackend):
         on an empty queue -- None otherwise. Sole reason _handle_method_call
         needs no lock: both it and window_events() only ever touch this
         from the same GLib main context's callbacks, never concurrently."""
+        self._alive = False
+        """Whether the KWin script has reported that it started running.
+
+        Set by `_handle_method_call` on the script's `_HELLO` Notify and
+        read by `_await_liveness`, which refuses the session if it never
+        arrives. Stays False for a `connect=False` backend, which hosts
+        nothing and loads no script, and nothing there asks."""
 
         if connect:
             try:
@@ -339,10 +380,19 @@ class KWinEventsBackend(GUIBackend):
     def _handle_method_call(
         self, connection, sender, path, interface, method, params, invocation
     ):
-        """The Notify method the KWin script calls, once per event."""
+        """The Notify method the KWin script calls, once per event.
+
+        One of those calls is not an event: the script's own `_HELLO`,
+        sent as its last statement to say that it ran. That is recorded
+        for `_await_liveness` and forwarded to nobody -- queued as an
+        event it would surface as a window nobody opened.
+        """
         if method == "Notify":
             change, window_id, title = params.unpack()
-            self._events.append((change, window_id, title))
+            if change == _HELLO:
+                self._alive = True
+            else:
+                self._events.append((change, window_id, title))
             invocation.return_value(None)
             if self._wake is not None:
                 self._wake()
@@ -602,6 +652,7 @@ class KWinEventsBackend(GUIBackend):
                 None,
             )
             script.call_sync("run", None, self._Gio.DBusCallFlags.NONE, -1, None)
+            self._await_liveness()
         except Exception as exc:
             # KWin keeps a loaded script whether or not this object survives
             # to unload it, and only the closer returned below unloads one --
@@ -616,6 +667,45 @@ class KWinEventsBackend(GUIBackend):
             ) from exc
 
         return _Closer(unload)
+
+    def _await_liveness(self):
+        """Wait for the script's hello, or refuse the session.
+
+        `run` returning says KWin started the script, not that the script
+        ran: its JavaScript can fail on any line, and what is left is a
+        resident script that `isScriptLoaded` reports as loaded and that
+        never calls `Notify` again. Nothing downstream could tell that from
+        a quiet desktop -- `WINDOW_EVENTS` stayed advertised and every wait
+        timed out -- so the one thing worth checking is whether the script
+        spoke at all, which `_HELLO` is for.
+
+        Polled with a *non-blocking* iteration rather than a loop bounded
+        by a timeout source the way `_host_service`'s wait is: the hello is
+        a method call already queued on this context, so dispatching
+        whatever is ready is the whole job, and a blocking iteration here
+        would wait on sources this has no business waiting for -- including,
+        on a `connect=False` backend, none at all.
+
+        Raised inside `_load_and_run_script`'s own try, deliberately: that
+        handler unloads the script before re-raising, and a script that
+        will not talk is still a script KWin is running.
+        """
+        context = self._context or self._GLib.MainContext.default()
+        deadline = time.monotonic() + _LIVENESS_TIMEOUT
+        while not self._alive and time.monotonic() < deadline:
+            context.iteration(False)
+            time.sleep(_LIVENESS_POLL)
+        if not self._alive:
+            raise BackendUnavailable(
+                f"the window-events KWin script loaded and ran but never "
+                f"reported that it started within {_LIVENESS_TIMEOUT:g}s. "
+                "That is what a JavaScript failure inside KWin looks like "
+                "from here -- a renamed scripting API, or a Plasma release "
+                "this script has not been updated for -- and it would "
+                "otherwise leave WINDOW_EVENTS advertised and permanently "
+                "silent. KWin logs the script's own error: "
+                "`journalctl --user -u plasma-kwin_wayland`"
+            )
 
     def _run_kdotool(self, argv):
         """Run a kdotool command, returning its stripped stdout, or ''."""
@@ -636,8 +726,71 @@ class KWinEventsBackend(GUIBackend):
         """Window events only -- everything else on KDE comes from kdotool."""
         return CapabilitySet({Capability.WINDOW_EVENTS})
 
+    def _discard_backlog(self, context):
+        """Drop every window change that queued before this call.
+
+        The service is hosted and the script loaded at *construction*, and
+        Gio queues this object's `Notify` calls on the context from the
+        moment the name is owned -- nothing dispatches them until something
+        iterates it. So by the time anything asked for events the queue held
+        every window change since the session began, each carrying the title
+        that window had *then*, and `window_events` deliberately drained the
+        lot: the first `wait_for_window` after any desktop activity could
+        answer with a window that closed minutes ago, or with a stale title
+        for one still open. A subscription that reports the past is worse
+        than one that reports nothing, because the caller cannot tell.
+
+        Clearing `self._events` is not enough on its own: a call that has
+        arrived and not yet been dispatched is held by the *context*, and
+        would land in the queue during the first wait and be yielded as if
+        it had just happened. So the backlog is dispatched -- the only way
+        to empty it -- and the events it produces are thrown away. What
+        arrives from here on is what this call reports; an already-open
+        window is `wait_for_window`'s existing-windows scan's business, not
+        the stream's.
+
+        Bounded by `_SWEEP_TIMEOUT`, like every other loop in this file that
+        turns the context over, and for a reason the others share: this is
+        not necessarily *our* context. `_host_service` keeps whatever was
+        thread-default when it subscribed, which is the global default one
+        unless a caller pushed its own, so the sources `pending()` reports
+        ready can belong to the application. One that re-arms as fast as it
+        is dispatched -- an idle returning `G_SOURCE_CONTINUE` -- keeps
+        `pending()` true forever, and an unbounded loop here would never
+        reach the `clear()` below: a hang inside the first `next()` rather
+        than a stale event. Running out of time costs a backlog that is
+        dropped from `self._events` without having been dispatched, which
+        is the lesser of the two.
+        """
+        deadline = time.monotonic() + _SWEEP_TIMEOUT
+        while context.pending() and time.monotonic() < deadline:
+            context.iteration(False)
+        self._events.clear()
+
     def window_events(self, timeout=None):
-        """Yield WindowEvents as the KWin script reports them.
+        """Yield the window changes the KWin script reports from here onward.
+
+        Changes from the start of iteration, which is the subscription
+        semantics every other backend's version of this method keeps: the
+        queue that built up before it is discarded first, for the reason
+        `_discard_backlog` sets out at length.
+
+        A generator function, so that line is drawn on the first `next()`
+        rather than at the call -- the same point every other backend opens
+        its own subscription, which is what lets `Session.window_events`
+        document one behaviour without naming a platform. "From the start
+        of iteration" is the contract either way: a caller that takes this
+        iterator, does something and then starts reading gets what happened
+        from the moment it started reading, and one that abandons it
+        unread has started nothing and discarded nothing.
+
+        The pair underneath (`_subscribe_window_events`,
+        `_window_event_stream`) exists because `wait_for_window` has to
+        draw that line *before* it scans the current windows -- a window
+        that opened in between would otherwise be in neither answer. That
+        ordering belongs to the one method that scans; see
+        `wait_for_window`, and `SwayBackend`/`win32.Win32Backend` for the
+        same split.
 
         Mirrors GnomeShellBackend's own version of this method closely:
         one GLib.MainLoop for the whole call, woken either by a timeout
@@ -651,12 +804,12 @@ class KWinEventsBackend(GUIBackend):
         `iteration(True)` blocks waiting for a source that will never
         fire, silently ignoring `timeout` altogether.
 
-        Already-queued events (typically true in exactly that same test
-        case, and also whenever this generator is resumed with events
-        that arrived since the last yield) are drained before touching
-        the loop at all, so appending straight to `self._events` and
-        calling this is enough to exercise the yield/ordering logic with
-        no GLib mainloop iteration involved.
+        Events that arrive *during* the call, including while this
+        generator is suspended between yields, are drained before the loop
+        is touched again -- so a test that appends to `self._events` from a
+        source on the same context exercises the yield/ordering logic with
+        no live KWin involved. What is dropped is only what was there
+        before the call, which is `_discard_backlog`'s business.
 
         The loop and its timeout both run on the context `_host_service`
         hosted the service on (`self._context`), not on the global default
@@ -669,47 +822,85 @@ class KWinEventsBackend(GUIBackend):
         (`connect=False`) has no context of its own and uses the default,
         which is where its test-injected events are waited on.
         """
+        context = self._subscribe_window_events()
+        yield from self._window_event_stream(context, timeout)
+
+    def _subscribe_window_events(self):
+        """Start listening: require the capability, and drop the backlog.
+
+        There is no per-call subscription to open here, unlike every other
+        backend with WINDOW_EVENTS -- the service is hosted and the script
+        loaded at construction, and both outlive any one call. What begins
+        a subscription is therefore the point at which the past stops
+        counting, which is the line `_discard_backlog` draws.
+
+        Split out for `wait_for_window`, which has to draw that line
+        *before* it scans the current windows, and returns the context the
+        stream must wait on so that the two cannot disagree about which one
+        that is.
+        """
         self.require(Capability.WINDOW_EVENTS)
-        deadline = None if timeout is None else time.monotonic() + timeout
         context = self._context or self._GLib.MainContext.default()
+        self._discard_backlog(context)
+        return context
+
+    def _window_event_stream(self, context, timeout):
+        """A started generator of WindowEvents queued on `context`.
+
+        Primed one step before it is returned, so its `finally` is armed:
+        a generator that has never started runs none when it is closed or
+        collected, which would leave `self._wake` pointing at a loop that
+        is over. The deadline is taken here rather than in
+        `_subscribe_window_events`, so `timeout` bounds the waiting and not
+        the (immediate) discard.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
         loop = self._GLib.MainLoop.new(context, False)
-        try:
-            while True:
-                if not self._events:
-                    waker = None
 
-                    def on_timeout(*_args):
-                        """Stop the loop; one shot, so GLib drops the source."""
-                        loop.quit()
-                        return False
-
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            return
-                        # Attached to the service's own context rather than
-                        # added to the default one, for the reason the
-                        # docstring gives: a timeout on a context nothing
-                        # iterates never fires.
-                        waker = self._GLib.timeout_source_new(
-                            max(0, int(remaining * 1000))
-                        )
-                        waker.set_callback(on_timeout)
-                        waker.attach(context)
-                    self._wake = loop.quit
-                    loop.run()
-                    self._wake = None
-                    if waker is not None:
-                        # Safe whether or not it fired: destroying an
-                        # already-dispatched one-shot source is a no-op.
-                        waker.destroy()
+        def stream():
+            """Yield one WindowEvent per queued Notify, waiting for more."""
+            try:
+                yield None  # the priming sentinel, consumed below
+                while True:
                     if not self._events:
-                        return
-                change, window_id, title = self._events.pop(0)
-                window = Window(handle=window_id, backend=self, title=title)
-                yield WindowEvent(change=change, window=window)
-        finally:
-            self._wake = None
+                        waker = None
+
+                        def on_timeout(*_args):
+                            """Stop the loop; one shot, so GLib drops it."""
+                            loop.quit()
+                            return False
+
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                return
+                            # Attached to the service's own context rather
+                            # than added to the default one, for the reason
+                            # the docstring gives: a timeout on a context
+                            # nothing iterates never fires.
+                            waker = self._GLib.timeout_source_new(
+                                max(0, int(remaining * 1000))
+                            )
+                            waker.set_callback(on_timeout)
+                            waker.attach(context)
+                        self._wake = loop.quit
+                        loop.run()
+                        self._wake = None
+                        if waker is not None:
+                            # Safe whether or not it fired: destroying an
+                            # already-dispatched one-shot source is a no-op.
+                            waker.destroy()
+                        if not self._events:
+                            return
+                    change, window_id, title = self._events.pop(0)
+                    window = Window(handle=window_id, backend=self, title=title)
+                    yield WindowEvent(change=change, window=window)
+            finally:
+                self._wake = None
+
+        events = stream()
+        next(events)  # start it, so the `finally` above is armed
+        return events
 
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` (regex) appears.
@@ -730,20 +921,36 @@ class KWinEventsBackend(GUIBackend):
         share mean the same window through both calls. See
         `win32.Win32Backend.wait_for_window`, where the convention is
         written out in full.
+
+        The backlog line is drawn *before* the search runs, and the order
+        matters here for the same reason it does in
+        `SwayBackend.wait_for_window`: a subscription discards whatever
+        queued before it began, so a window that opened between a search
+        and a later subscription would be in neither answer -- too late for
+        the `kdotool search`, and dropped as backlog by the stream.
+        `_subscribe_window_events` is used rather than the public
+        `window_events`, which draws that line only once it is iterated:
+        the ordering this method needs is exactly the one that method must
+        not impose on everybody. `contextlib.closing` releases the stream
+        on the early return.
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
-        existing = [
-            (handle, found)
-            for handle, found in self._existing_windows()
-            if pattern.search(found)
-        ]
-        if existing:
-            handle, found = existing[-1]
-            return Window(handle=handle, backend=self, title=found)
-        for event in self.window_events(timeout=timeout):
-            if event.change in ("new", "title") and pattern.search(event.window.title):
-                return event.window
+        context = self._subscribe_window_events()
+        with contextlib.closing(self._window_event_stream(context, timeout)) as events:
+            existing = [
+                (handle, found)
+                for handle, found in self._existing_windows()
+                if pattern.search(found)
+            ]
+            if existing:
+                handle, found = existing[-1]
+                return Window(handle=handle, backend=self, title=found)
+            for event in events:
+                if event.change in ("new", "title") and pattern.search(
+                    event.window.title
+                ):
+                    return event.window
         return None
 
     def _existing_windows(self):

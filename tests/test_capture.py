@@ -9,9 +9,11 @@ every tool takes the same (x, y, width, height), whether it has a flag for
 it or not.
 """
 
+import contextlib
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -24,7 +26,12 @@ from pyguitest.backends.capture import (
     capture_window_id,
 )
 from pyguitest.capabilities import Capability
-from pyguitest.errors import CapabilityUnsupported, PermissionRequired, PyGUITestError
+from pyguitest.errors import (
+    CapabilityUnsupported,
+    CaptureRegionUnsupported,
+    PermissionRequired,
+    PyGUITestError,
+)
 from pyguitest.png import write_rgb
 
 BY_NAME = {t.name: t for t in tools.CAPTURE_TOOLS}
@@ -136,20 +143,29 @@ class TestRegionIsNormalized(unittest.TestCase):
             ["grim", "-g", "10,20 100x50", SHOT],
         )
 
-    def test_import_gets_imagemagick_syntax(self):
+    def test_import_captures_the_root_and_crops_rather_than_cropping_itself(self):
+        # `import -window root -crop WxH+X+Y` is one command and applies no
+        # fit, which is the hole: ImageMagick answers an overhanging crop
+        # with a silently smaller image on a zero exit, and one wholly
+        # outside with a 1x1 image and a warning -- the plausible-looking
+        # picture of the wrong thing every other region path refuses. Taking
+        # the root shot first and cropping it second puts `import` behind
+        # the same fit as gnome-screenshot and spectacle.
         gui = self._backend("import")
         gui.capture(path=SHOT, region=REGION)
-        self.assertEqual(
-            self.runner.calls[0],
-            [
-                "import",
-                "-window",
-                "root",
-                "-crop",
-                "100x50+10+20",
-                SHOT,
-            ],
-        )
+        shot, crop = self.runner.calls
+        self.assertEqual(shot[:3], ["import", "-window", "root"])
+        self.assertNotIn("-crop", shot)
+        # And the root shot goes to a temporary file, not to the path the
+        # caller asked a rectangle at.
+        self.assertNotEqual(shot[-1], SHOT)
+        self.assertEqual(crop[2:5], ["-crop", "100x50+10+20", "+repage"])
+        self.assertEqual(crop[-1], SHOT)
+
+    def test_import_whole_screen_is_still_one_command(self):
+        gui = self._backend("import")
+        gui.capture(path=SHOT)
+        self.assertEqual(self.runner.calls, [["import", "-window", "root", SHOT]])
 
     def test_floats_are_covered_not_truncated(self):
         # geometry() is documented as returning ints, but a caller computing
@@ -309,7 +325,10 @@ class TestCropFallback(unittest.TestCase):
         self.assertTrue(self._backend("gnome-screenshot").crops_regions)
         self.assertTrue(self._backend("spectacle").crops_regions)
         self.assertFalse(self._backend("grim").crops_regions)
-        self.assertFalse(self._backend("import").crops_regions)
+        # `import` has an exact-rectangle flag and still crops: its own
+        # flag applies no bounds check, and grim's does -- see
+        # `_CROPS_REGIONS`, and the import test above.
+        self.assertTrue(self._backend("import").crops_regions)
 
     def test_the_intermediate_screenshot_is_cleaned_up(self):
         # It is a real file: mkstemp creates it. Leaving one per capture
@@ -355,6 +374,18 @@ class TestCropRefusesARegionTheScreenshotDoesNotContain(unittest.TestCase):
     """
 
     SCREEN = (200, 100)
+
+    def setUp(self):
+        # No session bus from a unit test, and no scale either: these pin
+        # the unscaled behavior, which is what every box in the fleet
+        # runs. The scaled arithmetic has its own class above.
+        from pyguitest.backends import capture as capture_module
+
+        patched = mock.patch.object(
+            capture_module, "logical_envelope", return_value=None
+        )
+        patched.start()
+        self.addCleanup(patched.stop)
 
     def _backend(self):
         self.calls = []
@@ -436,6 +467,261 @@ class TestCropRefusesARegionTheScreenshotDoesNotContain(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui.capture(path=SHOT, region=(300, 5, 50, 50))
         self.assertFalse(os.path.exists(self.calls[0][2]))
+
+
+class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
+    """A logical region fitted against a device-pixel image.
+
+    The region every caller passes is logical: `geometry()`, `screens()`
+    and a window rectangle the composite resolved are all measured in the
+    units the global coordinate space is made of, which on a scaled
+    Wayland desktop is not pixels. The screenshot is pixels. Fitting one
+    against the other and cropping produced the wrong rectangle -- half
+    of it, at half the offset, on a 200% display -- and `fit_region`
+    could not catch it, because a logical rectangle always fits inside
+    the larger image it does not belong to.
+
+    So the scale is derived, from Mutter's own logical layout against the
+    image's IHDR, and the region is converted before it is fitted. Where
+    the two cannot be reconciled the capture is refused instead: there is
+    no honest rectangle to return, and a smaller or shifted one under a
+    zero exit is the outcome this whole path exists to prevent.
+    """
+
+    def _backend(self, device_size, envelope, tool="gnome-screenshot"):
+        """A backend whose tool writes a real PNG of `device_size`.
+
+        `envelope` stands in for what Mutter reports as the logical
+        layout, patched rather than asked for: these tests must not reach
+        a session bus, and the arithmetic is the whole subject.
+        """
+        self.calls = []
+        from pyguitest.backends import capture as capture_module
+
+        patched = mock.patch.object(
+            capture_module, "logical_envelope", return_value=envelope
+        )
+        patched.start()
+        self.addCleanup(patched.stop)
+
+        def runner(argv):
+            self.calls.append(argv)
+            if argv[0] in ("magick", "convert"):
+                _write_fake_image(argv)
+            else:
+                width, height = device_size
+                write_rgb(argv[-1], width, height, (bytes(3 * width),) * height)
+            return argv
+
+        return ToolCaptureBackend(BY_NAME[tool], runner=runner)
+
+    def _cropped(self, gui, region):
+        """The `-crop` argument the crop command was handed."""
+        gui.capture(path=SHOT, region=region)
+        self.assertEqual(len(self.calls), 2, "the crop must have run")
+        return self.calls[1][self.calls[1].index("-crop") + 1]
+
+    def test_a_200_percent_capture_crops_the_scaled_rectangle(self):
+        gui = self._backend(device_size=(400, 200), envelope=(200, 100))
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "100x60+20+40")
+
+    def test_a_region_filling_the_logical_desktop_fills_the_image(self):
+        # The case `fit_region` could never see: the logical rectangle fits
+        # the image at every offset, so nothing complained and a quarter of
+        # the screen came back as the whole screen.
+        gui = self._backend(device_size=(400, 200), envelope=(200, 100))
+        self.assertEqual(self._cropped(gui, (0, 0, 200, 100)), "400x200+0+0")
+
+    def test_a_fractional_scale_covers_the_scaled_rectangle(self):
+        # 150% is a real GNOME step, and the conversion is a covering like
+        # `check_region`'s: floor the origin, ceil the far edge, so every
+        # pixel the caller named is inside the crop rather than shaved off.
+        gui = self._backend(device_size=(300, 150), envelope=(200, 100))
+        self.assertEqual(self._cropped(gui, (11, 21, 30, 10)), "46x16+16+31")
+
+    def test_a_scale_below_gnomes_smallest_step_is_still_a_scale(self):
+        # KDE and wlroots scale by arbitrary amounts -- `kscreen-doctor
+        # output.DP-1.scale.1.1` is a real thing to type -- and the
+        # composite's borrowed envelope is what carries this path onto
+        # those desktops. A 1.25 floor here, reasoned from GNOME's
+        # quarter steps, sent a 1920x1080 output at 110% back down the
+        # unconverted path: the pre-fix wrong rectangle, under a zero
+        # exit, reached through the code added to prevent it.
+        gui = self._backend(device_size=(1920, 1080), envelope=(1745, 982))
+        # 110%: origin floored, far edge ceiled, as at every other scale.
+        self.assertEqual(self._cropped(gui, (100, 100, 200, 80)), "221x89+110+110")
+
+    def test_a_one_pixel_rounding_disagreement_is_not_a_scale(self):
+        # The other side of dropping the floor: a logical size is the mode
+        # divided and rounded, so multiplying back can miss by a pixel.
+        # That must stay unconverted rather than become a 1.0009 scale.
+        gui = self._backend(device_size=(1920, 1080), envelope=(1919, 1081))
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "50x30+10+20")
+
+    def test_an_unscaled_session_is_cropped_exactly_as_before(self):
+        # The whole fleet runs at scale 1, so this is the path that must
+        # not move: the region reaches the crop untouched.
+        gui = self._backend(device_size=(200, 100), envelope=(200, 100))
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "50x30+10+20")
+
+    def test_an_envelope_nobody_can_report_leaves_the_region_alone(self):
+        # Not GNOME, no session bus, no PyGObject: there is nothing to
+        # derive a scale from, and the old behavior is also the only
+        # behavior available. Stated rather than assumed, because it is
+        # the one case where a scaled desktop can still be cropped wrong.
+        gui = self._backend(device_size=(200, 100), envelope=None)
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "50x30+10+20")
+
+    def test_a_per_output_capture_smaller_than_the_layout_is_left_alone(self):
+        # Two monitors reported as one 400x100 layout, one output captured:
+        # the image is not a picture of the envelope at all, so no scale
+        # can be derived from the pair and the region stays as it came.
+        gui = self._backend(device_size=(200, 100), envelope=(400, 100))
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "50x30+10+20")
+
+    def test_an_envelope_with_no_area_is_treated_as_no_answer(self):
+        # A layout of no size is a reading that means nothing, and
+        # refusing a capture over it would be refusing over an answer
+        # nobody actually gave.
+        gui = self._backend(device_size=(200, 100), envelope=(0, 0))
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "50x30+10+20")
+
+    def test_two_axes_at_two_scales_is_refused_not_guessed(self):
+        # No single scale maps a 200x100 layout onto a 400x100 image, so
+        # there is no conversion to make and both answers -- crop as-is, or
+        # crop at 2x -- would be a picture of the wrong rectangle. Typed
+        # `CaptureRegionUnsupported` so a composite tries its next member
+        # instead of striking this one off for the session: nothing is
+        # broken about a backend that cannot convert one rectangle, and the
+        # whole-screen captures it still serves never reach this at all.
+        gui = self._backend(device_size=(400, 100), envelope=(200, 100))
+        with self.assertRaises(CaptureRegionUnsupported) as caught:
+            gui.capture(path=SHOT, region=(10, 20, 50, 30))
+        message = str(caught.exception)
+        self.assertIn("400x100", message)
+        self.assertIn("200x100", message)
+        self.assertEqual(len(self.calls), 1, "the crop must not have run")
+
+    def test_the_refusal_cleans_up_the_whole_screen_shot(self):
+        gui = self._backend(device_size=(400, 100), envelope=(200, 100))
+        with self.assertRaises(PyGUITestError):
+            gui.capture(path=SHOT, region=(10, 20, 50, 30))
+        self.assertFalse(os.path.exists(self.calls[0][-1]))
+
+    def test_a_covering_overhang_is_fitted_in_logical_units_first(self):
+        # The fit has to happen before the conversion, not after it: the
+        # covering in check_region can put a region one *logical* pixel
+        # past an edge, which at 200% is two device pixels -- more than
+        # the one pixel `fit_region` allows -- so fitting afterwards would
+        # refuse exactly the HiDPI edge case the covering exists to serve.
+        gui = self._backend(device_size=(400, 200), envelope=(200, 100))
+        self.assertEqual(self._cropped(gui, (150, 10, 51, 30)), "100x60+300+20")
+
+    def test_a_region_outside_the_logical_desktop_is_refused_in_its_own_units(self):
+        # And the refusal names the rectangle the caller actually passed,
+        # against the desktop it was measured in -- not its doubled self
+        # against a pixel size no caller ever saw.
+        gui = self._backend(device_size=(400, 200), envelope=(200, 100))
+        with self.assertRaises(ValueError) as caught:
+            gui.capture(path=SHOT, region=(300, 10, 50, 30))
+        self.assertIn("200x100", str(caught.exception))
+
+    def test_import_scales_too_now_that_it_crops(self):
+        # The second half of routing `import` through the crop path: it
+        # gets the same scale conversion, where its own -crop flag had
+        # neither that nor a fit.
+        gui = self._backend(device_size=(400, 200), envelope=(200, 100), tool="import")
+        self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "100x60+20+40")
+
+
+class TestABorrowedEnvelope(unittest.TestCase):
+    """`envelope_hint`: the source this module cannot reach by itself.
+
+    Mutter's DisplayConfig is the only logical-desktop source a capture
+    backend can ask on its own, so without a way to be *told* one the
+    scale conversion would be a GNOME-only feature and every other scaled
+    session would go on cropping the wrong rectangle quietly. A composite
+    holds a SCREEN_INFO member and lends what it knows around the member
+    doing the crop; these pin the lending contract itself, and
+    tests/test_composite.py pins the composite end of it.
+    """
+
+    def setUp(self):
+        from pyguitest.backends import capture as capture_module
+
+        self.module = capture_module
+        self.probed = mock.patch.object(
+            capture_module._displayconfig, "layout_size", return_value=None
+        )
+        self.probed.start()
+        self.addCleanup(self.probed.stop)
+
+    def test_a_lent_source_answers_where_the_probe_cannot(self):
+        with self.module.envelope_hint(lambda: (1280, 720)):
+            self.assertEqual(self.module.logical_envelope(), (1280, 720))
+
+    def test_the_probe_wins_and_the_lent_source_is_never_called(self):
+        # DisplayConfig is multi-output aware where a lender may not be,
+        # so it answers first -- and the lender is not even asked, which
+        # is what keeps the desktop that already worked paying nothing.
+        asked = []
+        self.probed.stop()
+        with mock.patch.object(
+            self.module._displayconfig, "layout_size", return_value=(1920, 1080)
+        ):
+            with self.module.envelope_hint(lambda: asked.append(1)):
+                self.assertEqual(self.module.logical_envelope(), (1920, 1080))
+        self.probed.start()
+        self.assertEqual(asked, [])
+
+    def test_nothing_is_asked_until_an_envelope_is_actually_needed(self):
+        # Lazy on purpose: `_grab` lends around every capture, region or
+        # not, and a whole-screen shot converts nothing.
+        asked = []
+        with self.module.envelope_hint(lambda: asked.append(1)):
+            pass
+        self.assertEqual(asked, [])
+
+    def test_a_lender_that_raises_leaves_the_capture_as_it_was(self):
+        # The envelope improves a crop that worked without one, so a
+        # failing lookup must not turn a working screenshot into an error.
+        with self.module.envelope_hint(lambda: 1 / 0):
+            self.assertIsNone(self.module.logical_envelope())
+
+    def test_a_lender_may_answer_nothing(self):
+        with self.module.envelope_hint(lambda: None):
+            self.assertIsNone(self.module.logical_envelope())
+
+    def test_the_loan_is_taken_back_afterwards(self):
+        with self.module.envelope_hint(lambda: (1280, 720)):
+            pass
+        self.assertIsNone(self.module.logical_envelope())
+
+    def test_the_loan_is_taken_back_even_when_the_capture_raises(self):
+        with contextlib.suppress(PyGUITestError):
+            with self.module.envelope_hint(lambda: (1280, 720)):
+                raise PyGUITestError("the tool hung")
+        self.assertIsNone(self.module.logical_envelope())
+
+    def test_a_nested_loan_restores_the_outer_one(self):
+        # Two composites in one process is ordinary, and a capture that
+        # falls through from one member to the next lends again.
+        with self.module.envelope_hint(lambda: (1280, 720)):
+            with self.module.envelope_hint(lambda: (2560, 1440)):
+                self.assertEqual(self.module.logical_envelope(), (2560, 1440))
+            self.assertEqual(self.module.logical_envelope(), (1280, 720))
+
+    def test_a_loan_on_one_thread_does_not_answer_another(self):
+        # Thread-local, so two sessions capturing at once cannot be
+        # answered with each other's desktop.
+        seen = []
+        with self.module.envelope_hint(lambda: (1280, 720)):
+            thread = threading.Thread(
+                target=lambda: seen.append(self.module.logical_envelope())
+            )
+            thread.start()
+            thread.join()
+        self.assertEqual(seen, [None])
 
 
 class TestFailuresAreActionable(unittest.TestCase):

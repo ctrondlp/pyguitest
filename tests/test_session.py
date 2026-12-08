@@ -408,6 +408,99 @@ class TestCompositorDetection(unittest.TestCase):
         self.assertIs(e.compositor, Compositor.NONE)
         run.assert_not_called()
 
+    def test_an_unmatched_x11_desktop_never_asks_the_bus(self):
+        # The bare-Xvfb reason, one desk over: the session bus is per-user,
+        # not per-session, so an Xfce/Cinnamon/MATE X11 login would read the
+        # GNOME or KDE session the same user has open on another tty (fast
+        # user switching) as its own compositor if the unmatched-haystack
+        # branch probed. The double here *would* answer org.gnome.Shell --
+        # that neighboring session's Shell -- and the right answer for this
+        # X11 login is still OTHER, reached without asking.
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=self._bus_owning("org.gnome.Shell")
+        ) as run:
+            e = linux_detect(
+                env(
+                    DISPLAY=":0",
+                    XDG_SESSION_TYPE="x11",
+                    XDG_CURRENT_DESKTOP="XFCE",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.OTHER)
+        run.assert_not_called()
+
+    def test_an_unmatched_wayland_desktop_never_asks_the_bus_either(self):
+        # The same per-user hazard as the X11 case above, and it does not stop
+        # at X11: the bus is per-*user*, not per-session-type. A Wayland login
+        # under a compositor this table does not recognize -- Enlightenment,
+        # Weston, a labwc spelling that misses _WLROOTS_HINTS -- would read
+        # the KDE session the same user has open on another tty as its own,
+        # which is a confident *wrong* compositor rather than an honest
+        # unknown, and worse than OTHER: it selects a whole backend family
+        # that cannot talk to the compositor actually running. The double
+        # here would answer org.kde.KWin; the right answer is still OTHER.
+        #
+        # The probe loses nothing by declining here. Its motivating case is
+        # the SSH shell (`_compositor_from_bus`' own docstring), where the
+        # desktop-name variables are login-session decorations that are *not*
+        # inherited -- an empty haystack. A desktop name that is present and
+        # merely unrecognized is evidence the env named something, and the
+        # bus cannot improve on it without risking naming the wrong session.
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=self._bus_owning("org.kde.KWin")
+        ) as run:
+            e = linux_detect(
+                env(
+                    WAYLAND_DISPLAY="wayland-0",
+                    XDG_SESSION_TYPE="wayland",
+                    XDG_CURRENT_DESKTOP="Enlightenment",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.OTHER)
+        run.assert_not_called()
+
+    def test_a_declared_wayland_session_with_no_socket_still_asks_the_bus(self):
+        # XDG_SESSION_TYPE=wayland with WAYLAND_DISPLAY unset -- a systemd
+        # user service that imported the type but not the socket name -- is
+        # the very shape the probe exists for: a compositor provably exists,
+        # the env names nobody at all, and the bus is the only thing left
+        # that can name it.
+        with mock.patch.object(
+            session.subprocess, "run", side_effect=self._bus_owning("org.kde.KWin")
+        ):
+            e = linux_detect(
+                env(
+                    XDG_SESSION_TYPE="wayland",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/1000/bus",
+                )
+            )
+        self.assertIs(e.compositor, Compositor.KWIN)
+
+    def test_a_declared_wayland_session_is_other_not_none_when_nothing_names_it(self):
+        # The same shape with no bus address to ask either: NONE means "no
+        # compositor", which contradicts the session's own declared type --
+        # a Wayland session cannot exist without one -- so the honest
+        # unnamed answer is OTHER, exactly as it is when WAYLAND_DISPLAY
+        # itself is set.
+        e = linux_detect(env(XDG_SESSION_TYPE="wayland"))
+        self.assertIs(e.session_type, SessionType.WAYLAND)
+        self.assertIs(e.compositor, Compositor.OTHER)
+
+
+class TestModuleContractNamesTheBusProbe(unittest.TestCase):
+    def test_the_docstring_no_longer_denies_the_d_bus_call(self):
+        # "no D-Bus call is made" became false when the compositor-identity
+        # fallback landed: detect() can run two bounded dbus-send
+        # subprocesses. The module contract has to name that probe -- what
+        # it asks, that it is read-only, and where it runs -- rather than
+        # deny it. Compared unwrapped, since the denial spans a line break.
+        unwrapped = " ".join(session.__doc__.split())
+        self.assertNotIn("no D-Bus call is made", unwrapped)
+        self.assertIn("NameHasOwner", unwrapped)
+        self.assertIn("dbus-send", unwrapped)
+
 
 class TestDesktopName(unittest.TestCase):
     def test_xdg_current_desktop_wins(self):

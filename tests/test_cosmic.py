@@ -20,15 +20,19 @@ if sys.platform == "win32":  # pragma: no cover - platform guard
 import socket
 import struct
 import warnings
+from types import SimpleNamespace
 from unittest import mock
 
 from pyguitest.backends.cosmic import (
     _STATE_ACTIVATED,
+    _ZXDG_OUT_LOGICAL_POSITION,
+    _ZXDG_OUT_LOGICAL_SIZE,
     CosmicBackend,
     HandshakeRefusalWarning,
     _bgr_rows,
     _CosmicConnection,
     _crop_bgra,
+    _Output,
     _Toplevel,
     connect_cosmic,
 )
@@ -61,8 +65,12 @@ def _pad(length):
     return (4 - (length & 3)) & 3
 
 
-def _msg(object_id, opcode, *fields):
-    """Encode one Wayland message, independently of the code under test."""
+def _payload(*fields):
+    """Encode just a message body -- what a `_handle_*` method is handed.
+
+    The same encoder `_msg` uses, split out so a handler can be exercised
+    directly without a socket or a header in front of it.
+    """
     body = bytearray()
     for kind, value in fields:
         if kind in ("u", "o", "n"):
@@ -76,6 +84,12 @@ def _msg(object_id, opcode, *fields):
             body += struct.pack("<I", len(value)) + value + b"\0" * _pad(len(value))
         else:
             raise AssertionError(f"bad field kind {kind!r}")
+    return bytes(body)
+
+
+def _msg(object_id, opcode, *fields):
+    """Encode one Wayland message, independently of the code under test."""
+    body = bytearray(_payload(*fields))
     size = 8 + len(body)
     return struct.pack("<II", object_id, (size << 16) | opcode) + bytes(body)
 
@@ -620,8 +634,22 @@ class TestCaptureCapabilities(unittest.TestCase):
         self.assertIn(Capability.WINDOW_CAPTURE, backend.capabilities)
 
 
-def _output(x, y, width, height):
-    return mock.Mock(x=x, y=y, width=width, height=height)
+def _output(x, y, width, height, scale=1, logical=None):
+    """A real _Output record: x/y logical origin, width/height physical mode.
+
+    Real rather than a Mock because the region math divides the physical mode
+    size by `scale` to get the logical size, and that arithmetic lives on
+    `_Output` itself -- a Mock's auto-created attributes would silently stand
+    in for the quantity under test.
+
+    `logical` is what `xdg_output.logical_size` reported, or None for a
+    compositor that offers no `zxdg_output_manager_v1` -- the two paths
+    `logical_width` chooses between.
+    """
+    out = _Output()
+    out.x, out.y, out.width, out.height, out.scale = x, y, width, height, scale
+    out.logical = logical
+    return out
 
 
 class TestOutputForRegion(unittest.TestCase):
@@ -758,27 +786,259 @@ class TestCaptureSelectsTheRightOutput(unittest.TestCase):
         os.unlink(path)
 
 
-class TestScreens(unittest.TestCase):
-    """screens() reports each bound output's size, scale and name."""
+class TestScaledOutputRegions(unittest.TestCase):
+    """Region math is logical; the crop out of the physical buffer is scaled.
 
-    def test_screens_reports_each_output(self):
-        def output(width, height, scale, name):
-            out = mock.Mock(width=width, height=height, scale=scale)
-            out.name = name  # `name` is special to Mock's constructor, not here
-            return out
+    `_Output.x/y` come from wl_output.geometry, which positions outputs in
+    the compositor's logical global space -- the space window geometry and
+    capture regions live in. `_Output.width/height` come from the current
+    wl_output.mode, which is physical hardware pixels. At scale 1 the two
+    coincide, which is why every live validation passed; at scale 2 a
+    1920x1080 output occupies only 960x540 logical units, so comparing
+    logical region coordinates against the physical size accepted regions
+    half a screen off the output -- and then cropped at logical offsets out
+    of the physical buffer, returning the wrong pixels.
+    """
 
-        conn = mock.Mock(
-            _outputs={
-                7: output(1280, 800, 2, "DP-1"),
-                9: output(1920, 1080, 1, "HDMI-1"),
+    def _backend(self, outputs):
+        conn = mock.Mock(_outputs=outputs)
+        conn._create_output_source.return_value = 99
+        conn._capture_frame.return_value = (1920, 1080, b"\0" * (1920 * 1080 * 4))
+        return CosmicBackend(conn), conn
+
+    def test_containment_uses_the_logical_size(self):
+        # Physical 1920x1080 at scale 2 is logical 960x540: a region inside
+        # the physical rectangle but beyond the logical one is off the
+        # output, not on it.
+        backend, _ = self._backend({1: _output(0, 0, 1920, 1080, scale=2)})
+        self.assertEqual(
+            backend._output_for_region((900, 500, 60, 40)),
+            (1, (900, 500, 60, 40)),
+        )
+        self.assertIsNone(backend._output_for_region((1000, 100, 100, 100)))
+
+    def test_the_fit_works_at_the_logical_edge(self):
+        # One pixel of covering overhang past the *logical* far edge (961 on
+        # a 960-unit output) is fitted back in; against the physical size it
+        # was not even overhang, so the unfitted rectangle sailed through.
+        backend, _ = self._backend({1: _output(0, 0, 1920, 1080, scale=2)})
+        self.assertEqual(
+            backend._output_for_region((900, 500, 61, 40)),
+            (1, (900, 500, 60, 40)),
+        )
+
+    def test_the_crop_offsets_and_extent_are_scaled(self):
+        # A logical region on a scale-2 output names physical pixels at twice
+        # its coordinates: region (10, 20, 30, 40) is buffer rectangle
+        # (20, 40, 60, 80), and the caller gets that physical crop -- the
+        # honest pixels the buffer holds, not a resample.
+        backend, conn = self._backend({1: _output(0, 0, 1920, 1080, scale=2)})
+        with mock.patch(
+            "pyguitest.backends.cosmic._crop_bgra", wraps=_crop_bgra
+        ) as crop:
+            path = backend.capture(region=(10, 20, 30, 40))
+        crop.assert_called_once_with(mock.ANY, 1920, 1080, 20, 40, 60, 80)
+        self.assertEqual(png_size(path), (60, 80))
+        os.unlink(path)
+
+    def test_a_fractional_scale_crops_by_the_real_ratio_not_the_integer(self):
+        """CodeRabbit caught this: the check and the crop used two scales.
+
+        Once `logical_width` came from `xdg_output`, the containment check
+        ran in true logical units while the crop still multiplied by the
+        integer `wl_output.scale`. On a 1280x800 mode at an actual 150% --
+        logical 853x533, real ratio 1.5006, `wl_output.scale` 2 -- a 100x80
+        region at (10, 10) passed the check and was cut as 200x160 at
+        (20, 20), where the buffer rectangle it names is ~151x121 at
+        (15, 15). Covered outward, so the far edge ceils.
+        """
+        backend, _ = self._backend(
+            {1: _output(0, 0, 1280, 800, scale=2, logical=(853, 533))}
+        )
+        with mock.patch(
+            "pyguitest.backends.cosmic._crop_bgra", wraps=_crop_bgra
+        ) as crop:
+            path = backend.capture(region=(10, 10, 100, 80))
+        (_, _, _, left, top, width, height) = crop.call_args[0]
+        self.assertEqual((left, top), (15, 15))
+        # 110 * 1.5006 = 165.07 -> 166; 166 - 15 = 151. Likewise vertically.
+        self.assertEqual((width, height), (151, 121))
+        self.assertNotEqual((width, height), (200, 160))  # the integer answer
+        self.assertEqual(png_size(path), (151, 121))
+        os.unlink(path)
+
+    def test_a_region_at_the_logical_edge_is_clamped_to_the_buffer(self):
+        # The other half of the same defect: a region reaching the logical
+        # right edge scaled to 1706 against a 1280-wide buffer and raised out
+        # of _crop_bgra. Clamped now, so the caller gets the pixels that
+        # exist instead of an error about a rectangle it never named.
+        backend, _ = self._backend(
+            {1: _output(0, 0, 1280, 800, scale=2, logical=(853, 533))}
+        )
+        path = backend.capture(region=(753, 433, 100, 100))
+        width, height = png_size(path)
+        self.assertLessEqual(width, 1280)
+        self.assertLessEqual(height, 800)
+        self.assertGreater(width, 0)
+        os.unlink(path)
+
+    def test_an_integer_scale_crops_exactly_as_it_did_before(self):
+        # The regression guard for the fix above: with no xdg_output answer
+        # the effective scale is the integer, and a scale-2 output must give
+        # the same rectangle the previous code gave.
+        backend, _ = self._backend({1: _output(0, 0, 1920, 1080, scale=2)})
+        with mock.patch(
+            "pyguitest.backends.cosmic._crop_bgra", wraps=_crop_bgra
+        ) as crop:
+            path = backend.capture(region=(10, 20, 30, 40))
+        crop.assert_called_once_with(mock.ANY, 1920, 1080, 20, 40, 60, 80)
+        self.assertEqual(png_size(path), (60, 80))
+        os.unlink(path)
+
+    def test_a_region_straddling_a_scaled_seam_is_refused_not_miscropped(self):
+        # Two outputs side by side, the left one at scale 2 (logical 960
+        # wide): a region crossing the seam at x=960 fits inside the left
+        # output's *physical* width, so the old math captured it from the
+        # left buffer alone -- pixels from the wrong half of the desktop
+        # under a success exit. It must be the honest
+        # CaptureRegionUnsupported the seam case documents.
+        from pyguitest.errors import CaptureRegionUnsupported
+
+        backend, conn = self._backend(
+            {
+                1: _output(0, 0, 1920, 1080, scale=2),  # logical 960x540
+                2: _output(960, 0, 1920, 1080),
             }
         )
+        with self.assertRaises(CaptureRegionUnsupported):
+            backend.capture(region=(900, 10, 120, 50))
+        conn._create_output_source.assert_not_called()
+
+
+class TestScreens(unittest.TestCase):
+    """screens() reports each bound output's logical size, scale and name."""
+
+    def test_screens_reports_each_output_in_logical_units(self):
+        # Scale 2 halves the reported size: wl_output.mode is physical, but
+        # this backend's geometry()/window_at space is logical, and
+        # Screen.width/height promise the unit geometry() works in. The
+        # physical size is recoverable as width * scale.
+        conn = mock.Mock(
+            _outputs={
+                7: _output(0, 0, 1280, 800, scale=2),
+                9: _output(1280, 0, 1920, 1080),
+            }
+        )
+        conn._outputs[7].name = "DP-1"
+        conn._outputs[9].name = "HDMI-1"
         backend = CosmicBackend(conn)
         screens = backend.screens()
         self.assertEqual(
             [(s.index, s.width, s.height, s.scale, s.name) for s in screens],
-            [(0, 1280, 800, 2, "DP-1"), (1, 1920, 1080, 1, "HDMI-1")],
+            [(0, 640, 400, 2, "DP-1"), (1, 1920, 1080, 1, "HDMI-1")],
         )
+
+
+class TestFractionalScale(unittest.TestCase):
+    """xdg_output.logical_size, which is what makes a 150% output describable.
+
+    `wl_output.scale` is an integer by protocol, so the measured COSMIC case
+    -- a 1280x800 mode at an actual 150% -- reports scale 2 and divides to
+    640x400 where the compositor's logical space is 853x533. Every number
+    below is from that live session (Pop!_OS 24.04, cosmic-comp, 2026-12-07):
+    `cosmic-randr` said "Scale: 150%", and a COSMIC Terminal window on that
+    desktop reported itself 852 units wide at x=1, which a 640-wide screen
+    cannot hold.
+    """
+
+    MODE = (1280, 800)
+    LOGICAL = (853, 533)
+
+    def test_the_logical_size_is_taken_from_xdg_output_not_the_division(self):
+        out = _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL)
+        self.assertEqual((out.logical_width, out.logical_height), self.LOGICAL)
+        # The division would have answered this, and it is the bug.
+        self.assertNotEqual((out.logical_width, out.logical_height), (640, 400))
+
+    def test_the_scale_reported_is_fractional_rather_than_the_integer(self):
+        out = _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL)
+        self.assertAlmostEqual(out.effective_scale, 1.5, places=2)
+        self.assertNotEqual(out.effective_scale, 2.0)
+
+    def test_the_physical_size_stays_recoverable_from_what_is_reported(self):
+        # The invariant screens() documents: width * scale is the mode again,
+        # up to the pixel a rounding dropped. It has to hold on this path too,
+        # or a caller sizing a buffer from screens() is wrong at 150%.
+        out = _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL)
+        self.assertAlmostEqual(
+            out.logical_width * out.effective_scale, self.MODE[0], delta=1
+        )
+
+    def test_without_the_protocol_the_division_still_answers(self):
+        # Every COSMIC release before this had no other source, and at an
+        # integer scale the division is exact -- so the fallback is not a
+        # degraded answer, it is the same answer.
+        out = _output(0, 0, 1920, 1080, scale=2)
+        self.assertEqual((out.logical_width, out.logical_height), (960, 540))
+        self.assertEqual(out.effective_scale, 2.0)
+
+    def test_screens_reports_the_fractional_scale_and_logical_size(self):
+        conn = mock.Mock(
+            _outputs={7: _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL)}
+        )
+        conn._outputs[7].name = "Virtual-1"
+        (screen,) = CosmicBackend(conn).screens()
+        self.assertEqual((screen.width, screen.height), self.LOGICAL)
+        self.assertAlmostEqual(screen.scale, 1.5, places=2)
+
+    def test_a_region_at_a_fractional_scale_crops_inside_the_buffer(self):
+        # The payoff, and the reason this is not just a cosmetic size fix:
+        # a crop is computed against the logical extent, so an output
+        # described as 640x400 refused or miscropped regions that are
+        # perfectly legal on an 853x533 one.
+        out = _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL)
+        self.assertGreater(out.logical_width, 640)
+        # A region only the true logical size can contain.
+        self.assertLessEqual(700 + 100, out.logical_width)
+
+
+class TestXdgOutputEvents(unittest.TestCase):
+    """_handle_xdg_output routes a logical_size to the output it describes."""
+
+    def _stub(self, outputs, xdg):
+        return SimpleNamespace(_outputs=outputs, _xdg_outputs=xdg)
+
+    def test_the_size_lands_on_the_output_the_id_maps_to(self):
+        first, second = _output(0, 0, 1280, 800, scale=2), _output(0, 0, 1920, 1080)
+        stub = self._stub({7: first, 9: second}, {31: 7, 33: 9})
+        _CosmicConnection._handle_xdg_output(
+            stub, 33, _ZXDG_OUT_LOGICAL_SIZE, _payload(("i", 1920), ("i", 1080))
+        )
+        self.assertIsNone(first.logical, "the wrong output was updated")
+        self.assertEqual(second.logical, (1920, 1080))
+
+    def test_a_zero_size_is_ignored_rather_than_stored(self):
+        # A compositor still settling an output can send 0 first. Storing it
+        # would make every containment check fail closed, which is worse
+        # than the integer division this is meant to replace.
+        out = _output(0, 0, 1280, 800, scale=2)
+        stub = self._stub({7: out}, {31: 7})
+        _CosmicConnection._handle_xdg_output(
+            stub, 31, _ZXDG_OUT_LOGICAL_SIZE, _payload(("i", 0), ("i", 0))
+        )
+        self.assertIsNone(out.logical)
+        self.assertEqual(out.logical_width, 640)  # still the division
+
+    def test_logical_position_is_read_and_discarded(self):
+        # wl_output.geometry already supplies the origin, and the two agree;
+        # a second source for a value nothing disputes is not wanted.
+        out = _output(100, 50, 1280, 800, scale=2)
+        stub = self._stub({7: out}, {31: 7})
+        _CosmicConnection._handle_xdg_output(
+            stub, 31, _ZXDG_OUT_LOGICAL_POSITION, _payload(("i", 7), ("i", 7))
+        )
+        self.assertEqual((out.x, out.y), (100, 50))
+        self.assertIsNone(out.logical)
 
 
 class TestWindowEvents(unittest.TestCase):
@@ -929,6 +1189,99 @@ class TestWindowEventsWire(unittest.TestCase):
         event = next(events)
         self.assertEqual((event.change, event.window.title), ("title", "Doc"))
         self.assertEqual(next(events).change, "close")
+
+
+class TestEventQueueLifecycle(unittest.TestCase):
+    """Changes queue only for a live subscriber, and only from its own start.
+
+    The producers used to append to `_events` on every "new"/"close"/"title"
+    the connection ever dispatched -- every `_refresh()` round-trip included
+    -- so a session that never subscribed grew the list without bound, and a
+    later `window_events()`/`wait_for_window()` replayed that stale backlog.
+    The worst replay: a "new" for a window that had already closed (closed
+    toplevels stay in `_toplevels` with only `closed = True`), handed to a
+    caller as a window it can do nothing with.
+    """
+
+    def test_no_subscriber_queues_nothing(self):
+        # Ordinary reads drive the dispatch loop constantly; with nobody
+        # subscribed each change must be applied to the toplevel and
+        # otherwise dropped, or the queue grows for the life of the session.
+        backend, _ = _make_backend(self)
+        for _ in range(3):
+            _deliver(backend, FOREIGN, 2, ("s", "Busy"))
+        self.assertEqual(backend._conn._events, [])
+
+    def test_window_events_does_not_replay_a_pre_subscription_backlog(self):
+        # Parity with sway/gnomeshell, whose subscriptions are fresh streams:
+        # a change dispatched before the subscription began is state, not an
+        # event this subscriber saw happen.
+        backend, _ = _make_backend(self)
+        _deliver(backend, FOREIGN, 2, ("s", "Renamed"))
+        self.assertEqual(list(backend.window_events(timeout=0)), [])
+
+    def test_a_stale_new_cannot_hand_back_an_already_closed_window(self):
+        # A window opened and closed while nobody was waiting: the scan
+        # rightly sees nothing (windows() excludes closed toplevels), but the
+        # replayed "new" used to win the race anyway -- wait_for_window
+        # returned a Window whose toplevel was already closed.
+        backend, _ = _make_backend(self)
+        handle = 0xFF000002
+        _deliver(backend, LIST, 0, ("u", handle))
+        _deliver(backend, handle, 2, ("s", "Doc"))
+        _deliver(backend, handle, 0)  # closed
+        self.assertIsNone(backend.wait_for_window("Doc", timeout=0))
+
+    def test_new_and_title_are_skipped_for_a_window_closed_at_yield_time(self):
+        # Within one live subscription a _refresh() can drain "new" and
+        # "close" in a single round-trip, so the consumer can meet a queued
+        # "new" whose toplevel is closed by the time it pops it. "close"
+        # itself still arrives -- that event is *about* the closing.
+        backend, _ = _make_backend(self)
+        conn = backend._conn
+        handle = 0xFF000002
+        toplevel = _Toplevel(conn._outputs)
+        toplevel.title = "Doc"
+        toplevel.closed = True
+        conn._toplevels[handle] = toplevel
+        # As if an outer wait_for_window subscription queued both changes
+        # during its scan before this consumer got to them.
+        conn._subscribers = 1
+        conn._events[:] = [("new", handle), ("title", handle), ("close", handle)]
+        events = list(backend.window_events(timeout=0))
+        self.assertEqual([e.change for e in events], ["close"])
+
+    def test_wait_for_window_collects_events_from_before_its_scan_returns(self):
+        # The ordering the restructure must not break: collection begins
+        # before the existing-windows scan, so a window whose announcement is
+        # drained *during* the scan's own round-trip -- after the list the
+        # scan filters was effectively decided -- is still delivered as an
+        # event rather than falling between scan and subscription.
+        backend, _ = _make_backend(self)
+        handle = 0xFF000003
+        original_windows = backend.windows
+
+        def windows_with_late_arrival():
+            result = original_windows()
+            _deliver(backend, LIST, 0, ("u", handle))
+            _deliver(backend, handle, 2, ("s", "Latecomer"))
+            return result
+
+        backend.windows = windows_with_late_arrival
+        found = backend.wait_for_window("Latecomer", timeout=0)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.title, "Latecomer")
+
+    def test_the_queue_is_cleared_when_the_last_subscriber_leaves(self):
+        # A subscriber that stops consuming mid-backlog must not leave the
+        # remainder behind for the next subscription to replay.
+        backend, _ = _make_backend(self)
+        conn = backend._conn
+        conn._subscribers = 1
+        conn._events[:] = [("title", FOREIGN)]
+        conn._unsubscribe()
+        self.assertEqual(conn._events, [])
+        self.assertEqual(conn._subscribers, 0)
 
 
 if __name__ == "__main__":

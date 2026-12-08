@@ -20,7 +20,9 @@ import json
 import socket
 import struct
 import threading
+import time
 import unittest
+from unittest import mock
 
 from pyguitest import ipc
 
@@ -33,12 +35,91 @@ def frame(payload, message_type):
     return MAGIC + HEADER.pack(len(body), message_type) + body
 
 
+TICK_LINE = '{ "first": true, "payload": "" }\n'
+"""What sway prints the instant a `tick` subscription is registered.
+
+Verbatim from live sway 1.12 -- `swaymsg -t subscribe -m '["window","tick"]'`
+printed exactly this 0.6 ms after Popen, where the same command without
+`tick` printed nothing until the first real event. That is the only
+registration acknowledgement this transport can get; see
+`SwayCLI.subscribe`."""
+
+
 class TestSwayFraming(unittest.TestCase):
     def setUp(self):
         self.server, client = socket.socketpair()
         self.ipc = ipc.SwaySocket(path="<pair>", sock=client)
         self.addCleanup(self.server.close)
         self.addCleanup(self.ipc.close)
+
+    def test_a_timed_out_requests_reply_is_not_handed_to_its_retry(self):
+        """CodeRabbit caught this: type matching cannot skip a same-type frame.
+
+        A `get_tree()` that gives up on its deadline leaves its reply in the
+        socket. The retry asks for the same type, so `reply_type ==
+        message_type` matched the *stale* frame and returned the window list
+        from before the timeout -- a silently outdated answer, which is worse
+        than the timeout it followed.
+        """
+        # First call: nothing to read, so it times out and abandons a reply.
+        # `request` sets its own DEFAULT_TIMEOUT, so shorten that rather than
+        # the socket's -- otherwise this test waits the real ten seconds.
+        with mock.patch.object(ipc, "DEFAULT_TIMEOUT", 0.05):
+            with self.assertRaises((TimeoutError, OSError)):
+                self.ipc.get_tree()
+        # Now both the stale reply and the retry's reply arrive.
+        self.server.sendall(frame({"stale": True}, ipc.GET_TREE))
+        self.server.sendall(frame({"fresh": True}, ipc.GET_TREE))
+        self.assertEqual(self.ipc.get_tree(), {"fresh": True})
+
+    def test_a_loss_partway_through_the_header_refuses_too(self):
+        """Found live: a body-only guard missed half the cases.
+
+        A relay cut sway's reply ten bytes into its fourteen-byte header and
+        stalled. The read gave up inside the *header*, which the first
+        version of this guard did not watch, so the connection carried on
+        and the next request failed with "bad IPC magic" -- describing
+        neither the cause nor the fix.
+        """
+        body = json.dumps({"nodes": []}).encode()
+        whole = MAGIC + HEADER.pack(len(body), ipc.GET_TREE) + body
+        self.server.sendall(whole[:10])  # part of the header only
+        with mock.patch.object(ipc, "DEFAULT_TIMEOUT", 0.05):
+            with self.assertRaises((TimeoutError, OSError)):
+                self.ipc.get_tree()
+        self.assertIsNotNone(self.ipc._desynced)
+        self.assertIn("10 of 14 bytes", self.ipc._desynced)
+        with self.assertRaises(OSError) as caught:
+            self.ipc.get_tree()
+        self.assertIn("no longer synchronised", str(caught.exception))
+
+    def test_a_loss_partway_through_a_frame_refuses_the_connection(self):
+        # The other half: a read that gives up after the header leaves body
+        # bytes with no header in front of them. Counting cannot recover a
+        # byte stream that is out of step, so the connection says so instead
+        # of failing later with "bad IPC magic" on an unrelated call.
+        body = json.dumps({"nodes": []}).encode()
+        self.server.sendall(MAGIC + HEADER.pack(len(body), ipc.GET_TREE) + body[:3])
+        with mock.patch.object(ipc, "DEFAULT_TIMEOUT", 0.05):
+            with self.assertRaises((TimeoutError, OSError)):
+                self.ipc.get_tree()
+        self.assertIsNotNone(self.ipc._desynced)
+        with self.assertRaises(OSError) as caught:
+            self.ipc.get_tree()
+        message = str(caught.exception)
+        self.assertIn("no longer synchronised", message)
+        self.assertIn("Open a new connection", message)
+        self.assertNotIn("bad IPC magic", message)
+
+    def test_a_clean_request_abandons_nothing(self):
+        # The guard on the bookkeeping: a request that reads its own reply
+        # must leave no credit behind, or the *next* one discards a good
+        # frame and blocks.
+        self.server.sendall(frame({"ok": True}, ipc.GET_TREE))
+        self.assertEqual(self.ipc.get_tree(), {"ok": True})
+        self.assertEqual(self.ipc._abandoned.get(ipc.GET_TREE, 0), 0)
+        self.server.sendall(frame({"second": True}, ipc.GET_TREE))
+        self.assertEqual(self.ipc.get_tree(), {"second": True})
 
     def test_request_encodes_magic_length_and_type(self):
         self.server.sendall(frame({"ok": True}, ipc.GET_TREE))
@@ -93,6 +174,21 @@ class TestSwayFraming(unittest.TestCase):
         events = ipc.SwaySocket.subscribe(self.ipc, ["window"])
         self.assertEqual(next(events)["change"], "new")
 
+    def test_subscribing_sends_the_request_before_any_event_is_read(self):
+        # sway sends events only to a connection that has already
+        # subscribed, and the SUBSCRIBE went out on the consumer's first
+        # next() -- so a caller that created the iterator, read the window
+        # tree and only then started consuming had not been listening while
+        # it looked. SwayBackend.wait_for_window is exactly that caller.
+        # The send and its acknowledgement are now done by the call itself.
+        self.server.settimeout(1)
+        self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
+        ipc.SwaySocket.subscribe(self.ipc, ["window"])
+        sent = self.server.recv(4096)
+        length, message_type = HEADER.unpack(sent[len(MAGIC) : len(MAGIC) + 8])
+        self.assertEqual(message_type, ipc.SUBSCRIBE)
+        self.assertEqual(json.loads(sent[len(MAGIC) + 8 :][:length]), ["window"])
+
     def test_no_deadline_genuinely_blocks_past_the_ambient_default_timeout(self):
         # Regression: every socket carries DEFAULT_TIMEOUT from __init__ (a
         # real, auto-connected one; simulated here since the sock= test path
@@ -126,6 +222,110 @@ class TestSwayFraming(unittest.TestCase):
         events = ipc.SwaySocket.subscribe(self.ipc, ["window"], deadline=0)
         list(events)  # deadline=0 (already past) ends the generator at once
         self.assertEqual(self.ipc._sock.gettimeout(), ipc.DEFAULT_TIMEOUT)
+
+    def test_a_queued_event_is_not_read_as_a_requests_reply(self):
+        # Measured against live sway 1.12: subscribe on a connection, make
+        # sway emit one event, then send GET_TREE on that same connection --
+        # and the first frame back is the *event*, with keys "change",
+        # "current" and "old" where a tree has "nodes". `request()` returned
+        # it as the window tree, so `SwayBackend.wait_for_window`'s scan saw
+        # no windows at all on the one path that shares a socket with its
+        # own subscription (`_subscription_transport`'s fallback), and the
+        # event that confused it was consumed as a reply and lost.
+        self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
+        events = ipc.SwaySocket.subscribe(self.ipc, ["window"])
+        self.server.sendall(
+            frame({"change": "new", "container": {"id": 3}}, ipc.EVENT_FLAG | 3)
+        )
+        self.server.sendall(frame({"id": 1, "nodes": []}, ipc.GET_TREE))
+        self.assertEqual(self.ipc.get_tree(), {"id": 1, "nodes": []})
+        # And the event is not swallowed by the request that overtook it.
+        self.assertEqual(next(events)["change"], "new")
+
+    def test_a_stale_reply_left_by_an_abandoned_read_is_not_a_tree(self):
+        # The other frame a shared connection can be holding: a reply to a
+        # read that gave up -- the subscribe acknowledgement a handshake
+        # abandoned on its deadline, below. Matching the reply type is what
+        # keeps it from being handed back as the tree.
+        self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
+        self.server.sendall(frame({"id": 1, "nodes": []}, ipc.GET_TREE))
+        self.assertEqual(self.ipc.get_tree(), {"id": 1, "nodes": []})
+
+    def test_the_subscribe_acknowledgement_is_bounded_by_the_deadline(self):
+        # Regression: the handshake read used the socket's ambient
+        # DEFAULT_TIMEOUT, so `wait_for_window(..., timeout=0.1)` against a
+        # compositor that never acknowledged blocked for ten seconds and
+        # then raised TimeoutError -- where the whole call is documented as
+        # bounded by `timeout` and as returning None when it expires. The
+        # ambient timeout is shortened here to keep the test quick; what
+        # matters is that the deadline is the shorter of the two and that
+        # expiry is an empty event stream rather than an exception.
+        self.ipc._sock.settimeout(1.0)
+        start = time.monotonic()
+        events = ipc.SwaySocket.subscribe(
+            self.ipc, ["window"], deadline=time.monotonic() + 0.05
+        )
+        self.assertEqual(list(events), [])
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_a_request_is_not_bounded_by_the_subscriptions_own_read_timeout(self):
+        # A caller holding a live subscription on this connection and
+        # asking it a question lands here -- `SwayBackend.wait_for_window`
+        # re-reading the window list to check a queued match, or any
+        # caller calling windows() inside a `window_events` loop. `_events`
+        # sets the socket's timeout from its own deadline before each read
+        # and is then suspended at a yield with that value still in force:
+        # a few milliseconds at the end of a bounded subscription, which
+        # made a request() raise TimeoutError against a compositor that
+        # answered perfectly well, and None for an unbounded one, which
+        # left it blocking forever -- the "no timeouts anywhere" gap
+        # DEFAULT_TIMEOUT exists to close. Each request applies it itself.
+        self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
+        self.server.sendall(
+            frame({"change": "new", "container": {"id": 3}}, ipc.EVENT_FLAG | 3)
+        )
+        events = ipc.SwaySocket.subscribe(
+            self.ipc, ["window"], deadline=time.monotonic() + 0.05
+        )
+        self.assertEqual(next(events)["change"], "new")
+
+        def reply_after_the_subscription_would_have_expired():
+            time.sleep(0.2)
+            self.server.sendall(frame({"id": 1, "nodes": []}, ipc.GET_TREE))
+
+        threading.Thread(
+            target=reply_after_the_subscription_would_have_expired, daemon=True
+        ).start()
+        self.assertEqual(self.ipc.get_tree(), {"id": 1, "nodes": []})
+
+    def test_closing_an_event_stream_whose_socket_has_gone_is_quiet(self):
+        # Observed live (headless sway 1.12): the subscription's socket is
+        # closed first -- `SwayBackend._release` does exactly that -- and
+        # `_events`' own `finally` then restored DEFAULT_TIMEOUT on a
+        # closed file descriptor, raising OSError(EBADF) out of the close
+        # and printing "Exception ignored while closing generator" over
+        # every run that abandoned a subscription. A timeout on a
+        # connection nobody can read is of no consequence; failing to
+        # release the generator is.
+        self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
+        self.server.sendall(
+            frame({"change": "new", "container": {"id": 3}}, ipc.EVENT_FLAG | 3)
+        )
+        events = ipc.SwaySocket.subscribe(self.ipc, ["window"])
+        self.assertEqual(next(events)["change"], "new")
+        self.ipc.close()
+        events.close()
+
+    def test_an_already_expired_deadline_sends_no_subscription_at_all(self):
+        # Nothing is half-done: no SUBSCRIBE goes out, so the connection is
+        # left with no acknowledgement pending for a later request() to
+        # trip over.
+        self.ipc._sock.settimeout(0.2)  # so a read that should not happen fails
+        self.server.settimeout(0.2)
+        events = ipc.SwaySocket.subscribe(self.ipc, ["window"], deadline=0)
+        self.assertEqual(list(events), [])
+        with self.assertRaises(TimeoutError):
+            self.server.recv(4096)
 
 
 class TestDiscovery(unittest.TestCase):
@@ -425,10 +625,102 @@ class TestCLIFallback(unittest.TestCase):
         self.assertIn("the reason", str(ctx.exception))
 
     def test_sway_cli_subscribe_skips_malformed_lines(self):
-        lines = ['{"change":"new"}\n', "\n", "garbage\n", '{"change":"close"}\n']
+        lines = [
+            TICK_LINE,
+            '{"change":"new"}\n',
+            "\n",
+            "garbage\n",
+            '{"change":"close"}\n',
+        ]
         transport = ipc.SwayCLI(streamer=lambda argv, deadline=None: iter(lines))
         changes = [e["change"] for e in transport.subscribe(["window"])]
         self.assertEqual(changes, ["new", "close"])
+
+    def test_the_cli_subscription_is_confirmed_before_it_is_handed_back(self):
+        # A started `swaymsg -t subscribe` is not a registered subscription:
+        # measured against live sway 1.12, `swaymsg -t subscribe -m
+        # '["window"]'` prints nothing at all until the first real event, so
+        # the parent could finish its tree scan before the child had
+        # connected -- and a window opening in between was in neither
+        # answer. `tick` is the i3 IPC's own answer: a client that
+        # subscribes to it is sent `{"first": true, "payload": ""}` at once
+        # (measured: 0.6 ms after Popen), which is a registration
+        # acknowledgement on a transport that otherwise has none. It is
+        # consumed here, not yielded: a caller subscribed to "window".
+        read = []
+        argvs = []
+
+        def streamer(argv, deadline=None):
+            argvs.append(argv)
+
+            def lines():
+                yield None  # the priming sentinel the real _stream consumes
+                for line in (TICK_LINE, '{"change":"new"}\n'):
+                    read.append(line)
+                    yield line
+
+            started = lines()
+            next(started)
+            return started
+
+        transport = ipc.SwayCLI(streamer=streamer)
+        events = transport.subscribe(["window"])
+        self.assertEqual(read, [TICK_LINE])  # before a consumer read anything
+        self.assertEqual(json.loads(argvs[0][-1]), ["window", "tick"])
+        self.assertEqual([e["change"] for e in events], ["new"])
+
+    def test_a_server_that_will_not_take_tick_still_gets_a_subscription(self):
+        # i3 gained the tick event in 4.15 and sway has always had it, but a
+        # server without it answers SUBSCRIBE with success: false and
+        # swaymsg exits -- which would leave an unconfirmed subscription
+        # yielding nothing at all. Falling back to the plain subscription
+        # keeps the events, with the gap above, rather than losing them.
+        argvs = []
+
+        def streamer(argv, deadline=None):
+            argvs.append(argv)
+            requested = json.loads(argv[-1])
+            lines = [] if "tick" in requested else ['{"change":"new"}\n']
+            return iter(lines)
+
+        transport = ipc.SwayCLI(streamer=streamer)
+        events = transport.subscribe(["window"])
+        self.assertEqual([e["change"] for e in events], ["new"])
+        self.assertEqual(
+            [json.loads(argv[-1]) for argv in argvs], [["window", "tick"], ["window"]]
+        )
+
+    def test_closing_the_payloads_closes_the_reader_that_owns_the_process(self):
+        # The parser is a generator over the reader, and a generator that
+        # has never been started runs no cleanup when it is closed -- so
+        # `SwayBackend.wait_for_window`'s early return, and
+        # `NiriBackend._changes`' explicit `closing(stream)`, both dropped
+        # the primed reader that owns the `swaymsg`/`niri msg` child without
+        # closing it. The child was then reaped by refcount finalization
+        # alone, which is what both call sites say they are avoiding.
+        closed = []
+
+        def streamer(argv, deadline=None):
+            def lines():
+                try:
+                    yield None  # the priming sentinel
+                    yield TICK_LINE
+                    yield '{"change":"new"}\n'
+                finally:
+                    closed.append(argv[0])
+
+            started = lines()
+            next(started)
+            return started
+
+        events = ipc.SwayCLI(streamer=streamer).subscribe(["window"])
+        events.close()
+        self.assertEqual(closed, ["swaymsg"])
+
+        closed.clear()
+        stream = ipc.NiriCLI(streamer=streamer).event_stream()
+        stream.close()
+        self.assertEqual(closed, ["niri"])
 
 
 if __name__ == "__main__":

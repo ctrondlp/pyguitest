@@ -161,6 +161,41 @@ class TestSelection(unittest.TestCase):
         self.assertTrue(first.closed)
         self.assertTrue(second.closed)
 
+    def test_cleanup_continues_past_a_member_that_fails_to_close(self):
+        # The unwinding path above when the first member's close() itself
+        # raises: the second member must still be closed, and the error the
+        # caller sees must stay the composing failure, not the cleanup's.
+        from pyguitest import backends
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.capabilities import CapabilitySet
+
+        class FakeBackend(GUIBackend):
+            def __init__(self, name, explodes=False):
+                self._name = name
+                self.explodes = explodes
+                self.closed = False
+
+            name = property(lambda self: self._name)
+            capabilities = property(lambda self: CapabilitySet())
+
+            def close(self):
+                if self.explodes:
+                    raise OSError("device already gone")
+                self.closed = True
+
+        first = FakeBackend("a", explodes=True)
+        second = FakeBackend("b")
+        backends.register(lambda env: first, "fake-a", priority=100)
+        backends.register(lambda env: second, "fake-b", priority=90)
+
+        with mock.patch.object(
+            backends.CompositeBackend, "__init__", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                select(detect())
+
+        self.assertTrue(second.closed)
+
 
 class TestSelectionLogging(unittest.TestCase):
     """Backend selection is the one place a backend can drop out silently.
@@ -326,6 +361,29 @@ class TestNamedComposition(unittest.TestCase):
         with self.assertRaises(BackendUnavailable):
             select(detect(), ["a", "gone"])
         self.assertTrue(self.built["a"].closed)
+
+    def test_an_earlier_member_failing_to_close_does_not_leak_the_others(self):
+        # The same unwinding path when the first already-built member's
+        # close() raises: the second must still be closed, and the caller
+        # must still see the BackendUnavailable that started the unwind,
+        # not the cleanup's own error.
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.capabilities import CapabilitySet
+
+        class Explosive(GUIBackend):
+            name = "explosive"
+            capabilities = property(lambda self: CapabilitySet())
+
+            def close(self):
+                raise OSError("device already gone")
+
+        self.backends.register(
+            lambda environment, **options: Explosive(), "explosive", priority=95
+        )
+        self._register(("b", 90, {}), ("gone", 80, {"builds": False}))
+        with self.assertRaises(BackendUnavailable):
+            select(detect(), ["explosive", "b", "gone"])
+        self.assertTrue(self.built["b"].closed)
 
     def test_an_unknown_name_in_a_list_is_an_error(self):
         self._register(("a", 90, {}))
@@ -564,10 +622,6 @@ class TestKeymapSafetyReachesTheSession(unittest.TestCase):
         from pyguitest.backends.base import GUIBackend
 
         self.assertTrue(GUIBackend.keymap_safe)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 def _env(**overrides):
@@ -1334,3 +1388,7 @@ class TestNumericValue(unittest.TestCase):
         """
         self.assertEqual(numeric_value(float("inf")), float("inf"))
         self.assertTrue(math.isnan(numeric_value(float("nan"))))
+
+
+if __name__ == "__main__":
+    unittest.main()

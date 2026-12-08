@@ -28,6 +28,7 @@ from urllib.parse import quote
 
 from pyguitest.capabilities import Capability
 from pyguitest.errors import BackendUnavailable, PermissionRequired, PyGUITestError
+from pyguitest.png import write_rgb
 from test_portal import FakeConnection, install_fake_gi
 
 
@@ -149,6 +150,97 @@ class TestCapture(PortalCaptureTestCase):
         self.assertEqual(commands, [(self.connection.produced, (1, 2, 3, 4), out)])
         # Still only one call to the portal: the crop is local.
         self.assertEqual(len(self.connection.calls), 1)
+
+
+class TestAScaledScreenshotIsCroppedInDevicePixels(PortalCaptureTestCase):
+    """The portal shoots the desktop in pixels; the region is logical.
+
+    This is the capture path a scaled Wayland desktop is most likely to
+    take -- the Screenshot portal is the only one that needs nothing
+    installed, and GNOME, where fractional scaling lives, is where it is
+    most often the only path at all. The region arrives from
+    `geometry()`/`screens()`, or as a window rectangle a composite
+    resolved, and all of those are logical units: cropping them out of a
+    200% screenshot answered with a quarter of the rectangle at half the
+    offset, under a zero exit, and the fit could not see it because a
+    logical rectangle always fits the larger image.
+
+    The arithmetic itself is pinned in tests/test_capture.py; what these
+    pin is that this backend goes through the same one rather than
+    carrying a second copy of the fit that only knows about pixels.
+    """
+
+    def _shot(self, size):
+        """A connection whose portal writes a real PNG of `size`."""
+        connection = ScreenshotConnection()
+        width, height = size
+        write_rgb(connection.produced, width, height, (bytes(3 * width),) * height)
+        return connection
+
+    def _envelope(self, envelope):
+        from pyguitest.backends import capture as capture_module
+
+        patched = mock.patch.object(
+            capture_module, "logical_envelope", return_value=envelope
+        )
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def _cropped(self, device_size, envelope, region):
+        """The region the crop was handed for a capture of `device_size`."""
+        self._envelope(envelope)
+        gui = self.backend(self._shot(device_size))
+        cropped = []
+        with mock.patch.object(
+            self.module._crop, "crop", side_effect=lambda *a, **k: cropped.append(a[1])
+        ):
+            gui.capture(path=self._out(), region=region)
+        return cropped[-1]
+
+    def _out(self):
+        descriptor, path = tempfile.mkstemp(suffix=".png")
+        os.close(descriptor)
+        os.unlink(path)
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return path
+
+    def test_a_200_percent_screenshot_is_cropped_at_the_scaled_offset(self):
+        self.assertEqual(
+            self._cropped((400, 200), (200, 100), (10, 20, 50, 30)),
+            (20, 40, 100, 60),
+        )
+
+    def test_an_unscaled_session_crops_the_region_as_it_came(self):
+        self.assertEqual(
+            self._cropped((200, 100), (200, 100), (10, 20, 50, 30)),
+            (10, 20, 50, 30),
+        )
+
+    def test_an_envelope_nobody_can_report_crops_the_region_as_it_came(self):
+        self.assertEqual(
+            self._cropped((200, 100), None, (10, 20, 50, 30)),
+            (10, 20, 50, 30),
+        )
+
+    def test_a_size_no_scale_explains_is_refused_rather_than_cropped(self):
+        self._envelope((200, 100))
+        gui = self.backend(self._shot((400, 100)))
+        with mock.patch.object(
+            self.module._crop, "crop", side_effect=AssertionError("cropped anyway")
+        ):
+            with self.assertRaises(PyGUITestError) as caught:
+                gui.capture(path=self._out(), region=(10, 20, 50, 30))
+        self.assertIn("400x100", str(caught.exception))
+
+    def test_the_portals_own_file_is_still_removed_after_a_refusal(self):
+        # The portal writes one file per call and this one is ours to
+        # clean up whether the crop happened or not.
+        self._envelope((200, 100))
+        connection = self._shot((400, 100))
+        gui = self.backend(connection)
+        with self.assertRaises(PyGUITestError):
+            gui.capture(path=self._out(), region=(10, 20, 50, 30))
+        self.assertFalse(os.path.exists(connection.produced))
 
 
 class TestFailures(PortalCaptureTestCase):

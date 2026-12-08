@@ -24,7 +24,12 @@ import time
 import warnings
 
 from ..capabilities import Capability, CapabilitySet
-from ..errors import BackendUnavailable, PermissionRequired, PyGUITestError
+from ..errors import (
+    BackendUnavailable,
+    CapabilityUnsupported,
+    PermissionRequired,
+    PyGUITestError,
+)
 from .base import GUIBackend
 from .input import KeymapWarning
 
@@ -115,6 +120,7 @@ _KEYSYM_NAMES = {
     "super_l": "LEFTMETA",
     "super_r": "RIGHTMETA",
     "iso_level3_shift": "RIGHTALT",
+    "menu": "COMPOSE",
     "bracketleft": "LEFTBRACE",
     "bracketright": "RIGHTBRACE",
     "period": "DOT",
@@ -166,6 +172,13 @@ the same call worked on X11, Windows and macOS. The punctuation keysyms
 `bracketleft`/`bracketright`/`period` are spelled `LEFTBRACE`/`RIGHTBRACE`/
 `DOT` by evdev. And the keypad is spelled `KP_Add`/`KP_0` by X11 against
 `KPPLUS`/`KP0` here, for every arithmetic key and every digit.
+
+`Menu` was the wrong-key half again, and found by reading this backend's own
+two tables against each other: `KEY_ALIASES` maps `MNU` to COMPOSE (127),
+which *is* the physical context-menu key, while the derivation below reached
+`KEY_MENU` (139) -- a code outside the range the device declares at all (see
+`_create_device`), so the kernel dropped the write. `send_keys("{MNU}")`
+worked and `press_key("Menu")` did nothing, silently, on the same backend.
 
 The shifted-character keysyms -- `asciitilde`, `exclam`, `at`, `numbersign`
 -- stay out for the reason the abbreviations above do: there is no single
@@ -296,7 +309,7 @@ class UinputBackend(GUIBackend):
                 + [
                     c
                     for c in range(e.KEY_ESC, e.KEY_COMPOSE + 1)
-                    if c in e.keys and c != e.KEY_POWER
+                    if c in e.keys and self._declares_key(c)
                 ]
             ),
             e.EV_ABS: [(e.ABS_X, axis(width)), (e.ABS_Y, axis(height))],
@@ -318,6 +331,24 @@ class UinputBackend(GUIBackend):
         # it is the action most likely to silently vanish without the wait.
         time.sleep(0.2)
         return device
+
+    def _declares_key(self, code):
+        """Whether this backend's virtual device carries EV_KEY `code`.
+
+        One predicate rather than two, because `_create_device` builds the
+        declaration from it and `_keycode` refuses against it: written
+        twice, the two would drift and the refusal would start rejecting
+        keys the device really does carry (or, worse, stop rejecting ones
+        it does not).
+
+        The range is KEY_ESC..KEY_COMPOSE -- the keyboard proper -- with
+        KEY_POWER excluded; `_create_device` says why both bounds are what
+        they are. Read off `self._ecodes` alone, so it answers for an
+        injected device too: this backend only ever declares the one shape,
+        whoever created the device.
+        """
+        e = self._ecodes
+        return e.KEY_ESC <= code <= e.KEY_COMPOSE and code != e.KEY_POWER
 
     def close(self):
         """Remove the virtual device."""
@@ -415,6 +446,19 @@ class UinputBackend(GUIBackend):
         Accepts this package's documented X11 keysym names as well as evdev's
         own -- see `_KEYSYM_NAMES` for which of the two spellings differ, and
         for the two that used to resolve to the wrong physical key.
+
+        A code the device does not *declare* is refused here rather than
+        written. evdev knows every KEY_* the kernel header defines -- F13
+        through F24, the media and browser keys, KEY_MENU -- while this
+        device declares the keyboard range alone (`_declares_key`), and the
+        kernel silently discards an event for a code a device never
+        advertised. There is no error to catch: `press_key("KEY_F13")`
+        returned normally, pressed nothing, and the next assertion failed
+        somewhere else entirely. The two types `Session.send_keys` documents
+        split this cleanly -- a name that is not a key at all is the
+        caller's ValueError below, and a real key this *mechanism* cannot
+        send is `CapabilityUnsupported`, which is the same answer eiinput
+        gives for a keysym the active keymap has no key for.
         """
         if key.startswith("KEY_"):
             name = key
@@ -423,6 +467,16 @@ class UinputBackend(GUIBackend):
         code = getattr(self._ecodes, name, None)
         if code is None:
             raise ValueError(f"unknown key name {key!r}")
+        if not self._declares_key(code):
+            raise CapabilityUnsupported(
+                Capability.KEY_EVENT,
+                self.name,
+                f"{key!r} resolves to {name} ({code}), which is outside the "
+                "keyboard range this virtual device declares -- the kernel "
+                "would drop the event without reporting anything; use a "
+                "transport that takes keysyms (portal, eiinput) for keys "
+                "beyond a standard keyboard",
+            )
         return code
 
     def press_key(self, key):

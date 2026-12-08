@@ -144,6 +144,33 @@ class InputCaptureBackend(GUIBackend):
         """Release the portal session and its EIS fd."""
         self._session.close()
 
+    def _step(self, step, call, *args):
+        """Run one session call, in this package's own error vocabulary.
+
+        `wait_for_activation` was wrapped from the start and every other
+        call was not, which left `libei.portal.PortalError` escaping from
+        five of them -- a type this module's own handler calls "not part
+        of this API", and one a caller has no reason to import or catch.
+        They are all equally able to fail against a real compositor: a
+        session closed under the call, a malformed reply, a barrier
+        request rejected at the protocol level rather than in the return
+        value.
+
+        The step is named in the message because the failures are not
+        interchangeable -- "zones" failing means nothing was armed, while
+        "release" failing means something still is -- and the raw error
+        is kept as the cause.
+        """
+        try:
+            return call(*args)
+        except self._portal.PortalError as exc:
+            raise PyGUITestError(f"input capture failed at {step}: {exc}") from exc
+
+    def _disable_quietly(self):
+        """Unarm capture, best-effort. Never raises; see the callers."""
+        with contextlib.suppress(Exception):
+            self._session.disable()
+
     def _perimeter_barriers(self, zones):
         """Pointer barriers around the bounding box of every zone.
 
@@ -198,9 +225,14 @@ class InputCaptureBackend(GUIBackend):
         discarded outright.
         """
         self.require(Capability.INPUT_CAPTURE)
-        zone_set, zones = self._session.zones()
+        zone_set, zones = self._step("zones", self._session.zones)
         barriers = self._perimeter_barriers(zones)
-        failed = self._session.set_pointer_barriers(barriers, zone_set)
+        failed = self._step(
+            "set_pointer_barriers",
+            self._session.set_pointer_barriers,
+            barriers,
+            zone_set,
+        )
         if barriers and len(failed) == len(barriers):
             raise PyGUITestError(
                 f"the compositor refused every pointer barrier "
@@ -208,11 +240,11 @@ class InputCaptureBackend(GUIBackend):
                 f"{sorted(b[0] for b in barriers)}); nothing could ever "
                 f"trigger capture with none standing"
             )
-        self._session.enable()
+        self._step("enable", self._session.enable)
         try:
             activation = self._session.wait_for_activation(timeout)
         except self._portal.PortalTimeoutError:
-            self._session.disable()
+            self._step("disable", self._session.disable)
             return None
         except self._portal.PortalError as exc:
             # A malformed signal (PortalProtocolError) or the compositor
@@ -221,8 +253,7 @@ class InputCaptureBackend(GUIBackend):
             # surface it as this package's own error -- a raw libei
             # exception is not part of this API, same as negotiate()'s
             # wrapping above.
-            with contextlib.suppress(Exception):
-                self._session.disable()
+            self._disable_quietly()
             raise PyGUITestError(str(exc)) from exc
         except BaseException:
             # `wait_for_activation` runs a main loop until someone physically
@@ -234,11 +265,26 @@ class InputCaptureBackend(GUIBackend):
             # desktop after the test they just aborted. Same reason, and the
             # same BaseException reach, as the constructor's teardown in
             # eiinput.py.
-            with contextlib.suppress(Exception):
-                self._session.disable()
+            self._disable_quietly()
             raise
-        self._session.release(activation.activation_id, activation.cursor_position)
-        self._session.disable()
+        try:
+            self._step(
+                "release",
+                self._session.release,
+                activation.activation_id,
+                activation.cursor_position,
+            )
+        except BaseException:
+            # Capture is still enabled at this point, and release failing
+            # used to skip the disable on the next line entirely -- which
+            # leaves the user's own pointer diverted from their desktop
+            # after the call that was meant to hand it back. Not a plain
+            # `finally`, for the reason uinput's type_text unwinding is
+            # not one either: a disable that fails the same way would
+            # replace the error that actually explains the failure.
+            self._disable_quietly()
+            raise
+        self._step("disable", self._session.disable)
         if activation.cursor_position is None:
             # The spec permits an Activated with no cursor_position; this
             # method has nothing else to answer with if that happens.

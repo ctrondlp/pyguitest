@@ -75,6 +75,14 @@ The writer is the selection's owner, reached through the portal, and it
 may be an application that is busy or wedged. A clipboard read that hangs
 forever inside a test run is worse than one that gives up and says so."""
 
+_CLIPBOARD_WRITE_TIMEOUT = 5.0
+"""Seconds to spend filling one SelectionWrite pipe.
+
+The same bound as the read, for the same reason pointed the other way: the
+reader is whichever application is pasting, reached through the portal, and
+a pipe it never drains would otherwise hold the clipboard service thread
+for the rest of the session."""
+
 _CLIPBOARD_READ_MIMES = (
     "text/plain;charset=utf-8",
     "text/plain",
@@ -118,16 +126,96 @@ PERSIST_UNTIL_REVOKED = 2
 # both already use for the same reason.
 _BUTTONS = {1: 0x110, 2: 0x112, 3: 0x111}  # BTN_LEFT, BTN_MIDDLE, BTN_RIGHT
 
+# Printable-Latin-1 keysyms, written as the character each one names rather
+# than as a number. Across that range an X11 keysym value *is* the codepoint
+# -- the identity `_keysym_for_name`'s single-character fallback already runs
+# on -- so `ord` derives every value below and no hex constant is typed by
+# hand for any of them. What cannot be derived is the pairing: there is no
+# rule taking `=` to the name `equal`, so that much is keysymdef.h's and is
+# listed.
+#
+# These were the gap. A caller passing `=` resolved through the fallback while
+# the *name* `equal` raised ValueError, so this backend accepted a quarter of
+# the vocabulary `Session.press_key` documents and `docs/input.md` teaches --
+# on the transport a generated Wayland script is told to use. Worse than
+# `press_key` alone: `sendkeys.py` asks `resolve_char_key` for a character's
+# key *name* and presses that, so every `send_keys` chord or brace set holding
+# punctuation -- `^(-)`, `{.}`, `%(=)` -- raised here while working on x11,
+# win32 and macquartz.
+_CHARACTER_KEYSYMS = {
+    "space": " ",
+    "exclam": "!",
+    "quotedbl": '"',
+    "numbersign": "#",
+    "dollar": "$",
+    "percent": "%",
+    "ampersand": "&",
+    "apostrophe": "'",
+    "parenleft": "(",
+    "parenright": ")",
+    "asterisk": "*",
+    "plus": "+",
+    "comma": ",",
+    "minus": "-",
+    "period": ".",
+    "slash": "/",
+    "colon": ":",
+    "semicolon": ";",
+    "less": "<",
+    "equal": "=",
+    "greater": ">",
+    "question": "?",
+    "at": "@",
+    "bracketleft": "[",
+    "backslash": "\\",
+    "bracketright": "]",
+    "asciicircum": "^",
+    "underscore": "_",
+    "grave": "`",
+    "braceleft": "{",
+    "bar": "|",
+    "braceright": "}",
+    "asciitilde": "~",
+}
+"""X11 keysym name -> the character it names, for printable Latin-1.
+
+Includes the shifted-character names (`plus`, `exclam`, `at`, `asciitilde`)
+that `uinput` deliberately refuses, and the asymmetry is not an oversight in
+either place: a scancode backend has no single key for a character that needs
+Shift held, while this one hands the compositor a keysym and lets its keymap
+decide how to produce it. A keysym transport is exactly the backend that can
+honour these.
+"""
+
+_F1_KEYSYM = 0xFFBE
+_LAST_FUNCTION_KEY = 35
+"""X11 names F1-F35 contiguously from `_F1_KEYSYM`, and stops there.
+
+0xFFE0 is F35 and 0xFFE1 is `Shift_L`, so the derivation below is bounded at
+35 rather than left open: one past the end is a modifier, and answering for
+`F36` would be inventing a keysym -- the thing this module's tables were
+hand-verified to avoid. The old hand-listing stopped at F12 for no reason but
+where the typing stopped, which left `F13`-`F24` refused on a backend that can
+press them perfectly well.
+"""
+
+_KP_0_KEYSYM = 0xFFB0
+"""`KP_0`-`KP_9` run contiguously from here. The digits derive; the rest do not."""
+
 # X11 keysym values for the names GUIBackend.MODIFIER_KEYS/KEY_ALIASES use by
-# default -- verified against X11/keysymdef.h, not assumed. NotifyKeyboardKeysym
+# default -- verified against X11/keysymdef.h, not assumed, and now checked
+# against python-xlib's own table for every entry at once by
+# `test_every_portal_keysym_matches_the_real_x11_table`. NotifyKeyboardKeysym
 # takes a keysym directly, so this backend needs no override of those tables
 # or of resolve_char_key: the base class's X11-style names and single-character
 # ASCII/Latin-1/Unicode fallback already name exactly what this needs.
 _NAMED_KEYSYMS = {
     "BackSpace": 0xFF08,
     "Tab": 0xFF09,
+    "ISO_Left_Tab": 0xFE20,
     "Return": 0xFF0D,
     "Pause": 0xFF13,
+    "Sys_Req": 0xFF15,
     "Scroll_Lock": 0xFF14,
     "Escape": 0xFF1B,
     "Delete": 0xFFFF,
@@ -146,18 +234,6 @@ _NAMED_KEYSYMS = {
     "Help": 0xFF6A,
     "Break": 0xFF6B,
     "Num_Lock": 0xFF7F,
-    "F1": 0xFFBE,
-    "F2": 0xFFBF,
-    "F3": 0xFFC0,
-    "F4": 0xFFC1,
-    "F5": 0xFFC2,
-    "F6": 0xFFC3,
-    "F7": 0xFFC4,
-    "F8": 0xFFC5,
-    "F9": 0xFFC6,
-    "F10": 0xFFC7,
-    "F11": 0xFFC8,
-    "F12": 0xFFC9,
     "Shift_L": 0xFFE1,
     "Shift_R": 0xFFE2,
     "Control_L": 0xFFE3,
@@ -170,7 +246,41 @@ _NAMED_KEYSYMS = {
     "Super_L": 0xFFEB,
     "Super_R": 0xFFEC,
     "ISO_Level3_Shift": 0xFE03,
-    "space": 0x0020,
+    # The keypad's named keys, which no rule derives -- `KP_Home` is 0xFF95
+    # and `KP_Multiply` 0xFFAA, with the block in between ordered by nothing
+    # a reader could predict. Its digits and the three families above it do
+    # derive, and are merged in below rather than listed twice.
+    "KP_Space": 0xFF80,
+    "KP_Tab": 0xFF89,
+    "KP_Enter": 0xFF8D,
+    "KP_F1": 0xFF91,
+    "KP_F2": 0xFF92,
+    "KP_F3": 0xFF93,
+    "KP_F4": 0xFF94,
+    "KP_Home": 0xFF95,
+    "KP_Left": 0xFF96,
+    "KP_Up": 0xFF97,
+    "KP_Right": 0xFF98,
+    "KP_Down": 0xFF99,
+    "KP_Prior": 0xFF9A,
+    "KP_Next": 0xFF9B,
+    "KP_End": 0xFF9C,
+    "KP_Begin": 0xFF9D,
+    "KP_Insert": 0xFF9E,
+    "KP_Delete": 0xFF9F,
+    "KP_Multiply": 0xFFAA,
+    "KP_Add": 0xFFAB,
+    "KP_Separator": 0xFFAC,
+    "KP_Subtract": 0xFFAD,
+    "KP_Decimal": 0xFFAE,
+    "KP_Divide": 0xFFAF,
+    "KP_Equal": 0xFFBD,
+    **{name: ord(char) for name, char in _CHARACTER_KEYSYMS.items()},
+    **{
+        f"F{number}": _F1_KEYSYM + number - 1
+        for number in range(1, _LAST_FUNCTION_KEY + 1)
+    },
+    **{f"KP_{digit}": _KP_0_KEYSYM + digit for digit in range(10)},
 }
 
 _CONTROL_KEYSYMS = {
@@ -200,6 +310,15 @@ def _keysym_for_name(name: str) -> int:
     codepoint for Latin-1 (X11 keysym values equal the codepoint by
     definition in that range, the same rule X11Backend's _char_keysym
     uses), or the Unicode keysym form for anything past it.
+
+    "Latin-1" here is the printable halves only -- 0x20-0x7E and
+    0xA0-0xFF. The identity does not hold across the 0x7F-0x9F hole
+    between them: that is DEL and the C1 control block, which keysymdef.h
+    names nothing in, so the value returned for them was not the keysym
+    for anything. Nothing was typed and nothing was raised either -- the
+    portal took a number that means no key and did whatever it liked with
+    it. They take the refusal below instead, which `type_text` turns into
+    a message naming the character.
     """
     if name in _NAMED_KEYSYMS:
         return _NAMED_KEYSYMS[name]
@@ -207,9 +326,10 @@ def _keysym_for_name(name: str) -> int:
         return _NAMED_KEYSYMS[_CONTROL_KEYSYMS[name]]
     if len(name) == 1:
         codepoint = ord(name)
-        if 0x20 <= codepoint <= 0xFF:
+        if 0x20 <= codepoint <= 0x7E or 0xA0 <= codepoint <= 0xFF:
             return codepoint
-        return 0x01000000 | codepoint
+        if codepoint > 0xFF:
+            return 0x01000000 | codepoint
     raise ValueError(f"unknown key name {name!r}")
 
 
@@ -272,6 +392,75 @@ def _drain(fd, timeout=_CLIPBOARD_READ_TIMEOUT):
         os.close(fd)
 
 
+def _fill(fd, data, timeout=_CLIPBOARD_WRITE_TIMEOUT):
+    """Write `data` into a pipe to the last byte. Always closes `fd`.
+
+    The write-direction twin of `_drain`, and it exists for the fact
+    `_drain` measured: the descriptor the portal hands over can be
+    **non-blocking**. `os.fdopen(fd, "wb").write(content)` -- what this
+    replaced -- is fine while the content fits the pipe buffer, and
+    raises `BlockingIOError` the moment it does not. Linux's default
+    buffer is 64KiB, so a clipboard set to anything larger failed
+    mid-serve, every time, while every small payload worked: the
+    transfer was answered `SelectionWriteDone(success=False)` and the
+    clipboard read as empty for exactly the content a caller had gone
+    out of their way to put there.
+
+    So this waits on the descriptor the way `_drain` does, retries a
+    refused write rather than treating it as an error, and keeps writing
+    until nothing is left -- `os.write` is free to take less than it was
+    offered, which it does on a pipe that is nearly full, and a short
+    write believed is a truncated clipboard.
+
+    Bounded for `_drain`'s reason, pointed the other way: the reader is
+    another application reached through the portal, and this runs on the
+    clipboard service thread, where blocking forever would stop every
+    later paste as well as this one.
+
+    And the bound is *made* to hold rather than assumed to, which is the
+    one place this is not simply `_drain` mirrored. `O_NONBLOCK` is a
+    property of the open file description, so what arrives over the bus is
+    whatever the portal implementation passed to `g_unix_open_pipe` --
+    Mutter's, KDE's and wlroots' each decide that for themselves, and the
+    interface promises nothing either way. `_drain` survives both answers
+    by construction: a `read` after `select` says readable returns what is
+    there. A `write` does not. Measured: on a *blocking* descriptor
+    `select` reports writable, and the `os.write` that follows copies what
+    fits and then sleeps inside that single syscall until a reader drains
+    the rest -- 1MB offered, 64KiB taken, returning only when the read end
+    closed. No deadline tested between iterations can interrupt one
+    syscall, so every bound below described nothing for exactly the large
+    payload it was added for. Setting the flag here costs one `fcntl` and
+    is a no-op on the descriptor GNOME was measured handing over; the
+    retry loop below is already written for what it makes `os.write` do.
+    """
+    view = memoryview(data)
+    deadline = time.monotonic() + timeout
+    try:
+        # Inside the try, so the descriptor is still closed on the way out
+        # if the flag cannot be set at all.
+        with contextlib.suppress(OSError):
+            # Nothing to do about a descriptor that will not take the flag,
+            # and it is not a reason to refuse a transfer that may well fit
+            # the pipe buffer: the write below is what it always was.
+            os.set_blocking(fd, False)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PyGUITestError(
+                    f"the clipboard reader did not finish reading within {timeout}s"
+                )
+            if not select.select([], [fd], [], remaining)[1]:
+                continue  # not writable yet; the deadline above ends this
+            try:
+                written = os.write(fd, view)
+            except BlockingIOError:
+                continue  # writable, then not: try again until the deadline
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
 class PortalBackend(GUIBackend):
     """Keyboard and pointer button/scroll injection via the portal."""
 
@@ -306,7 +495,25 @@ class PortalBackend(GUIBackend):
         is stored is the caller's decision to make, not this library's.
         Nothing persists unless a caller opts in by asking for a
         persist_mode and saving what comes back.
+
+        Passing a `restore_token` while leaving `persist_mode` at
+        PERSIST_NONE raises ValueError rather than quietly spending the
+        token. The portal consumes a presented token and only mints a
+        replacement when persistence was requested, so that pairing ends
+        the grant it was meant to renew: `self.restore_token` comes back
+        None, and a caller following the save-the-latest rule above writes
+        that None over the token it just burned. python-libei refuses the
+        same combination in `RemoteDesktopSession.negotiate`, and
+        `eiinput.py` documents the contract -- this is the third copy of it
+        agreeing rather than the one path that spends the token.
         """
+        if restore_token is not None and persist_mode == PERSIST_NONE:
+            raise ValueError(
+                "restore_token was given with persist_mode=PERSIST_NONE: the "
+                "portal consumes a restore token on use and only issues a "
+                "new one when persistence is requested, so this would spend "
+                "the saved token and hand back None. Pass a persist_mode too."
+            )
         modules = _gio()
         if modules is None:
             raise BackendUnavailable(
@@ -825,8 +1032,9 @@ class PortalBackend(GUIBackend):
             fd = self._call_for_fd(
                 "SelectionWrite", "(ou)", (self._session_handle, serial)
             )
-            with os.fdopen(fd, "wb", closefd=True) as handle:
-                handle.write(self._content)
+            # Not a plain write: the descriptor can be non-blocking, which
+            # made every payload past the pipe buffer fail here. See _fill.
+            _fill(fd, self._content)
             success = True
         except Exception:  # noqa: BLE001 -- see above
             success = False
@@ -838,6 +1046,35 @@ class PortalBackend(GUIBackend):
                 interface=_CLIPBOARD_INTERFACE,
             )
 
+    def _quit_in_context(self, loop):
+        """Ask `loop` to stop from inside the context it runs on.
+
+        Not a bare `loop.quit()` from this thread, which is what this
+        replaced and what leaks: `g_main_loop_run` sets the loop's
+        `is_running` flag itself, so a quit that lands in the window
+        between the service thread being started and that flag being set
+        is cleared and then set again under it -- the quit is simply gone.
+        `close()` runs on whichever thread the caller is on, and the
+        window is exactly as long as it takes a fresh thread to get from
+        `start()` to `run()`, so the two race on every teardown that
+        follows a `set_clipboard` closely enough. When the quit is lost
+        the join below expires and the daemon thread and its MainContext
+        stay for the life of the process -- one pair per backend built.
+
+        Invoking the quit *into* the loop's own context queues it
+        instead. GLib dispatches it on that context as soon as something
+        is running one, so an early quit waits for the loop rather than
+        arriving before it can be heard, and a loop already running gets
+        woken for it.
+        """
+        context = loop.get_context()
+
+        def quit_once():
+            loop.quit()
+            return False  # one-shot; GLib drops the source when this is False
+
+        context.invoke_full(self._GLib.PRIORITY_DEFAULT, quit_once)
+
     def _stop_serving(self):
         """Tear the clipboard service down. Idempotent, and never raises."""
         if self._transfer_subscription is not None:
@@ -846,7 +1083,7 @@ class PortalBackend(GUIBackend):
             self._transfer_subscription = None
         if self._loop is not None:
             with contextlib.suppress(Exception):
-                self._loop.quit()
+                self._quit_in_context(self._loop)
             self._loop = None
         if self._thread is not None:
             self._thread.join(timeout=1.0)

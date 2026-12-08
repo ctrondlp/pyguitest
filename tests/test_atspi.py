@@ -1929,6 +1929,30 @@ class TestWaylandElementGeometry(AtspiTestCase):
         with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
             self.assertIsNone(gui.element_at(50, 67, pid=9999))
 
+    def test_a_wedged_pid_read_raises_rather_than_skipping_the_scope(self):
+        # `_app_pid` folded BackendCallTimeout into None, so the very
+        # process scoped for -- wedged on its pid read -- was silently
+        # passed over, and element_at answered None as if nothing were at
+        # the point. Every other reader of the same call (`_frame_pid`,
+        # `Element.pid`) re-raises the timeout first: a timeout never makes
+        # a wedged application look healthy.
+        self.frame._pid = 4242
+        app = self.frame.parent
+        app._pid = 4242
+
+        def _hang():
+            import time
+
+            time.sleep(999)
+            return 4242  # pragma: no cover - never reached within the budget
+
+        app.get_process_id = _hang
+        gui = self.backend(SessionType.WAYLAND, call_timeout=0.05)
+        gui.set_window_geometry_source(_FakeWindowGeometrySource(4242, (0, 32)))
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            with self.assertRaises(pyguitest.BackendCallTimeout):
+                gui.element_at(50, 67, pid=4242)
+
     def test_scoped_element_at_still_needs_a_geometry_source(self):
         # A pid narrows the sweep but places nothing: a window-relative
         # rectangle needs the window's screen offset added, and with no source
@@ -2561,15 +2585,68 @@ class TestWaylandElementGeometry(AtspiTestCase):
         self.assertEqual(names, ["Cut", "Word Wrap", "Left"])
 
     def test_choose_sets_the_text_child_on_an_editable_combo_box(self):
-        # Qt publishes an editable combo's entry as a `text` child, and that
-        # is the only selection path: the popup items expose no `click`
-        # action and the box implements neither Selection nor Value, so the
-        # combovalue fallback has nothing to click. Writing the entry is what
-        # a person does, and it lands the same way.
-        entry = FakeNode(role="text")
+        # Every at-spi2 measured on this fleet -- 2.56 through 2.62.2 --
+        # publishes an editable combo's entry as a `text` child, and that is
+        # the only selection path: the popup items expose no `click` action
+        # and the box implements neither Selection nor Value, so the
+        # combovalue fallback has nothing to click. Writing the entry is
+        # what a person does, and it lands the same way.
+        #
+        # The fake carries the EDITABLE state a real entry has, and must:
+        # choose() matches the `text`-reported child through
+        # `_is_entry_reported_as_text`, which keys on exactly that, rather
+        # than writing into any `text`-roled child it finds. That is the
+        # narrowing the fix brought on this, the common path -- see the next
+        # test for the state it now requires.
+        entry = FakeNode(role="text", state_set=("EDITABLE",))
         combo = FakeNode(role="combo box", children=[FakeNode(role="list"), entry])
         self.atspi.Element(combo).choose("Sweden")
         self.assertEqual(entry.text, "Sweden")
+
+    def test_choose_writes_the_entry_child_where_at_spi_reports_entry(self):
+        # A node whose raw role really is `entry`. No desktop on this fleet
+        # has been measured publishing one -- 2.62.2 reports `text` for Qt
+        # 6.12, GTK 3.24 and GTK 4.24 alike, and the version story that said
+        # otherwise is withdrawn pending measurement (see
+        # `_is_entry_reported_as_text`) -- so this pins the spelling the
+        # matcher accepts directly rather than a drift anyone has seen.
+        #
+        # It still has to work: matched on the raw `text` string alone,
+        # choose() walked straight past such a node and fell through to the
+        # combovalue path, which has nothing to click on Qt.
+        entry = FakeNode(role="entry")
+        combo = FakeNode(role="combo box", children=[FakeNode(role="list"), entry])
+        self.atspi.Element(combo).choose("Sweden")
+        self.assertEqual(entry.text, "Sweden")
+
+    def test_choose_declines_a_text_child_that_is_not_editable(self):
+        # The narrowing, pinned from the other side. Asking the matcher
+        # instead of comparing the raw string also brought the shim's two
+        # state conditions with it, so a `text`-roled child is written to
+        # only when it carries EDITABLE and lacks MULTI_LINE -- which is
+        # exactly the set `Element.role` calls an entry, and is the whole
+        # reason the two can no longer disagree.
+        #
+        # A read-only text display built on the Text interface is the case
+        # that must be declined: single-line and `text`-roled, so the old
+        # compare wrote the option into it, which types into a widget that
+        # is not an entry and silently selects nothing. It falls through to
+        # combovalue now.
+        display = FakeNode(role="text")
+        combo = FakeNode(role="combo box", children=[display])
+        self.atspi.Element(combo).choose("Sweden")
+        self.assertIsNone(display.text)
+        self.assertEqual(combo.combovalue, "Sweden")
+
+    def test_choose_declines_a_multi_line_text_child(self):
+        # The other condition: a QTextEdit reports `text` with MULTI_LINE and
+        # is not an entry however editable it is, so it is not the child a
+        # combo's selection should be written into either.
+        area = FakeNode(role="text", state_set=("EDITABLE", "MULTI_LINE"))
+        combo = FakeNode(role="combo box", children=[area])
+        self.atspi.Element(combo).choose("Sweden")
+        self.assertIsNone(area.text)
+        self.assertEqual(combo.combovalue, "Sweden")
 
     def test_choose_falls_back_to_combovalue_without_a_text_child(self):
         # A non-editable combo has no entry, so dogtail's combovalue -- which
@@ -3467,6 +3544,41 @@ class TestAppCoordsTrustworthy(AtspiTestCase):
                 gui.element_at(150, 150)
 
     @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_one_unmappable_overlay_role_does_not_kill_popup_detection(self):
+        # `_atspi_role_ids` bailed to None the moment ANY requested role had
+        # no Atspi.Role member, and a None from the overlay's Collection
+        # query reads as "no overlay" -- so one unmappable role in
+        # _OVERLAY_ROLES (a build without TOOL_TIP, say) would silently
+        # disable popup detection wholesale, answering the widget behind
+        # every open menu. The roles that do map must still be queried.
+        self.frame.position = (0, 0)
+        self.frame.window_position = (0, -30)
+        combo = FakeNode("100%", "combo box", position=(140, 140), size=(20, 20))
+        combo.parent = self.frame
+        self.frame.children.append(combo)
+        item = FakeNode(
+            "Message Boxes",
+            "menu item",
+            position=(130, 130),
+            size=(80, 60),
+            state_set=("SHOWING",),
+        )
+        item.parent = self.frame
+        self.frame.children.append(item)
+        self.frame.get_interfaces = lambda: [
+            "Accessible",
+            "Action",
+            "Collection",
+            "Component",
+        ]
+        self.frame.get_matches = lambda rule, order, count, traverse: [item]
+        gui = self.backend(SessionType.X11)
+        widened = (*self.atspi._OVERLAY_ROLES, "no such role")
+        with mock.patch.object(self.atspi, "_OVERLAY_ROLES", widened):
+            with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+                self.assertEqual(gui.element_at(150, 150).name, "Message Boxes")
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
     def test_element_at_open_popup_wins_a_second_window_stacked_over_its_owner(self):
         # The PR #87 multi-window case the single-frame tests miss: an open
         # popup is an override-redirect native window the WM does not list,
@@ -4080,10 +4192,6 @@ class TestElementDoubleClick(AtspiTestCase):
         self.assertIn("double_click_element", message)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestRoleSpellings(unittest.TestCase):
     """The table behind the role aliasing, on its own."""
 
@@ -4219,6 +4327,33 @@ class TestCollectionFastPath(AtspiTestCase):
 
         self.assertIsNone(_atspi_role_ids("no such role"))
 
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_a_partial_mapping_skips_what_it_cannot_map(self):
+        # The overlay query's mode: it has no walk to fall back to, so one
+        # unmappable role must cost only that role, never the whole query.
+        from pyguitest.backends.atspi import _atspi_role_ids
+
+        ids = _atspi_role_ids(["menu", "no such role", "tool tip"], partial=True)
+        self.assertIn(_RealAtspi.Role.MENU, ids)
+        self.assertIn(_RealAtspi.Role.TOOL_TIP, ids)
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_a_partial_mapping_with_nothing_mappable_still_declines(self):
+        from pyguitest.backends.atspi import _atspi_role_ids
+
+        self.assertIsNone(_atspi_role_ids(["no such role"], partial=True))
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_one_unmappable_role_still_declines_the_whole_default_mapping(self):
+        # find_elements' fallback is the walk, whose string compare can match
+        # a role this typelib has no enum member for (roles.py passes unknown
+        # roles through on purpose) -- a partial Collection rule would
+        # silently drop that role's matches, so the default mapping stays
+        # all-or-nothing and only the overlay query asks for partial=True.
+        from pyguitest.backends.atspi import _atspi_role_ids
+
+        self.assertIsNone(_atspi_role_ids(["push button", "no such role"]))
+
     def test_falls_back_to_the_walk_without_a_collection_interface(self):
         # Plain FakeNodes have no get_interfaces -> the walk, everywhere
         # (this one must pass in the bare-stdlib CI job too).
@@ -4241,10 +4376,6 @@ class TestCollectionFastPath(AtspiTestCase):
         found = gui.find_elements(role="push button")
         self.assertEqual([e.name for e in found], ["OK"])
         self.assertTrue(root.walked)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestElementValue(unittest.TestCase):
@@ -5466,3 +5597,7 @@ class TestAWriteVerbThatWasRefused(AtspiTestCase):
         element.focus()
         element.set_text("Ada Lovelace")
         element.select()
+
+
+if __name__ == "__main__":
+    unittest.main()

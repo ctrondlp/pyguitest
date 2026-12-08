@@ -850,6 +850,18 @@ class Element:
         (`kAXErrorAttributeUnsupported`) is the ordinary answer for the ordinary
         case, and it is not going to change while the element is alive.
 
+        A *retryable* failure is not remembered, which is the difference
+        `_AX_TRANSIENT` exists to draw: `-25200` and `-25204` describe this
+        attempt rather than the element, and an application busy inside its
+        own handler answers one of them with the attribute still perfectly
+        there. Latched like an unsupported one, a single busy answer left this
+        element's `name`, `role` and `description` empty for as long as the
+        wrapper lived -- a wrapper a script may well hold across the very wait
+        that was giving the application time to finish. So a transient code
+        returns the default *without* caching, and only an answer about the
+        element itself -- `-25205`, `-25212`, `-25202`, or the string a
+        refusing binding produces -- is worth remembering.
+
         Keyed by `str(attribute)` rather than by the attribute itself, which matters
         because the key is what the cache is worth: a binding that handed back a fresh
         object for every `kAXRoleAttribute` would miss on every read and quietly turn
@@ -863,6 +875,8 @@ class Element:
         if key in self._attributes:
             return self._attributes[key]
         err, value = self._backend._copy(self.node, attribute)
+        if err in _AX_TRANSIENT:
+            return default
         if err or value is None:
             self._unsupported.add(key)
             return default
@@ -1007,10 +1021,22 @@ class Element:
         `enabled` shows and `uia.Element.visible` gives for the same reason: a
         caller about to act on the element is better served by the optimistic
         answer than by a false "it is hidden".
+
+        Which is why the geometry half asks `_frame_read` rather than
+        `_frame`: "publishes no rectangle" and "the rectangle could not be
+        read just now" are one answer to `_frame` and two different things
+        here. A transient failure (`_AX_TRANSIENT` -- an application busy
+        inside its own handler) used to report a perfectly visible button
+        hidden, which `base.Element.visible` promises this backend will not
+        do and which a `visible=True` search then filtered the element out
+        of. Only a rectangle the element genuinely does not publish still
+        answers False. The hidden attribute above is lenient the same way
+        already: `_state` answers its default for a read that failed.
         """
         if bool(self._state(self._ax.kAXHiddenAttribute, False)):
             return False
-        if self._backend._frame(self.node) is None:
+        frame, undecidable = self._backend._frame_read(self.node)
+        if frame is None and not undecidable:
             return False
         showing = self._backend._window_showing(self.node)
         return True if showing is None else showing
@@ -1201,10 +1227,19 @@ class Element:
         ]
 
     def _raw_actions(self):
-        """AX's own action names, memoized -- they cannot change while alive."""
+        """AX's own action names, memoized -- they cannot change while alive.
+
+        Memoized only once they have actually been *read*: `_action_names`
+        answers None for a retryable failure (`_AX_TRANSIENT`), and caching
+        that as "this element offers nothing" is the same mistake `_read`
+        makes with a busy attribute read, with more to lose -- `click` chooses
+        its route from this list, so a memoized `[]` takes the AXPress route
+        away from a button that has one and leaves `click` refusing as though
+        the element were not actionable at all.
+        """
         if self._actions is None:
             self._actions = self._backend._action_names(self.node)
-        return self._actions
+        return [] if self._actions is None else self._actions
 
     @property
     def pid(self):
@@ -1773,12 +1808,21 @@ class _Desktop:
         """True: this element is the backend, which holds the reference."""
         return True
 
-    def click(self):
-        """Refuse: there is no such action on a desktop."""
+    def click(self, via=None):
+        """Refuse: there is no such action on a desktop.
+
+        `via` is accepted and ignored, because the refusal is the same
+        whichever route was asked for and the protocol declares the
+        parameter: `Element.click(via=...)` is a call a caller is entitled to
+        make, and omitting it here raised `TypeError` instead -- which the
+        `except CapabilityUnsupported` a caller uses to fall back cannot
+        catch. The route cannot change the answer: there is nothing behind
+        this element to click by either of them.
+        """
         raise self._refuse("be clicked")
 
-    def double_click(self):
-        """Refuse: there is no such action on a desktop."""
+    def double_click(self, via=None):
+        """Refuse: there is no such action on a desktop. See `click` for `via`."""
         raise self._refuse("be double-clicked")
 
     def focus(self):
@@ -2204,25 +2248,49 @@ class MacosBackend(GUIBackend):
                 return entry
         return None
 
-    def _pids(self, everything=False):
-        """Every process with a window, in the list's order, deduplicated.
+    def _pids(self):
+        """Every process with a window, front-most first, deduplicated.
 
-        `everything=True` for `_applications`, which asks "which processes
-        have an AX tree to search" rather than "what can be seen":
-        answering it from the on-screen list would leave an application
-        whose windows are all closed or minimized unsearchable, which is
-        not a Mac's behaviour.
+        `_applications`' question -- "which processes have an AX tree to
+        search" rather than "what can be seen" -- and its only caller.
+        Answering it from the on-screen list alone would leave an
+        application whose windows are all closed or minimized unsearchable,
+        which is not a Mac's behaviour, so both enumerations are read.
 
-        The on-screen form is the default and is deliberately *not* what
-        `_titles` uses: the title map reads the pids out of the very
-        snapshot it will be joined against, so that the applications read
-        and the rectangles counted cannot come from two different listings.
+        **Both lists, in that order, rather than the all-windows list
+        alone.** The order here is load-bearing -- `_Desktop.children`
+        promises front-most first and `find_elements` walks breadth first
+        *so that* a front-most application's shallow elements beat a
+        background one's deep ones -- and the all-windows enumeration is
+        precisely the one `_onscreen` measured as not front to back:
+        Terminal's window sat behind four TextEdit windows there while the
+        desktop showed it in front. Read from it alone, the tie-break ran
+        backwards. So the on-screen list goes first, which is the list whose
+        ordering is trustworthy, and the all-windows list then contributes
+        only the processes it adds -- the minimized and closed-window
+        applications that are the whole reason for asking it. The dedup is
+        what makes that a union rather than a concatenation, and it is why
+        TextEdit's four windows are one application either way.
+
+        An `everything=False` flag selecting the on-screen list alone used
+        to sit here and was never passed by anything -- the one caller has
+        always wanted both -- so the branch is gone rather than left as an
+        unreachable second behaviour. `_titles` is the method that *does*
+        read on-screen pids, and deliberately not through this one: the
+        title map reads them out of the very snapshot it will be joined
+        against, so the applications read and the rectangles counted cannot
+        come from two different listings.
+
+        Cost: the cheap cached enumeration as well as the expensive one.
+        `_onscreen` is the list in hand on almost every path through this
+        backend, so in practice that is a cache read.
         """
         seen = []
-        for entry in self._all() if everything else self._onscreen():
-            pid = entry.get("kCGWindowOwnerPID")
-            if pid is not None and pid not in seen:
-                seen.append(pid)
+        for entries in (self._onscreen(), self._all()):
+            for entry in entries:
+                pid = entry.get("kCGWindowOwnerPID")
+                if pid is not None and pid not in seen:
+                    seen.append(pid)
         return seen
 
     @staticmethod
@@ -2492,10 +2560,7 @@ class MacosBackend(GUIBackend):
         entries = [entry for entry in self._onscreen() if self._visible_entry(entry)]
         for entry in entries:
             frame = self._bounds(entry)
-            if frame is None:
-                continue
-            left, top, width, height = frame
-            if left <= x < left + width and top <= y < top + height:
+            if frame is not None and _contains(frame, x, y):
                 # The same snapshot for the title map, as `windows` does.
                 return self._window_from(entry, self._titles(entries))
         return None
@@ -3053,9 +3118,14 @@ class MacosBackend(GUIBackend):
 
         Mirrors `atspi._build_predicate` and `UiaBackend._build_predicate`, defaults
         included: an element that will not answer `kAXEnabledAttribute` counts as
-        enabled, and one that publishes no geometry counts as showing, because a
-        caller about to act on the element is better served by trying than by a
-        silent "it is not there". The role is compared against every AX role this
+        enabled, and one whose geometry could not be *read* counts as showing,
+        because a caller about to act on the element is better served by trying
+        than by a silent "it is not there". An element that publishes no
+        rectangle at all is a different answer and counts as not showing -- see
+        `Element.visible`, which names the rectangle as one of the three signals
+        a Mac offers and `_frame_read` for the split between the two. (This
+        paragraph used to claim no geometry counted as showing, which was never
+        what either of them did.) The role is compared against every AX role this
         package reports for it *and* every spelling of the role asked for, which is
         what keeps `roles.py`'s alias table working here.
         """
@@ -3141,55 +3211,152 @@ class MacosBackend(GUIBackend):
         needs it on pure Wayland) and ignored here: the Accessibility API
         hit-tests in real screen coordinates, so no process scope is needed.
 
-        Hit-tested within the front-most window when there is one, because the
-        system-wide `AXUIElementCopyElementAtPosition` carries no stacking order
-        and answers with a window stacked *underneath* the front-most one --
-        measured live, recording a click over the front window named a widget in
-        the window behind it. Menus, the Dock and surfaces that are not layer-0
-        windows fall through to the system-wide hit test.
+        Hit-tested against the surfaces *covering* the point, front to back,
+        because the system-wide `AXUIElementCopyElementAtPosition` carries no
+        stacking order and answers with a window stacked *underneath* the
+        front-most one -- measured live, recording a click over the front
+        window named a widget in the window behind it.
+
+        **Every layer, not layer-0/8 windows alone.** `window_at` filters the
+        window server's list down to the layers a caller can act on
+        (`_visible_entry`), which is right for a method answering with a
+        `Window` and wrong for deciding whose tree holds a point: an open menu
+        sits at layer 101 and the Dock at 20, so a point over a menu that also
+        falls inside some other process's visible layer-0 window used to be
+        resolved to *that* window -- and its application then answered with
+        its own occluded widget, which is a menu item's worth of misdirection.
+        This is the same shape as the X11 popup bug fixed in 0.33.0, where a
+        popup nested under its own menu item hid behind the frame it
+        overlapped. So the candidates come off `_onscreen()` unfiltered, which
+        is the list this module already relies on for ordering: it is front to
+        back, and the caveat `_onscreen` records about an unreliable order is
+        about the *all-windows* enumeration, not this one.
+
+        **A surface with nothing of its own at the point is walked past
+        rather than committed to**, which is what keeps that widening safe:
+        measured, the Dock's entry is on screen at layer 20 and the Dock
+        answers `kAXWindowsAttribute` with *zero* AX windows (see the module
+        docstring), so a full-screen Dock entry can cover a point its owner
+        has no element at. Treated as "the surface at the point" that would
+        make this method answer None there -- and across the whole desktop
+        for a Dock entry the size of one. Asked and then stepped past, it
+        costs one AX round trip and changes no answer. The same goes for the
+        Window Server's own menu-bar strips, which answer `-25204` for
+        everything.
+
+        Where such a surface *does* own an element at the point -- the Dock
+        over its own icons, say -- it answers, and that is right rather than
+        a leak: it is the thing in front at that point, which is the whole
+        question this walk asks.
+
+        The walk stops at the first layer-0/8 window it reaches, because that
+        window is what a caller could act on and what the old behavior was
+        built from: from there on the rules below are the ones that have
+        always applied.
+
+        **Measured over a real open menu**, on macOS 26.7: Finder placed at
+        (900, 450, 900, 630) with Calendar at (80, 40, 700, 600) and
+        Finder's File menu opened so the dropdown fell over *Calendar's*
+        window alone -- the cross-process case this exists for.
+        `window_at(237, 48)` answers `('Calendar', 422)`, which is exactly
+        the wrong application and was the old code's input; `element_at` at
+        the same point now answers `('menu item', 'New Finder Window')` out
+        of Finder, where restoring the old body verbatim answered
+        Calendar's own covered widgets (`radio group 'Calendars'`, then
+        `radio button 'Inbox'`). The Dock guard is measured too, not
+        reasoned: its entry really is `layer=20` at `(0, 0, 1920, 1080)`,
+        and disabling the guard alone made this method answer None for
+        every ordinary window point on the desktop while `windows()` stayed
+        correct. The X11 twin was measured in 0.33.0.
 
         **The scope is the owning application's element, not the window's.**
         `AXUIElementCopyElementAtPosition` does not accept a window: measured
         on macOS 26.7 against a real Calendar window, a window-scoped call
         answers `kAXErrorIllegalArgument` (-25201) and no element for a point
         in the middle of that very window, while the same point asked of
-        `AXUIElementCreateApplication(pid)` answers correctly. So the window
+        `AXUIElementCreateApplication(pid)` answers correctly. So the surface
         is used to decide *whose* tree to ask, and the application element is
         what gets asked.
 
-        An application that *declines* the point does not fall through. Only
-        a window this backend could not reach an application element for does
-        -- no pid on the window -- which is where the menus and the Dock above
-        arrive. Once the owning application has been asked and has said
-        "nothing of mine is there", the system-wide call can only answer with
-        something *underneath* that window, which is the very mistake this
-        method exists to avoid; the honest answer at that point is None.
+        An application that *declines* the point does not fall through, once
+        the point is that application's *window*. Three things do: a window
+        this backend could not reach an application element for -- no pid on
+        it -- a point no on-screen entry covers at all, and a window server
+        that would not enumerate, since the system-wide call needs no window
+        list and losing one costs the stacking order rather than the answer.
+        Once the owning application has been asked and has said "nothing of
+        mine is there", the system-wide call can only answer with something
+        *underneath* that window, which is the very mistake this method
+        exists to avoid; the honest answer at that point is None.
 
         None where AX declines, which it does for a point inside no window's
         own tree.
         """
         self.require(Capability.ELEMENT_GEOMETRY)
         try:
-            window = self.window_at(x, y)
-        except Exception:  # noqa: BLE001 - WINDOW_AT_POINT can be missing
-            window = None
-        if window is not None and window.pid is not None:
-            application = self._ax.AXUIElementCreateApplication(window.pid)
-            err, element = self._ax.AXUIElementCopyElementAtPosition(
-                application, int(x), int(y), None
-            )
-            if not err and element is not None:
-                return Element(element, self)
-            # Asked the application that owns the front-most window at this
-            # point, and it declined. See the docstring: anything the
-            # system-wide call could add here is behind that window.
-            return None
+            covering = list(self._covering(x, y))
+        except Exception:  # noqa: BLE001 - the window list is not the only route
+            # The hedge the pre-rewrite version had around its `window_at`
+            # call, kept: the system-wide hit test below needs no window list
+            # at all, so a window server that will not enumerate costs the
+            # stacking order rather than the answer. Materialized here rather
+            # than iterated lazily so the enumeration's own failure cannot
+            # surface from the middle of the walk, half the surfaces asked.
+            covering = []
+        for entry in covering:
+            owner = entry.get("kCGWindowOwnerPID")
+            if owner is not None:
+                application = self._ax.AXUIElementCreateApplication(owner)
+                err, element = self._ax.AXUIElementCopyElementAtPosition(
+                    application, int(x), int(y), None
+                )
+                if not err and element is not None:
+                    return Element(element, self)
+                if self._window_like(entry):
+                    # The window at the point, and its own application says
+                    # nothing of its is there. See the docstring: anything
+                    # the system-wide call could add is behind this window.
+                    return None
+                # A surface stacked above the windows with no element of its
+                # own here -- the Dock, a menu-bar strip. Keep looking under
+                # it rather than answering None for the whole desktop.
+                continue
+            if self._window_like(entry):
+                # A window with no owning process: nothing to ask, so the
+                # system-wide call is the only answer available.
+                break
+            # An unowned surface above the windows says nothing either way
+            # about what is under it.
         err, element = self._ax.AXUIElementCopyElementAtPosition(
             self._ax.AXUIElementCreateSystemWide(), int(x), int(y), None
         )
         if err or element is None:
             return None
         return Element(element, self)
+
+    def _covering(self, x, y):
+        """The on-screen entries containing a point, front-most first.
+
+        `window_at`'s geometry for `element_at`'s question, and deliberately
+        *unfiltered by layer*: the thing covering a point is as likely to be a
+        menu (layer 101) or the Dock (20) as a window, and the question here
+        is only whose AX tree might hold the point. `_visible_entry`'s layer
+        pair is what keeps those surfaces out of `windows()` -- a caller
+        cannot move or close a menu -- and it is exactly what has to come off
+        for a hit test. `element_at` applies the pair itself, to the one entry
+        it matters for.
+
+        Front to back, which is this list's own order and not the
+        all-windows list's: `_onscreen` has that measurement. On screen is
+        still required -- this is the on-screen enumeration, so the field is
+        there to be read, and an entry carrying it false covers nothing.
+        """
+        for entry in self._onscreen():
+            if not bool(entry.get("kCGWindowIsOnscreen")):
+                continue
+            frame = self._bounds(entry)
+            if frame is not None and _contains(frame, x, y):
+                yield entry
 
     def _applications(self):
         """The applications the tree is searched through, as `Element`s.
@@ -3202,6 +3369,13 @@ class MacosBackend(GUIBackend):
           windows are all closed or minimized is searched too. Measured from an SSH
           login: 46 processes reported and exactly four were regular -- Finder,
           Terminal, TextEdit and the Command Line Tools installer.
+
+        Ordered by the first of those and only then by the rest, because
+        `_Desktop.children` promises front-most first and the breadth-first
+        search depends on it: `_pids` has the measurement that forced the
+        on-screen list to lead, and `NSWorkspace`'s pids -- which carry no
+        stacking order at all -- are appended after it here for the same
+        reason.
 
         A Save panel is neither: it is a separate XPC process with
         `activationPolicy` 2, and it is included by the first source anyway, which is
@@ -3219,7 +3393,7 @@ class MacosBackend(GUIBackend):
         live machine, so a desktop with twenty processes pays about 35 ms to build a
         search's root.
         """
-        pids = list(self._pids(everything=True))
+        pids = list(self._pids())
         for pid in self._regular_app_pids():
             if pid not in pids:
                 pids.append(pid)
@@ -3267,8 +3441,14 @@ class MacosBackend(GUIBackend):
         """
         appkit = _import("AppKit")
         if appkit is not None:
-            bridge = appkit.NSRunningApplication
+            # getattr-guarded, and the symbol read is inside the try with the
+            # call: an AppKit that imports but publishes no
+            # `NSRunningApplication` would otherwise raise `AttributeError`
+            # straight out of a public method, where this one has a second
+            # route to fall back to. Same hedge `_regular_app_pids` gets from
+            # `_import` and `winapp` gives `CoInitialize`.
             try:
+                bridge = appkit.NSRunningApplication
                 running = bridge.runningApplicationWithProcessIdentifier_(pid)
             except Exception:  # noqa: BLE001 - no such application, or no bridge
                 running = None
@@ -3292,11 +3472,20 @@ class MacosBackend(GUIBackend):
         attribute route is an `AttributeError` on every element rather than an error
         code -- the one place this module's accessor shape differs from the AX API
         documentation's.
+
+        `None` rather than `[]` for a *retryable* failure, so `_raw_actions`
+        can tell "this element offers no action" from "this process would not
+        answer just now" and memoize only the first -- the same split
+        `_AX_TRANSIENT` draws for an attribute read. An exception from the
+        binding stays `[]`: `_copy` treats a binding that would not marshal
+        its arguments as an answer about the call, and no retry changes it.
         """
         try:
             err, names = self._ax.AXUIElementCopyActionNames(node, None)
         except Exception:  # noqa: BLE001 - an element that will not answer
             return []
+        if err in _AX_TRANSIENT:
+            return None
         return [] if err or not names else list(names)
 
     def _copy(self, node, attribute):
@@ -3327,48 +3516,77 @@ class MacosBackend(GUIBackend):
 
     def _frame(self, node):
         """One element's `(x, y, width, height)` in screen points, or None."""
-        point = self._point(node)
-        size = self._size(node)
+        return self._frame_read(node)[0]
+
+    def _frame_read(self, node):
+        """`(frame, undecidable)` for one element's rectangle.
+
+        Two answers behind "no rectangle", because they are not the same news
+        -- the split `_ax_window_match` draws for a window list and
+        `Element._read` for an attribute, drawn here for geometry.
+        `undecidable` is the retryable one: `kAXPositionAttribute` or
+        `kAXSizeAttribute` answered a code `_AX_TRANSIENT` names, which says
+        nothing at all about whether the element has a rectangle. `(None,
+        False)` is the other, and it is a real signal about an element that
+        occupies no screen space.
+
+        `Element.visible` is why the pair exists: it reads a rectangle as one
+        of the three things a Mac lets visibility be inferred from, and
+        `base.Element.visible` promises that what cannot be decided answers
+        True rather than "hidden". `_frame` keeps its own contract -- the
+        rectangle or None -- because `extents` and the window join want
+        exactly that and have nothing to do with the distinction.
+        """
+        point, point_undecidable = self._point(node)
+        size, size_undecidable = self._size(node)
         if point is None or size is None:
-            return None
+            return (None, point_undecidable or size_undecidable)
         return (
-            int(round(point[0])),
-            int(round(point[1])),
-            int(round(size[0])),
-            int(round(size[1])),
+            (
+                int(round(point[0])),
+                int(round(point[1])),
+                int(round(size[0])),
+                int(round(size[1])),
+            ),
+            False,
         )
 
     def _point(self, node):
-        """The element's position, or None where it publishes none.
+        """`(position, undecidable)` for one element, position None where none.
 
         `kAXPositionAttribute` holds an `AXValue`, which is opaque until
         `AXValueGetValue` is handed the type it contains: `kAXValueCGPointType` here,
         `kAXValueCGSizeType` in `_size`. Measured: a mismatched type raises rather
         than answering, which is why both are wrapped rather than trusted.
+
+        The second half of the pair says whether the *read* failed in a way
+        worth retrying -- see `_frame_read`, the only caller. A value that
+        will not unwrap is not one of those: its type is the element's own
+        business and no retry changes it.
         """
         err, value = self._copy(node, self._ax.kAXPositionAttribute)
         if err or value is None:
-            return None
+            return (None, err in _AX_TRANSIENT)
         try:
             ok, point = self._ax.AXValueGetValue(
                 value, self._ax.kAXValueCGPointType, None
             )
         except Exception:  # noqa: BLE001 - a value that will not unwrap
-            return None
-        return (point.x, point.y) if ok else None
+            return (None, False)
+        return ((point.x, point.y) if ok else None, False)
 
     def _size(self, node):
-        """The element's size, or None where it publishes none. See `_point`."""
+        """`(size, undecidable)` for one element, size None where none. See `_point`."""
         err, value = self._copy(node, self._ax.kAXSizeAttribute)
         if err or value is None:
-            return None
+            return (None, err in _AX_TRANSIENT)
         try:
             ok, size = self._ax.AXValueGetValue(
                 value, self._ax.kAXValueCGSizeType, None
             )
         except Exception:  # noqa: BLE001 - a value that will not unwrap
-            return None
-        return (size.width, size.height) if ok else None
+            return (None, False)
+        return ((size.width, size.height) if ok else None, False)
 
     def _set(self, node, attribute, value):
         """`AXUIElementSetAttributeValue`, returning its AXError rather than raising.
@@ -3785,6 +4003,19 @@ class MacosBackend(GUIBackend):
                 self._forget_windows()
         finally:
             self._forget_windows()
+
+
+def _contains(frame, x, y) -> bool:
+    """Whether `(x, y)` falls inside an `(x, y, width, height)` rectangle.
+
+    Half-open on the far edges, the way every hit test in this package is: a
+    window at x = 100 with width 50 owns 100 to 149, and 150 belongs to
+    whatever is next to it. One helper because `window_at` and `_covering` ask
+    the same question of the same kind of rectangle, and an inclusive answer in
+    one of them would make a point on a seam belong to two surfaces at once.
+    """
+    left, top, width, height = frame
+    return left <= x < left + width and top <= y < top + height
 
 
 def _close(first, second, tolerance: int = 2) -> bool:

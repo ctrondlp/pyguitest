@@ -18,13 +18,16 @@ compositor that could not answer.
 
 **Why a tool rather than D-Bus.** `org.kde.KWin.supportInformation()` does
 report outputs, and needs no tool, but it answers in prose meant for bug
-reports and gives *logical* geometry (`Geometry: 0,0,640x400` at scale 2),
-so the physical pixels `Screen` is defined in would have to be
-reconstructed by multiplying back up. `kscreen-doctor --json` answers
-structured JSON carrying both the mode size and the scale, which is exactly
-the pair wanted, and it ships with plasma-workspace rather than being a
-third-party add-on. Measured at scale 1 and scale 2 on the same output:
-`size` is the mode size (1280x800) at both, and `scale` is 1 then 2.
+reports -- `Geometry: 0,0,640x400` at scale 2 -- and it reports no scale
+factor beside it, so the number `Screen.scale` carries could not be
+answered at all. `kscreen-doctor --json` answers structured JSON carrying
+both the mode size and the scale, which is exactly the pair wanted: the
+logical size `screens()` reports follows from the two (see `screens`), and
+the factor itself is reported rather than divided away. It ships with
+plasma-workspace rather than being a third-party add-on. Measured at scale
+1 and scale 2 on the same output: `size` is the mode size (1280x800) at
+both, and `scale` is 1 then 2 -- which is why the size here is derived and
+not read straight off.
 
 **What `scale` means here.** KWin's own scale factor, which is what GNOME's
 member already reports (Mutter's logical layout factor) rather than the
@@ -58,6 +61,33 @@ compositor call can. Short, because this is one read of a handful of
 outputs, and a caller asking for screens is usually in the middle of
 something.
 """
+
+
+def _logical(size: int, scale: float) -> int:
+    """`size` in logical units: a physical pixel count over the scale.
+
+    The same conversion `windows._logical` makes for Hyprland, and for the
+    same reason -- see `KScreenBackend.screens`. Rounded rather than
+    truncated, since a fractional scale rarely divides exactly and `int()`
+    on a value a hair under the integer loses a pixel off the edge a
+    caller is aiming at. KWin rounds in both orientations, measured; the
+    ceiling `kscreen-doctor -o` prints is the tool's own display and not
+    the space windows are laid out in.
+
+    A scale of zero, None, or anything that is not a number is a
+    compositor saying nothing rather than a 1:1 output, so the size is
+    passed through instead of being divided by a guess. The same answer
+    `windows._logical` gives, down to the non-numeric case: these two are
+    read side by side and a reader should not have to check which of them
+    is the forgiving one.
+    """
+    try:
+        factor = float(scale)
+    except (TypeError, ValueError):
+        return int(size)
+    if factor <= 0:
+        return int(size)
+    return round(size / factor)
 
 
 def available() -> bool:
@@ -105,11 +135,47 @@ class KScreenBackend(GUIBackend):
         return completed.stdout
 
     def screens(self):
-        """Every enabled output, with its mode size and KWin's scale factor.
+        """Every enabled output, with its logical size and KWin's scale.
 
         Disabled and disconnected outputs are left out: `screens()` is "every
         output" in the sense of every one the desktop is using, and KScreen
         lists eight `Virtual-*` connectors on a VM of which one is live.
+
+        The size is divided by the scale and otherwise read straight off,
+        and both halves of that are measured rather than reasoned:
+
+        - **Scale.** `size` is in physical pixels while KWin's own geometry
+          is logical, so a 1280x800 panel at 150% occupies 853x533 of the
+          layout. Reported as the mode, `screens()[0].width` was the
+          physical count on exactly the sessions where the difference
+          matters -- the scaled ones this backend was added for -- against
+          `base.Screen`'s promise that these numbers share `geometry()`'s
+          unit. Measured live on KWin 6.6.4 at 150%: Qt reported its own
+          fullscreen widget as 853x533 at a device-pixel ratio of 1.5, and
+          kdotool put that window at (0, 0, 853, 533). `scale` still
+          carries the factor, so the mode multiplies back.
+        - **Rotation is already applied, so nothing is swapped here.**
+          `size` is NOT the unrotated panel mode: KScreen reports
+          `modes[currentModeId].size` unrotated and the top-level `size`
+          with the rotation taken into account. Measured on KWin 6.6.4,
+          output turned `left` at 150%: top-level `size` 800x1280 and mode
+          size 1280x800, with KWin laying the desktop out as 533x853 --
+          that `size` over the scale, rounded, in both orientations.
+          (`kscreen-doctor -o` prints a ceiled 534x854 and is the only
+          thing that does; KWin itself never ceils, which is why the size
+          here follows the layout rather than the tool's own display.) So
+          reading `size` as the mode and swapping the axes reported a
+          portrait display as landscape, which is what a 0.35.0 development
+          build did until this was measured. This is the opposite of
+          `displayconfig.logical_monitors`, which does swap, because Mutter
+          publishes the unrotated mode and its transform separately; the
+          two APIs differ and the code has to follow each.
+
+        So the `rotation` field is read by nothing here, deliberately: it
+        names a turn that has already been applied to the number this
+        reports, and the only use left for it would be telling a quarter
+        turn from a half one, which nothing needs. The helpers that decoded
+        it went with the swap they existed for.
         """
         self.require(Capability.SCREEN_INFO)
         try:
@@ -131,8 +197,8 @@ class KScreenBackend(GUIBackend):
             found.append(
                 Screen(
                     index=len(found),
-                    width=width,
-                    height=height,
+                    width=_logical(width, scale),
+                    height=_logical(height, scale),
                     scale=scale,
                     name=str(output.get("name") or ""),
                 )

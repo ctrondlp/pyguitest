@@ -99,6 +99,28 @@ class FakeConnection:
             callback(None, None, None, None, None, params, None)
 
 
+class FakeSource:
+    """A GLib timeout source, from `set_callback` to `destroy`."""
+
+    def __init__(self, driver, interval):
+        self._driver = driver
+        self.interval = interval
+        self.callback = None
+        self.context = None
+        self.destroyed = False
+
+    def set_callback(self, callback):
+        self.callback = callback
+
+    def attach(self, context):
+        self.context = context
+        self._driver.attach(self)
+
+    def destroy(self):
+        self.destroyed = True
+        self._driver.destroy(self)
+
+
 class FakeLoopDriver:
     """What FakeMainLoop.run() actually does, scripted by each test.
 
@@ -108,19 +130,46 @@ class FakeLoopDriver:
     before calling into window_events()/wait_for_window(). A run() with
     nothing scripted and no pending timeout raises rather than hanging --
     the fake equivalent of what would otherwise be an indefinite block.
+
+    Two contexts are modelled rather than mocked away, because which one
+    the loop runs on decides whether anything is dispatched at all: Gio
+    delivers a signal on whatever context was thread-default when
+    `signal_subscribe` was called, so a loop (or a deadline) on the global
+    default one sees nothing where a caller has pushed its own -- and this
+    package pushes one around every asynchronous AT-SPI action. `contexts`
+    records every context a loop or a source was put on, so a test can say
+    which. `pushed=False` is the ordinary case, nothing pushed, where
+    `get_thread_default` answers None.
     """
 
-    def __init__(self, connection):
+    def __init__(self, connection, pushed=True):
         self.connection = connection
         self.scripted = []
+        self.thread_default = types.SimpleNamespace(name="pushed") if pushed else None
+        self.global_default = types.SimpleNamespace(name="global")
+        self.contexts = []
+        self.sources = []
         self._timeout_callback = None
 
-    def timeout_add(self, _milliseconds, callback):
-        self._timeout_callback = callback
-        return 1
+    def main_loop(self, context, _running=False):
+        """GLib.MainLoop.new, which takes the context to run on."""
+        self.contexts.append(context)
+        return FakeMainLoop(self)
 
-    def source_remove(self, _source_id):
-        self._timeout_callback = None
+    def timeout_source_new(self, milliseconds):
+        """GLib.timeout_source_new: a source nothing fires until attached."""
+        self.sources.append(FakeSource(self, milliseconds))
+        return self.sources[-1]
+
+    def attach(self, source):
+        """Where a source becomes the thing a blocked run() waits on."""
+        self.contexts.append(source.context)
+        self._timeout_callback = source.callback
+
+    def destroy(self, source):
+        """A destroyed source can no longer wake anything."""
+        if source.callback is self._timeout_callback:
+            self._timeout_callback = None
 
     def pump(self):
         if self.scripted:
@@ -337,9 +386,17 @@ def install_fake_gi(driver=None, display=None):
     GLib = types.ModuleType("gi.repository.GLib")
     GLib.Variant = FakeVariant
     if driver is not None:
-        GLib.MainLoop = lambda: FakeMainLoop(driver)
-        GLib.timeout_add = driver.timeout_add
-        GLib.source_remove = driver.source_remove
+        # The context-taking spellings only: a loop or a timeout put on the
+        # global default context dispatches nothing where a caller has
+        # pushed its own, so the plain `GLib.MainLoop()`/`timeout_add` pair
+        # is deliberately absent from this fake rather than aliased to
+        # something that works.
+        GLib.MainLoop = types.SimpleNamespace(new=driver.main_loop)
+        GLib.MainContext = types.SimpleNamespace(
+            get_thread_default=lambda: driver.thread_default,
+            default=lambda: driver.global_default,
+        )
+        GLib.timeout_source_new = driver.timeout_source_new
 
     repository.Gio = Gio
     repository.GLib = GLib
@@ -1010,10 +1067,83 @@ class TestWindowEvents(GnomeShellTestCase):
             with self.assertRaises(CapabilityUnsupported):
                 list(gui.window_events(timeout=0.001))
 
-    def test_wait_for_window_returns_an_existing_match_without_subscribing(self):
+    def test_wait_for_window_returns_an_existing_match_and_drops_the_watch(self):
+        # Updated with the subscribe-then-scan fix: there *is* a
+        # subscription now, established before the scan so a window opening
+        # between the two is in one answer or the other -- and dropped
+        # again on the early return, which is what leaves nothing behind.
         found = self.gui.wait_for_window("Edit")
         self.assertEqual(found.title, "Editor")
         self.assertEqual(self.connection.subscriptions, {})
+        self.assertEqual(len(self.connection.unsubscribed), 1)
+
+    def test_wait_for_window_subscribes_before_it_scans(self):
+        # The gap: the scan came first and the subscription second, so a
+        # window that opened in between was in neither -- not in the list
+        # already read, and not in a subscription that did not yet exist --
+        # and the call then waited out its whole timeout for a signal that
+        # had been and gone.
+        order = []
+        subscribe = self.connection.signal_subscribe
+        call_sync = self.proxy.call_sync
+
+        def watch(*args, **kwargs):
+            order.append("subscribe")
+            return subscribe(*args, **kwargs)
+
+        def call(method, *args, **kwargs):
+            if method == "ListWindows":
+                order.append("ListWindows")
+            return call_sync(method, *args, **kwargs)
+
+        self.connection.signal_subscribe = watch
+        self.proxy.call_sync = call
+        self.gui.wait_for_window("Nope", timeout=0.001)
+        self.assertEqual(order[:2], ["subscribe", "ListWindows"])
+
+    def test_the_public_call_subscribes_nothing_until_it_is_iterated(self):
+        # The policy the public `window_events` keeps on every backend: a
+        # generator function, so an iterator a caller takes and never reads
+        # from holds no D-Bus match at all -- nothing to leak, and nothing
+        # to release. `wait_for_window` is the only caller that needs the
+        # match up front, and it uses the private pair.
+        events = self.gui.window_events(timeout=1)
+        events.close()
+        self.assertEqual(self.connection.subscriptions, {})
+        self.assertEqual(self.connection.unsubscribed, [])
+
+    def test_a_started_generator_that_is_abandoned_unsubscribes(self):
+        # Once it *has* been started the match exists, and closing or
+        # dropping the iterator has to drop it. The stream is primed one
+        # step before it is handed over, which is what arms its `finally`.
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        events = self.gui.window_events(timeout=1)
+        next(events)
+        self.assertEqual(len(self.connection.subscriptions), 1)
+        events.close()
+        self.assertEqual(self.connection.subscriptions, {})
+        self.assertEqual(len(self.connection.unsubscribed), 1)
+
+    def test_the_loop_and_its_deadline_run_on_the_context_signals_arrive_on(self):
+        # Gio dispatches a subscribed signal on whatever context was
+        # thread-default when signal_subscribe was called. The loop ran on
+        # the *global default* one and the deadline was added to it too, so
+        # under a pushed context -- this package pushes one around every
+        # asynchronous AT-SPI action -- nothing dispatched the signals at
+        # all: a bounded wait returned no events and an unbounded one never
+        # returned. Same fix KWinEventsBackend.window_events already has.
+        self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+        self.assertTrue(self.driver.contexts)
+        for context in self.driver.contexts:
+            self.assertIs(context, self.driver.thread_default)
+
+    def test_the_deadline_source_is_destroyed_once_the_wait_is_over(self):
+        self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+        self.assertTrue(self.driver.sources)
+        for source in self.driver.sources:
+            self.assertTrue(
+                source.destroyed, "the deadline outlived the wait it was bounding"
+            )
 
     def test_wait_for_window_takes_the_last_of_several_same_titled_windows(self):
         # Session.find_window is find_windows(...)[-1] over this same
@@ -1040,6 +1170,38 @@ class TestWindowEvents(GnomeShellTestCase):
 
     def test_wait_for_window_times_out_to_none(self):
         self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+
+
+class TestWindowEventsWithNoContextPushed(unittest.TestCase):
+    """The ordinary case: nothing has pushed a thread-default context.
+
+    `get_thread_default` answers None there, and Gio delivers on the
+    global default one -- which is then what the loop and its deadline
+    have to use. The pushed case is TestWindowEvents' own subject.
+    """
+
+    def setUp(self):
+        self.connection = FakeConnection()
+        self.driver = FakeLoopDriver(self.connection, pushed=False)
+        patcher = install_fake_gi(driver=self.driver)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from pyguitest.backends import gnomeshell
+
+        self.gui = gnomeshell.GnomeShellBackend(
+            proxy=FakeProxy(connection=self.connection)
+        )
+
+    def test_the_global_default_context_is_used(self):
+        self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+        self.assertTrue(self.driver.contexts)
+        for context in self.driver.contexts:
+            self.assertIs(context, self.driver.global_default)
+
+    def test_events_still_arrive(self):
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        found = self.gui.wait_for_window("Term", timeout=1)
+        self.assertEqual(found.title, "Terminal")
 
 
 if __name__ == "__main__":

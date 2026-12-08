@@ -331,6 +331,13 @@ Explorer-style tree node showing some but not all of its children -- read as
 expanded here, the same way a real user would describe it; LeafNode is a
 node with nothing to expand, which is what `expandable` refuses on."""
 
+UIA_E_ELEMENTNOTAVAILABLE = -2147220991
+"""`0x80040201` as the signed value a `COMError`'s `hresult` carries.
+
+UIA's "the element this call was about no longer exists" -- the one COM
+failure whose identity matters here, because it is an answer about the
+element rather than about the call. See `_element_gone`."""
+
 _PATTERN_INTERFACES = {
     "invoke": (UIA_InvokePatternId, "IUIAutomationInvokePattern"),
     "value": (UIA_ValuePatternId, "IUIAutomationValuePattern"),
@@ -627,7 +634,28 @@ def _current(obj, name, default=None):
             return default
     except Exception:  # noqa: BLE001 - the same, from the property itself
         return default
-    return value() if callable(value) else value
+    if callable(value):
+        # A build that binds the member as a bound method: `getattr` succeeded
+        # without calling COM, and this call is the cross-process one -- so it
+        # refuses the way the get_ spelling's call does, and answers the same.
+        try:
+            return value()
+        except Exception:  # noqa: BLE001 - a refused property is not an error
+            return default
+    return value
+
+
+def _element_gone(exc):
+    """Whether `exc` is UIA saying the element itself no longer exists.
+
+    `comtypes.COMError` carries the failed call's HRESULT as a signed
+    `hresult`, and `UIA_E_ELEMENTNOTAVAILABLE` is the one that means "the
+    thing you asked about is gone" rather than "the asking failed". Read with
+    `getattr` rather than by class, because this module never imports comtypes
+    at module scope -- and because any exception carrying that hresult is
+    making the same statement.
+    """
+    return getattr(exc, "hresult", None) == UIA_E_ELEMENTNOTAVAILABLE
 
 
 def _as_text(value):
@@ -1966,6 +1994,25 @@ class UiaBackend(GUIBackend):
         list: an empty list is a real answer -- "nothing matched" -- and a caller
         has to be able to tell the two apart, which is the whole reason this
         package raises typed errors rather than returning zero.
+
+        One failure is the real answer, though: `FindAll` on a container
+        whose window has closed *would* raise `UIA_E_ELEMENTNOTAVAILABLE` --
+        what UIA documents for the case -- and a dead container contains
+        nothing, the rule `_elements_in` applies to one element vanishing
+        mid-walk, applied here to the whole scope vanishing at once. Read as
+        a refusal it reports "element gone" as a backend wedge, which would
+        raise out of `wait_until_gone(..., within=dialog)` at exactly the
+        moment the dialog closed, since `Session._poll_until` runs its
+        producer unguarded.
+
+        **Latent rather than observed, and worth being plain about.**
+        Measured on Windows 10 19045 a `FindAll` against a dead container
+        answers `S_OK` with an empty or NULL array instead -- a Win32
+        `#32770` dialog, a WPF window and a UWP frame, closed gracefully and
+        terminated, five combinations -- and the NULL is already absorbed by
+        `_elements_in`. So no crash was ever seen in the field; this branch
+        is verified by injecting the HRESULT, and is specific enough that a
+        genuine `E_FAIL` still refuses.
         """
         if condition is None:
             condition = self._true_condition()
@@ -1978,6 +2025,8 @@ class UiaBackend(GUIBackend):
         try:
             found = node.FindAll(scope, condition)
         except Exception as exc:  # noqa: BLE001 - a provider that will not search
+            if _element_gone(exc):
+                return []
             raise CapabilityUnsupported(
                 Capability.ELEMENT_TREE,
                 self.name,
@@ -2072,11 +2121,18 @@ class UiaBackend(GUIBackend):
         could be read -- UIA documents `UIA_E_ELEMENTNOTAVAILABLE` for exactly
         that race, and on a desktop where windows open and close under a running
         test it is ordinary rather than exceptional.
+
+        `_uia` is asked *outside* that hedge: a closed backend's typed refusal
+        is about this backend, not about the point, and `close()` documents
+        that hit tests refuse loudly rather than failing on a None -- swallowed
+        into "nothing is at that point" it sent a caller chasing their desktop
+        for a fault that is in their own session handling.
         """
         self.require(Capability.ELEMENT_GEOMETRY)
+        automation = self._uia()
         try:
             node = _null_to_none(
-                self._uia().ElementFromPoint(_point(self._client, x, y))
+                automation.ElementFromPoint(_point(self._client, x, y))
             )
         except Exception:  # noqa: BLE001 - that race, or a provider that refuses
             return None

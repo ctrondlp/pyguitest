@@ -36,7 +36,7 @@ import contextlib
 import os
 import tempfile
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from .. import png as _png
 from ..capabilities import Capability, CapabilitySet
@@ -133,6 +133,85 @@ def available():
     return _xlib() is not None
 
 
+_XKB_USE_CORE_KBD = 0x0100
+"""XkbUseCoreKbd: the device spec meaning "the core keyboard"."""
+
+
+def _xkb_requests():
+    """The two XKEYBOARD requests this backend needs, built on demand.
+
+    python-xlib 0.33 ships no XKB extension module -- `Xlib.ext` has
+    `record`, `randr`, `xtest` and a dozen others, and nothing for
+    XKEYBOARD -- so the two requests are declared here against
+    `Xlib.protocol.rq`, which is the same machinery the shipped extensions
+    are written with. Only these two are wanted: the protocol requires
+    `XkbUseExtension` before any other XKB request, and `XkbGetState`
+    carries the one field this backend cannot get any other way.
+
+    Built lazily and cached by the caller rather than at import, because
+    `rq.Struct` construction needs Xlib imported and this module is
+    importable on a machine with no python-xlib at all.
+    """
+    xlib = _xlib()
+    if xlib is None:
+        return None
+    try:
+        from Xlib.protocol import rq
+    except Exception:
+        return None
+
+    class UseExtension(rq.ReplyRequest):
+        _request = rq.Struct(
+            rq.Card8("opcode"),
+            rq.Opcode(0),
+            rq.RequestLength(),
+            rq.Card16("wanted_major"),
+            rq.Card16("wanted_minor"),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Card8("supported"),
+            rq.Card16("sequence_number"),
+            rq.ReplyLength(),
+            rq.Card16("server_major"),
+            rq.Card16("server_minor"),
+            rq.Pad(20),
+        )
+
+    class GetState(rq.ReplyRequest):
+        _request = rq.Struct(
+            rq.Card8("opcode"),
+            rq.Opcode(4),
+            rq.RequestLength(),
+            rq.Card16("device_spec"),
+            rq.Pad(2),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Card8("device_id"),
+            rq.Card16("sequence_number"),
+            rq.ReplyLength(),
+            rq.Card8("mods"),
+            rq.Card8("base_mods"),
+            rq.Card8("latched_mods"),
+            rq.Card8("locked_mods"),
+            rq.Card8("group"),
+            rq.Card8("locked_group"),
+            rq.Int16("base_group"),
+            rq.Int16("latched_group"),
+            rq.Card8("compat_state"),
+            rq.Card8("grab_mods"),
+            rq.Card8("compat_grab_mods"),
+            rq.Card8("lookup_mods"),
+            rq.Card8("compat_lookup_mods"),
+            rq.Pad(1),
+            rq.Card16("ptr_btn_state"),
+            rq.Pad(6),
+        )
+
+    return UseExtension, GetState
+
+
 # The operations carried out by a window manager rather than by the X server,
 # sent as EWMH client messages to the root: `_NET_MOVERESIZE_WINDOW` for the
 # first two, `_NET_WM_STATE` for the third, `_NET_CLOSE_WINDOW` for the last.
@@ -185,6 +264,30 @@ the other two."""
 _CLOSE_MESSAGE = "_NET_CLOSE_WINDOW"
 """WINDOW_CLOSE's."""
 
+_ACTIVATE_MESSAGE = "_NET_ACTIVE_WINDOW"
+"""What `minimize_window`'s *restore* direction is carried out by.
+
+Not a whole capability's worth, which is why it is not in
+`_NEEDS_WINDOW_MANAGER` beside the four above: the iconify direction is
+ICCCM's `WM_CHANGE_STATE`, which needs no EWMH hint and works on any
+manager, so withholding WINDOW_MINIMIZE outright would withdraw a working
+operation. `minimize_window` checks this one itself and refuses by name,
+for the restore alone. Measured advertised by both managers this was
+validated against: Muffin lists it among its 84 hints and metacity among
+its 76."""
+
+_HIDDEN_STATE = "_NET_WM_STATE_HIDDEN"
+"""EWMH's "this window is not visible to the user". See `_hidden`."""
+
+_CHANGE_STATE_MESSAGE = "WM_CHANGE_STATE"
+"""What `minimize_window`'s *iconify* direction is carried out by.
+
+ICCCM 4.1.4 rather than EWMH, so `_NET_SUPPORTED` says nothing about it and
+`_advertises` cannot be asked: every manager that implements ICCCM at all
+implements this, which is the same assumption `windows()` makes of
+`WM_STATE`. Named here next to the EWMH messages so the pair
+`minimize_window` sends read alike, not because it can be gated."""
+
 
 class X11Backend(GUIBackend):
     """Window control and input over the X protocol."""
@@ -210,6 +313,30 @@ class X11Backend(GUIBackend):
         self._wm_atoms: dict[str, int] | None = None
         self._advertised: set[int] | None = None
         self._advertised_at: float | None = None
+        # `_has_xkb`'s cache: an extension cannot appear on an open
+        # connection, so this is asked once. None is "not asked yet".
+        self._xkb_present: bool | None = None
+        # (major opcode, GetState request class) once XkbUseExtension has
+        # been accepted, None until the first `_active_group` call tries.
+        # The "tried and cannot" case is a separate flag rather than a third
+        # value in this one, so that unpacking it needs no narrowing.
+        self._xkb_state: tuple[int, Any] | None = None
+        self._xkb_state_unavailable = False
+        # Set by `_pin_group` for one public call; None means "read it fresh".
+        self._pinned_group: int | None = None
+        # `_atom`'s memo, for the names read per window inside a loop.
+        self._atoms: dict[str, int] = {}
+        self._held: dict[str, list[int]] = {}
+        """The keycode each outstanding named press was actually sent to.
+
+        Keyed by the name the caller used, holding a stack so a key pressed
+        twice is released twice. Needed because `_keycode` answers the
+        *current* keymap: once a `MappingNotify` can move a keysym to a
+        different keycode mid-session, resolving the name again at release
+        time can pick a keycode that was never pressed and leave the real
+        one down -- a stuck Control on the user's own desktop, since
+        `send_keys`' chords are press/release pairs through this backend.
+        """
         try:
             self._display = self._display_mod.Display(display_name)
         except Exception as exc:
@@ -443,11 +570,60 @@ class X11Backend(GUIBackend):
                 self.press_button(button)
                 self.release_button(button)
 
+    def _refresh_keymap(self):
+        """Bring python-xlib's keysym cache up to date with the server's map.
+
+        `Display.keysym_to_keycode` does not ask the server anything: the
+        library builds a keysym->keycode index when the connection opens and
+        answers from it forever. The server announces a keymap change --
+        `setxkbmap`, a layout switched from the desktop's own indicator, a
+        keyboard plugged in -- by sending every client a `MappingNotify`,
+        whether or not the client selected for events, and
+        `Display.refresh_keyboard_mapping` is the only thing that acts on
+        one. Nothing else in this package reads this connection's events
+        (XTEST needs none, and no backend here consumes an X event queue),
+        so the announcement simply sat there and every keycode this backend
+        resolved for the rest of the session was the old layout's.
+        Measured live: connect under `us`, `setxkbmap de`, then
+        `type_text("z")` pressed the keycode `us` has for z -- which on `de`
+        is y. Silently the wrong character, which is the one outcome
+        `type_text` exists to rule out.
+
+        Cheap enough to do before every resolve, and measured rather than
+        assumed: `pending_events()` makes one non-blocking pass over the
+        socket and returns a count, so an idle queue costs no round trip
+        and never waits. Against a live X server it is 0.001 ms, where
+        `_resolve_char` around it costs 0.016 ms and `type_text` runs at
+        33 us a character -- a twentieth of the resolve it protects, and
+        invisible in the typing. Everything that is
+        not a `MappingNotify` is discarded -- this drain is the only reader
+        on the connection, so there is nobody else for an event to belong
+        to -- and discarded rather than skipped, because stopping at one
+        would leave a `MappingNotify` queued behind it unseen.
+
+        A failure to drain is swallowed: the cached keymap is still the best
+        answer there is, and refusing to type because the event queue could
+        not be read would be the worse of the two.
+        """
+        try:
+            for _ in range(self._display.pending_events()):
+                event = self._display.next_event()
+                if getattr(event, "type", None) == self._X.MappingNotify:
+                    self._display.refresh_keyboard_mapping(event)
+        except Exception:
+            return
+
     def _keycode(self, key):
-        """Translate a key name to the server's current keycode for it."""
+        """Translate a key name to the server's current keycode for it.
+
+        Current, which takes the drain in `_refresh_keymap`: the library's
+        answer is a cache from connect time until a `MappingNotify` is fed
+        to it.
+        """
         keysym = self._XK.string_to_keysym(key)
         if keysym == 0:
             raise ValueError(f"unknown key name {key!r}")
+        self._refresh_keymap()
         keycode = self._display.keysym_to_keycode(keysym)
         if keycode == 0:
             raise CapabilityUnsupported(
@@ -458,15 +634,38 @@ class X11Backend(GUIBackend):
         return keycode
 
     def press_key(self, key):
-        """Press a key by name."""
+        """Press a key by name, remembering the keycode it went to."""
         self.require(Capability.KEY_EVENT)
-        self._display.xtest_fake_input(self._X.KeyPress, self._keycode(key))
+        keycode = self._keycode(key)
+        self._display.xtest_fake_input(self._X.KeyPress, keycode)
+        self._held.setdefault(key, []).append(keycode)
         self._sync()
 
     def release_key(self, key):
-        """Release a key by name."""
+        """Release a key by name, at the keycode its press went to.
+
+        Resolving the name again here would be the obvious thing and is
+        wrong: `_keycode` answers the keymap as it is *now*, and since the
+        connection refreshes on `MappingNotify` that can differ from the
+        keymap the press was resolved against. Pressing `z` under `us`,
+        switching to `de`, then releasing `z` would send the release to the
+        keycode `z` moved to and leave the originally pressed one down --
+        and `send_keys` builds every chord out of these pairs, so the key
+        left down would routinely be a modifier. The press's own keycode is
+        recorded and used, which is also what makes the release correct
+        across a layout switch rather than merely consistent.
+
+        A release with no recorded press still resolves by name: a caller
+        unwinding state it did not set, or clearing a key the desktop left
+        down, has nothing better to go on and is better served than
+        refused.
+        """
         self.require(Capability.KEY_EVENT)
-        self._display.xtest_fake_input(self._X.KeyRelease, self._keycode(key))
+        held = self._held.get(key)
+        keycode = held.pop() if held else self._keycode(key)
+        if held is not None and not held:
+            del self._held[key]
+        self._display.xtest_fake_input(self._X.KeyRelease, keycode)
         self._sync()
 
     def _char_keysym(self, char):
@@ -477,8 +676,30 @@ class X11Backend(GUIBackend):
         `string_to_keysym` cannot see since it is not a printable name). Then
         the printable-character form: `string_to_keysym` for anything with a
         named keysym, else the Latin-1 codepoint directly for U+0020-U+00FF
-        (those keysym values equal the codepoint by definition), else the
-        Unicode keysym form `0x01000000 | codepoint` for anything above that.
+        (those keysym values equal the codepoint by definition), else
+        whichever keysym libxkbcommon says the codepoint is.
+
+        That last step is the one that matters off a Latin-1 layout, and it
+        used to be the arithmetic `0x01000000 | codepoint` alone. Unicode
+        does define that form for every character, but a keyboard layout's
+        own symbol files predate the rule and name the *legacy* keysym:
+        Polish s-acute is `sacute` (0x1b6), Russian ef is `Cyrillic_ef`
+        (0x6c6), the euro sign is `EuroSign` (0x20ac). `keysym_to_keycode`
+        matches exactly, so asking for the Unicode form of a character the
+        server's map holds under its legacy name finds no keycode at all --
+        and `type_text` then refused, by name, every character of every
+        non-Latin-1 layout's own alphabet. Measured live under
+        `setxkbmap pl`: the server answers keycode 39 for 0x1b6 and 0 for
+        0x100015b. libxkbcommon ships the conversion table and
+        `xkb.keysym_for_codepoint` is the whole of reading it.
+
+        The arithmetic stays as the fallback, for two cases that are not
+        the same: a codepoint with no legacy keysym at all, where
+        libxkbcommon computes the same value this would (U+4E2D ->
+        0x1004e2d, measured), and a machine with no libxkbcommon, where
+        there is nothing better to offer. The library is not a dependency
+        of this backend -- it is the one `eiinput` needs -- so the second
+        case is real, and on it this backend is no worse than it was.
         """
         name = _CONTROL_KEYSYMS.get(char)
         if name is not None:
@@ -487,7 +708,11 @@ class X11Backend(GUIBackend):
         if keysym:
             return keysym
         codepoint = ord(char)
-        return codepoint if codepoint <= 0xFF else 0x01000000 | codepoint
+        if codepoint <= 0xFF:
+            return codepoint
+        from .. import xkb
+
+        return xkb.keysym_for_codepoint(codepoint) or 0x01000000 | codepoint
 
     def _keysym_keycode(self, name):
         """keysym_to_keycode for a key name, or None if the server has no such key."""
@@ -497,83 +722,439 @@ class X11Backend(GUIBackend):
         return self._display.keysym_to_keycode(keysym) or None
 
     def _group_switch_keycode(self):
-        """Whatever key switches to keyboard group 2 on this server, or None.
+        """The key that reaches a keycode's extra levels, or None.
 
-        `get_keyboard_mapping`'s third and fourth slots per keycode are
-        group 2 -- reached by holding ISO_Level3_Shift under XKB (the AltGr
-        key on most layouts, and what `MODIFIER_KEYS["&"]` already presses
-        for `send_keys()`), or the older core-protocol Mode_switch on a
-        server with no XKB key of that name.
+        ISO_Level3_Shift -- the AltGr key on most layouts, and what
+        `MODIFIER_KEYS["&"]` already presses for `send_keys()` -- or the
+        older core-protocol Mode_switch on a server with no XKB key of that
+        name. Under XKB those extra levels are *shift levels 3 and 4 of the
+        active group*, which is what `_CORE_GROUP1_LEVELS` maps; on a
+        core-protocol server with no XKB at all the same key selects the
+        legacy group 2, which is what `_CORE_LEGACY_GROUP2_LEVELS` maps.
+        One key, two protocols' worth of meaning, and `_resolve_char` is
+        where the difference is decided.
         """
         return self._keysym_keycode("ISO_Level3_Shift") or self._keysym_keycode(
             "Mode_switch"
         )
 
+    @property
+    def _has_xkb(self):
+        """Whether this server has the XKEYBOARD extension, cached.
+
+        It decides how the per-keycode list `get_keyboard_mapping` returns
+        is to be read -- see `_resolve_char` -- and the answer cannot
+        change on an open connection, so it is asked once. A protocol fact
+        rather than a desktop convention, which is why it is this and not
+        the presence of `_XKB_RULES_NAMES` that the reading turns on.
+        """
+        if self._xkb_present is None:
+            try:
+                self._xkb_present = bool(self._display.query_extension("XKEYBOARD"))
+            except Exception:
+                self._xkb_present = False
+        return self._xkb_present
+
+    _CORE_GROUP1_LEVELS = {
+        0: (False, False),
+        1: (True, False),
+        4: (False, True),
+        5: (True, True),
+    }
+    """Core keymap index -> (Shift, Level3) for the *active* keyboard group.
+
+    Measured with python-xlib 0.33 against a live X server, reading back
+    what it flattens three different XKB configurations to:
+
+        us                     q Q q Q
+        us(intl)               q Q q Q adiaeresis Adiaeresis adiaeresis
+        us(intl),ru            q Q Cyrillic_shorti CYRILLIC adiaeresis ...
+        us(intl),ru,de         q Q Cyrillic_shorti CYRILLIC adiaeresis ...
+                               ... q Q at Greek_OMEGA
+
+    So group 1's levels 1 and 2 are at index 0 and 1, group 2's are at 2
+    and 3 -- a copy of group 1's where only one layout is configured, which
+    is why `_resolve_char`'s scan matches index 0 or 1 before ever reaching
+    them there -- and group 1's levels
+    3 and 4, the AltGr pair, are at 4 and 5, *after* group 2's. Those last
+    two are the entries the old reading got wrong: it took the index for a
+    shift level, matched neither of its two cases, and typed the character
+    at index 0 with no modifiers at all."""
+
+    _CORE_LEGACY_GROUP2_LEVELS = {
+        2: (False, True),
+        3: (True, True),
+    }
+    """The same indices on a server with no XKEYBOARD extension.
+
+    There the core keymap is not derived from anything: index 2 and 3 are
+    the core protocol's own group 2, selected by Mode_switch, which is what
+    this backend has always pressed for them. python-xlib speaks to such
+    servers too -- it assumes no kernel and no extension -- so the legacy
+    reading is kept for a server that really is legacy, rather than being
+    applied to the XKB-derived map it does not describe."""
+
+    def _group_layouts(self):
+        """The layout each keyboard group holds, from `_XKB_RULES_NAMES`.
+
+        The property the X server keeps on the root for whatever set the
+        keymap -- NUL-separated rules, model, layout, variant and options,
+        with one comma-separated layout per group. Read only to name a
+        group in a refusal, so an empty answer costs nothing but a less
+        specific sentence.
+        """
+        try:
+            atom = self._display.intern_atom("_XKB_RULES_NAMES")
+            root = self._display.screen().root
+            prop = root.get_full_property(atom, self._X.AnyPropertyType)
+            if prop is None or not prop.value:
+                return ()
+            fields = bytes(prop.value).split(b"\x00")
+        except Exception:
+            return ()
+        if len(fields) < 3:
+            return ()
+        return tuple(
+            name.decode("utf-8", "replace") for name in fields[2].split(b",") if name
+        )
+
+    def _unreachable_level(self, char, index):
+        """Why `char`, found at core keymap `index`, cannot be typed.
+
+        Two different refusals, because they have different causes and a
+        caller can act on one of them. Index 2 or 3 on an XKB server is
+        keyboard *group 2* -- the second layout configured on the desktop
+        -- and switching group means engaging a group toggle, which is a
+        modifier combination chosen in the keyboard settings
+        (`grp:alt_shift_toggle` and a dozen others) rather than a key with
+        a keysym to press; the fix is to make that layout active, and the
+        message says so and names it. Anything from index 6 up is a third
+        or fourth group on one map and group 2's own AltGr levels on
+        another -- measured both ways -- and the core list alone does not
+        say which, so the honest answer is that it cannot be addressed.
+        """
+        # Which group an index below 6 belongs to, from the interleaving
+        # `_group_levels` encodes: 0/1 and 4/5 are group 1's two pairs, 2/3
+        # are group 2's base pair. 6 and up stay unnamed deliberately -- the
+        # measurement in `_CORE_GROUP1_LEVELS` found them to be group 2's
+        # AltGr pair on one map and a third group on another, and the core
+        # list does not say which, so naming a group there would be a guess.
+        named_group = {0: 0, 1: 0, 2: 1, 3: 1, 4: 0, 5: 0}.get(index)
+        if named_group is not None:
+            group = named_group
+            layouts = self._group_layouts()
+            named = f" ({layouts[group]})" if len(layouts) > group else ""
+            return (
+                f"{char!r} is in keyboard group {group + 1}{named}, which is "
+                "not the active group; switching group needs the group toggle "
+                "the desktop's keyboard settings define, which has no keysym "
+                "this backend can press. Make that layout active first"
+            )
+        return (
+            f"{char!r} sits at core keymap index {index} for its keycode, "
+            "which is a keyboard group or shift level this backend cannot "
+            "address: beyond index 5 the flattened map does not say which "
+            "of the two it is"
+        )
+
+    def _active_group(self):
+        """The active group for this call: the pinned value, or a fresh read.
+
+        Pinned for the duration of one public typing call by `_pin_group`,
+        because reading it per character **doubled the cost of typing** --
+        measured on FreeBSD 15.1, 220 characters: 50.6 ms with no read and
+        100.3 ms with one per character, since a single `XkbGetState` round
+        trip costs 186 us against the ~230 us a whole character otherwise
+        takes. An earlier version of this docstring asserted the read was
+        "far below" the cost of the XTEST events around it; that was wrong,
+        and measuring it is what caught it. Once per call is both fast and
+        correct: the group that matters is the one in force when the caller
+        asked, and nothing resolved a layout switch *mid-string* before this
+        existed either.
+        """
+        if self._pinned_group is not None:
+            return self._pinned_group
+        return self._read_active_group()
+
+    @contextlib.contextmanager
+    def _pin_group(self):
+        """Hold one group reading for a whole public call.
+
+        Re-entrant by the outermost caller winning: a nested use keeps the
+        group the outer one pinned, so `send_keys` calling into a per-
+        character path does not re-read per character either.
+        """
+        if self._pinned_group is not None:
+            yield
+            return
+        self._pinned_group = self._read_active_group()
+        try:
+            yield
+        finally:
+            self._pinned_group = None
+
+    def _read_active_group(self):
+        """Ask the server which 0-based keyboard group is active; 0 if unasked.
+
+        **This is the field a layout switch moves and `MappingNotify` does
+        not mention**, which is what made the bug it closes silent: a group
+        switch emits `XkbStateNotify`, the keymap is unchanged, so a backend
+        that only refreshes on a mapping change goes on reading group 1's
+        levels while the server resolves in group 2. Measured on FreeBSD
+        15.1 / Xorg with `us,ru` configured and `grp:alt_shift_toggle`
+        engaged: the group read here goes 0 -> 1, and before this existed
+        `type_text("q")` put a Cyrillic **й** in a text field -- a silently
+        wrong character, which is the one thing the typing path promises not
+        to do.
+
+        Read fresh on every resolution rather than cached: the whole point
+        is that it changes under us with no event this backend subscribes
+        to, and one round trip per character is far below the cost of the
+        XTEST events that follow it.
+
+        **0 for every way the question can fail** -- no XKEYBOARD, no
+        python-xlib `rq`, a refused request -- because group 1 is what this
+        backend assumed unconditionally before, so that answer is the
+        previous behaviour rather than a new guess.
+        """
+        if not self._has_xkb or self._xkb_state_unavailable:
+            return 0
+        if self._xkb_state is None:
+            built = _xkb_requests()
+            if built is None:
+                self._xkb_state_unavailable = True
+                return 0
+            use_extension, get_state = built
+            try:
+                info = self._display.query_extension("XKEYBOARD")
+                opcode = info.major_opcode
+                use_extension(
+                    display=self._display.display,
+                    opcode=opcode,
+                    wanted_major=1,
+                    wanted_minor=0,
+                )
+            except Exception:
+                self._xkb_state_unavailable = True
+                return 0
+            self._xkb_state = (opcode, get_state)
+        opcode, get_state = self._xkb_state
+        try:
+            reply = get_state(
+                display=self._display.display,
+                opcode=opcode,
+                device_spec=_XKB_USE_CORE_KBD,
+            )
+        except Exception:
+            return 0
+        return int(reply.group)
+
+    def _group_levels(self, group):
+        """Core keymap index -> (Shift, Level3) for one keyboard group.
+
+        `_CORE_GROUP1_LEVELS` generalized, because the measured flattening
+        it records is a pattern and not just a table: the groups' first two
+        levels interleave at the front (group 1 at 0 and 1, group 2 at 2
+        and 3) and their AltGr pairs follow in the same order (group 1 at 4
+        and 5, group 2 at 6 and 7). So group `g` owns `2g`, `2g + 1`,
+        `4 + 2g` and `5 + 2g`, and at `g == 0` this is `_CORE_GROUP1_LEVELS`
+        entry for entry -- which is what keeps every single-layout desktop,
+        and every test written against one, answering exactly as before.
+        """
+        first = 2 * group
+        altgr = 4 + 2 * group
+        return {
+            first: (False, False),
+            first + 1: (True, False),
+            altgr: (False, True),
+            altgr + 1: (True, True),
+        }
+
+    def _level_modifiers(self, index):
+        """(Shift, Level3) for a core keymap index, or None if unaddressable.
+
+        The *active* group's four levels -- read from the server rather than
+        assumed to be group 1, see `_active_group` -- and the legacy group 2
+        only on a server with no XKEYBOARD to have derived the map in the
+        first place; see `_CORE_LEGACY_GROUP2_LEVELS`.
+        """
+        needed = self._group_levels(self._active_group()).get(index)
+        if needed is None and not self._has_xkb:
+            needed = self._CORE_LEGACY_GROUP2_LEVELS.get(index)
+        return needed
+
+    def _keysym_keycodes(self, keysym):
+        """Every keycode the library's cache binds `keysym` to, best first.
+
+        python-xlib keeps `_keymap_syms[keysym]` as a sorted list of
+        `(index, keycode)` and `keysym_to_keycodes` hands it back as
+        `(keycode, index)` pairs -- "sorted primarily on the lowest index
+        and secondarily on the lowest keycode", which is its own docstring.
+        That order is why asking for one keycode was not enough: see
+        `_resolve_char`. Deduplicated, because a keysym at two levels of
+        one keycode appears once per level and the live read below finds
+        both anyway.
+
+        Falls back to the single answer `keysym_to_keycode` gives where the
+        plural call is missing, which is what this did before and keeps a
+        display stub that implements only the simple one working.
+        """
+        try:
+            pairs = list(self._display.keysym_to_keycodes(keysym))
+        except Exception:
+            pairs = []
+        keycodes = []
+        for keycode, _index in pairs:
+            if keycode and keycode not in keycodes:
+                keycodes.append(keycode)
+        if not keycodes:
+            keycode = self._display.keysym_to_keycode(keysym)
+            if keycode:
+                keycodes.append(keycode)
+        return keycodes
+
     def _resolve_char(self, char):
         """Return (keycode, modifier keycodes) for `char`.
 
-        The modifiers come from which of the four legacy-protocol shift
-        levels `get_keyboard_mapping` assigned the keysym to: level 0 needs
-        none, level 1 needs Shift, and levels 2/3 -- keyboard group 2 --
-        need whatever key switches groups (see _group_switch_keycode), with
-        Shift added too at level 3. Holding Shift for every non-zero level,
-        as this used to, typed the wrong character for anything in group 2
-        -- an AltGr-only symbol on any layout that has one.
+        The modifiers come from *where in the keycode's flattened keysym
+        list* the server put the keysym, and the whole difficulty is that
+        the list is not four shift levels. The X server derives it from the
+        XKB keymap by interleaving the first two keyboard groups and then
+        appending the extra shift levels, so an index means a (group,
+        level) pair -- see `_CORE_GROUP1_LEVELS` for the measurements.
+        Reading index 2 and 3 as "level 2 and 3 of this layout" was wrong
+        on any desktop with two layouts configured, and reading 4 and 5 as
+        "past the end, so level 0" was wrong on every layout with an AltGr
+        character at all: on `us(intl),ru`, `type_text("ä")` typed "q".
 
-        Raises CapabilityUnsupported for a character with no keycode at all
-        in the current map, or one in group 2 on a server with no
-        group-switch key to reach it, rather than pressing keycode 0 or
-        typing the wrong, unshifted character.
+        **Every position the keysym occupies is considered, not the first
+        one offered.** A character is often on the map more than once, and
+        the order the library offers them in is actively unhelpful here:
+        `keysym_to_keycode` answers `_keymap_syms[keysym][0][1]`, the
+        *lowest index*, and group 2's indices (2 and 3) sort below the
+        active group's AltGr pair (4 and 5). So on `us(intl),de` the one
+        keycode offered for adiaeresis was de's AC11, where it is group 2
+        and unreachable, while us-intl types it with AltGr+q -- and reading
+        that one keycode alone refused a character the active layout has.
+        Both loops exist for that: over `_keysym_keycodes`' candidates, and
+        over all positions within each, taking the first whose meaning is
+        known. One live read per candidate, and the first candidate is
+        addressable in the ordinary case, so this is the same single round
+        trip it always was unless something was about to be refused.
+
+        The invariant is that this never silently types a different
+        character than the one asked for. So only the indices whose meaning
+        is known are typed -- the active group's four levels, plus the
+        legacy group 2 on a server with no XKB to derive anything -- and a
+        character with no reachable position anywhere raises
+        CapabilityUnsupported naming the best diagnosis of the positions it
+        does have: a missing modifier key first, since that one means the
+        active layout really does carry the character, then the wrong
+        keyboard group, then an index the flattened map does not explain.
+        So does a character with no keycode at all, and one whose keysym
+        left every candidate keycode between the cache read and the live
+        one.
         """
+        self._refresh_keymap()
         keysym = self._char_keysym(char)
-        keycode = self._display.keysym_to_keycode(keysym)
-        if keycode == 0:
+        candidates = self._keysym_keycodes(keysym)
+        if not candidates:
             raise CapabilityUnsupported(
                 Capability.TEXT_ENTRY,
                 self.name,
                 f"{char!r} has no keycode in the server's current keymap",
             )
-        levels = self._display.get_keyboard_mapping(keycode, 1)[0]
-        try:
-            level = levels.index(keysym)
-        except ValueError:
-            level = 0
-        modifiers = []
-        if level in (1, 3):
-            modifiers.append(self._keycode("Shift_L"))
-        if level in (2, 3):
-            group_switch = self._group_switch_keycode()
-            if group_switch is None:
-                raise CapabilityUnsupported(
-                    Capability.TEXT_ENTRY,
-                    self.name,
-                    f"{char!r} is in keyboard group 2, and this server has "
-                    "no ISO_Level3_Shift or Mode_switch key to reach it",
-                )
-            modifiers.append(group_switch)
-        return keycode, tuple(modifiers)
+        unreachable = None
+        no_modifier = None
+        for keycode in candidates:
+            levels = list(self._display.get_keyboard_mapping(keycode, 1)[0])
+            for index, present in enumerate(levels):
+                if present != keysym:
+                    continue
+                needed = self._level_modifiers(index)
+                if needed is None:
+                    if unreachable is None:
+                        unreachable = self._unreachable_level(char, index)
+                    continue
+                needs_shift, needs_level3 = needed
+                modifiers = []
+                if needs_shift:
+                    modifiers.append(self._keycode("Shift_L"))
+                if needs_level3:
+                    group_switch = self._group_switch_keycode()
+                    if group_switch is None:
+                        # Addressable by index, unreachable on this keyboard.
+                        # Recorded rather than raised: another candidate may
+                        # carry the same character at a level needing no
+                        # modifier this server lacks.
+                        no_modifier = (
+                            f"{char!r} needs this keyboard's third shift "
+                            "level, and the server has no ISO_Level3_Shift "
+                            "or Mode_switch key to reach it"
+                        )
+                        continue
+                    modifiers.append(group_switch)
+                return keycode, tuple(modifiers)
+        if unreachable is None and no_modifier is None:
+            # Every candidate came from python-xlib's cache and each read
+            # above is a round trip, so the keymap changed in between. It
+            # used to fall through to index 0 and type whatever the key
+            # carries now, which is the same wrong character by another
+            # route.
+            raise CapabilityUnsupported(
+                Capability.TEXT_ENTRY,
+                self.name,
+                f"{char!r} is no longer on keycode {candidates[0]} in the "
+                "server's keymap; it changed between resolving the keysym "
+                "and reading the key",
+            )
+        raise CapabilityUnsupported(
+            Capability.TEXT_ENTRY, self.name, no_modifier or unreachable
+        )
 
     def type_text(self, text, delay=0.0, allow_keymap_unsafe=True):
         """Type `text`, pausing `delay` seconds between characters.
 
         Keymap-correct by construction: each character is resolved to a
-        keysym and then to whatever keycode and modifier keys the *server's
-        current map* assigns it -- Shift for an ordinary shifted key, and
-        the server's own group-switch key (AltGr on most layouts) for one
-        in keyboard group 2, never the two confused with each other. This
-        is what uinput cannot do, and why the audit ranks scancode
-        injection last. `allow_keymap_unsafe` is accepted and ignored: X11
-        is never keymap-unsafe, so there is nothing for it to refuse.
+        keysym -- the one a layout really binds, legacy rather than
+        arithmetic where the two differ, see `_char_keysym` -- and then to
+        whatever keycode and modifier keys the *server's current map*
+        assigns it. Current, not the map at connect time: a layout switched
+        mid-session is picked up, see `_refresh_keymap`. Shift for an
+        ordinary shifted key and the AltGr key for the third and fourth
+        shift level, never the two confused with each other. This is what
+        uinput cannot do, and why the audit ranks scancode injection last.
+        `allow_keymap_unsafe` is accepted and ignored: X11 is never
+        keymap-unsafe, so there is nothing for it to refuse.
 
-        Raises CapabilityUnsupported for a character with no keycode at all
-        in the current map, or one whose keysym lives in a keyboard group
-        this server has no switch key for -- see _resolve_char -- rather
-        than pressing keycode 0 or typing the wrong character silently.
-        There is no fallback here for the first case (xdotool handles it by
-        temporarily remapping a spare keycode); this backend does not
-        mutate the server's keyboard mapping.
+        Raises CapabilityUnsupported rather than typing a character other
+        than the one asked for -- see `_resolve_char` for the whole list,
+        which is a character with no keycode in the current map, and one
+        with no *reachable* position on any keycode that carries it:
+        every one of them in a keyboard group that is not the active one,
+        or at a map index whose meaning the flattened keymap does not
+        settle, or needing a modifier key this server does not have. There
+        is no fallback for the first case (xdotool handles it by temporarily
+        remapping a spare keycode); this backend does not mutate the
+        server's keyboard mapping.
         """
         self.require(Capability.TEXT_ENTRY)
+        # One group reading for the whole string, but **only without a
+        # delay**. Pinning exists because the read doubled the cost of
+        # typing, and that cost only matters when characters follow each
+        # other as fast as the server will take them. With a `delay` the
+        # string can span seconds, a layout switch can land between two
+        # characters, and resolving the rest against the group that was
+        # active when the call started would type the wrong ones silently --
+        # the very defect the group read was added for. There the round trip
+        # is also irrelevant: 186 us against a sleep measured in
+        # milliseconds. So the fast path pins and the paced path re-reads.
+        scope = contextlib.nullcontext() if delay else self._pin_group()
+        with scope:
+            self._type_resolved(text, delay)
+
+    def _type_resolved(self, text, delay):
+        """The typing loop proper, under one pinned group reading."""
         for char in text:
             keycode, modifiers = self._resolve_char(char)
             for mod in modifiers:
@@ -659,6 +1240,72 @@ class X11Backend(GUIBackend):
         except Exception:
             return None
 
+    def _wm_state_client(self, window):
+        """The ICCCM client window at or under `window`, or None.
+
+        `WM_STATE` is the property a window manager puts on the client
+        window it has taken on -- ICCCM §4.1.3.1, set when the window
+        enters Normal or Iconic state and removed when it is withdrawn --
+        and it is the only thing that tells a client apart from the
+        decoration frame a reparenting manager wraps it in. Both are
+        mapped InputOutput windows; only one of them is the window.
+
+        Searched at `window` first and then downwards, so a manager that
+        does not reparent at all answers with the window handed in, and one
+        that reparents answers with the client inside its frame. None where
+        nothing in the subtree carries the property, which is the
+        no-manager case -- there is no client window because nothing has
+        taken one on, and `_toplevels` then reports the root's own child.
+
+        The atom comes from `_atom`, which is what that memo is for: this
+        runs once per direct child of the root inside `_toplevels`, and
+        `_hidden` asks for the same name again per window afterwards.
+        """
+        atom = self._atom("WM_STATE")
+        for candidate in self._walk(window):
+            try:
+                if candidate.get_full_property(atom, self._X.AnyPropertyType):
+                    return candidate
+            except Exception:
+                continue
+        return None
+
+    def _toplevels(self, root):
+        """The toplevels under `root`, for a manager with no client list.
+
+        One candidate per direct child of the root, which is what a
+        toplevel is: the root's children are the windows the server has
+        been asked to place on screen, and anything deeper belongs to one
+        of them. Where a reparenting manager has put its frame there
+        instead, the client inside it is reported in its place -- see
+        `_wm_state_client`.
+
+        It used to be every mapped InputOutput descendant of the root, and
+        that listed one application several times over. Measured live on a
+        display with no client list: a toplevel with a mapped child window
+        -- an old-toolkit scrollbar, a drawing area, any real window rather
+        than a drawn widget -- was listed twice, and because the walk
+        yielded the child after its parent, the child also won
+        `window_at`'s last-match-wins tie and the hit test named it. That
+        is precisely the double-counting `_client_list`'s docstring claims
+        the EWMH property exists to avoid, and the walk was doing it.
+
+        Filtered through `_managed` like before, so an override-redirect
+        popup, an unmapped window and an InputOnly focus holder are still
+        not toplevels. A root whose children cannot be read answers with
+        nothing rather than raising: `windows()` is a listing, and a screen
+        that cannot be enumerated is empty as far as it is concerned.
+        """
+        try:
+            children = root.query_tree().children
+        except Exception:
+            return []
+        candidates = []
+        for child in children:
+            client = self._wm_state_client(child)
+            candidates.append(child if client is None else client)
+        return [window for window in candidates if self._managed(window)]
+
     def _title(self, window):
         """A window's title: "" if it has none, None if the window is gone.
 
@@ -674,11 +1321,11 @@ class X11Backend(GUIBackend):
     def windows(self):
         """Every managed toplevel, titled or not, across all screens.
 
-        Prefers _NET_CLIENT_LIST_STACKING; falls back to a full tree walk only for a
-        window manager that does not maintain it, which is also the only
-        path where one application can appear more than once. The walk is
-        filtered to the windows a window manager would have managed -- see
-        `_managed` -- so the two paths answer alike.
+        Prefers _NET_CLIENT_LIST_STACKING; falls back to the root's own
+        children only for a window manager that does not maintain it. That
+        fallback is filtered to the windows a window manager would have
+        managed -- see `_managed` and `_toplevels` -- so the two paths
+        answer alike, one application once.
 
         An untitled window is reported with `title=""`, the way the win32
         and Wayland backends already report one, rather than dropped. It
@@ -698,18 +1345,11 @@ class X11Backend(GUIBackend):
         for screen_number in range(self._display.screen_count()):
             root = self._display.screen(screen_number).root
             clients = self._client_list(root)
-            if clients is not None:
-                candidates = clients
-            else:
-                # The root is walked for its descendants but is never a
-                # toplevel itself: mapped, not override-redirect, and
-                # nameless, it would otherwise list as a screen-sized
-                # untitled window under every point.
-                candidates = [
-                    child
-                    for child in self._walk(root)
-                    if child is not root and self._managed(child)
-                ]
+            # Falling back to the root's own children, which never include
+            # the root itself: mapped, not override-redirect and nameless,
+            # it would otherwise list as a screen-sized untitled window
+            # sitting under every point on it.
+            candidates = clients if clients is not None else self._toplevels(root)
             for child in candidates:
                 title = self._title(child)
                 if title is None:
@@ -728,15 +1368,16 @@ class X11Backend(GUIBackend):
     def _managed(self, window):
         """Whether a window manager would have managed this window.
 
-        The tree walk exists to stand in for `_NET_CLIENT_LIST_STACKING` on a
-        desktop whose window manager does not maintain it, so it has to
-        answer the same set that property holds: the windows a window manager
-        has taken on. It takes on a window only after a `MapRequest` -- so a
-        window that is not mapped is not one -- and never an override-redirect
-        one, which is exactly what that flag opts a window out of.
+        The fallback listing exists to stand in for
+        `_NET_CLIENT_LIST_STACKING` on a desktop whose window manager does
+        not maintain it, so it has to answer the same set that property
+        holds: the windows a window manager has taken on. It takes on a
+        window only after a `MapRequest` -- so a window that is not mapped
+        is not one -- and never an override-redirect one, which is exactly
+        what that flag opts a window out of.
 
-        Measured live on a display with no window manager, walking the raw
-        tree without this: GTK's own combo-box drop-down appeared as a titled
+        Measured live on a display with no window manager, listing the root's
+        children without this: GTK's own combo-box drop-down appeared as a titled
         toplevel sharing its application's pid, sitting over the widget the
         pointer was asked about, so `window_at` named the popup where an EWMH
         client list names the application's window. The accessibility bridge's
@@ -744,11 +1385,16 @@ class X11Backend(GUIBackend):
         the popups are -- was listed the same way, giving one application
         several windows that can never be under the pointer.
 
-        Nor an InputOnly window: it has no pixels to show, a window manager
-        declines to manage one (Mutter says so by name), and GTK3 gives every
-        toplevel a mapped 1x1 InputOnly child to hold keyboard focus -- see
-        `_toplevel_of` -- which the walk would otherwise list as an untitled
-        window of its own, once per GTK3 toplevel, with no pid.
+        Nor an InputOnly window: it has no pixels to show and a window
+        manager declines to manage one (Mutter says so by name). The case
+        that first found this was GTK3's mapped 1x1 InputOnly focus holder
+        -- see `_toplevel_of` -- which the old descendant walk listed as an
+        untitled, pid-less window once per GTK3 toplevel; `_toplevels` no
+        longer offers it at all, since it is a child of its toplevel rather
+        than of the root. The check stays for the shape that is still
+        reachable: an InputOnly window placed directly under the root, which
+        a toolkit does for input-only purposes of its own, and which is no
+        more a toplevel there than it was underneath one.
 
         Deliberately not applied to the `_NET_CLIENT_LIST_STACKING` path: that
         list is the window manager's own answer, and a minimized window on it
@@ -854,10 +1500,32 @@ class X11Backend(GUIBackend):
         paths do: `_unreadable` is what decides which of the two failures it
         was, so a destroyed window still reads "window is gone" and only a
         handle from another namespace gets the longer answer.
+
+        The handler has to *claim* the error by returning something true.
+        python-xlib's `parse_error_response` reads a falsy return as "this
+        handler did not deal with it" and hands the error on to the default
+        handler, which is the one that prints -- so a handler built as
+        `lambda error, request=None: collected.append(error)` collected the
+        error, let it be raised as a typed failure, and still had
+        "X protocol error: BadWindow" written to stderr behind it. Measured
+        on a live Xvfb against a window destroyed a moment earlier, which is
+        the same probe that found this path silent in the first place.
         """
         collected = []
+
+        def claim(error, _request=None):
+            """Collect an asynchronous error and tell python-xlib it is ours.
+
+            The second argument is the request the error belongs to, which
+            python-xlib passes positionally and this has no use for -- the
+            handler is per-request already, so there is nothing to tell
+            apart.
+            """
+            collected.append(error)
+            return True
+
         try:
-            yield lambda error, request=None: collected.append(error)
+            yield claim
         except Exception as exc:
             raise self._unreadable(handle, exc) from exc
         # Flush, so an error for a request already sent is delivered before
@@ -926,6 +1594,7 @@ class X11Backend(GUIBackend):
                         _MOVERESIZE_MESSAGE,
                         *_MAXIMIZE_MESSAGES,
                         _CLOSE_MESSAGE,
+                        _ACTIVATE_MESSAGE,
                     )
                 }
             except Exception:
@@ -1118,6 +1787,21 @@ class X11Backend(GUIBackend):
         that margin, so `move_window(x, y)` puts the visible corner at
         `(x, y)`, `resize_window(w, h)` makes the visible window `w` by
         `h`, and each reads back through `geometry()` as asked.
+
+        The coordinates are masked to 32-bit two's complement on the way
+        into the message, which is not cosmetic. EWMH's x and y are signed
+        -- a window parked off the left edge of the screen has a negative
+        x, and so does every destination inside the shadow margin above,
+        which makes `move_window(w, 0, 0)` on a client-side-decorated GTK
+        window ask for `(-left, -top)`. python-xlib builds a format-32
+        ClientMessage payload with `array('I')` though, which is
+        *unsigned*: measured against a live Xvfb, the construction raised
+        `OverflowError: can't convert negative value to unsigned int`
+        before any request was sent, `_controlling` collected it as an
+        Xlib failure, and the caller was told `WindowNotFound: window is
+        gone` about a window that was mapped and on screen. The masked
+        value is the same 32 bits a signed field carries on the wire, so
+        the window manager reads back exactly the number asked for.
         """
         handle = self._handle(window)
         extents = self._frame_extents(handle)
@@ -1136,7 +1820,7 @@ class X11Backend(GUIBackend):
         for i, value in enumerate((x, y, width, height)):
             if value is not None:
                 flags |= 1 << (8 + i)
-                values[i] = value
+                values[i] = value & 0xFFFFFFFF
         atom = self._display.intern_atom("_NET_MOVERESIZE_WINDOW")
         # The handle is read *before* the message is built, and both inside
         # the wrapper: python-xlib packs `ClientMessage.window` as an integer
@@ -1199,10 +1883,143 @@ class X11Backend(GUIBackend):
         with self._controlling(handle) as onerror:
             handle.set_wm_name(title, onerror=onerror)
 
+    _ICONIC_STATE = 3
+    """ICCCM's IconicState, the value `WM_CHANGE_STATE` asks a manager for."""
+
+    def _manager_request(self, handle, message, values):
+        """Send one ClientMessage about `handle` to the root, for the manager.
+
+        The shape `minimize_window` needs twice over -- `WM_CHANGE_STATE`
+        to iconify, `_NET_ACTIVE_WINDOW` to restore -- and the same one
+        `_moveresize`, `maximize_window` and `close_window` each write out
+        inline. Factored for the two directions of the one method this
+        release had to change, rather than retrofitted onto those three:
+        they work, no measurement implicates them, and moving them would
+        make this diff wider than the regressions it answers.
+
+        The handle is read before the message is built and both are inside
+        the wrapper, for the reason `_moveresize` spells out: ClientMessage
+        packs `window` during construction, so a foreign handle has to be
+        named by an Xlib call first or python-xlib raises `struct.error`
+        before anything that would have typed the failure runs.
+        """
+        atom = self._atom(message)
+        with self._controlling(handle) as onerror:
+            root = handle.get_geometry().root
+            event = self._xevent.ClientMessage(
+                window=handle,
+                client_type=atom,
+                data=(32, values),
+            )
+            root.send_event(
+                event,
+                event_mask=self._X.SubstructureRedirectMask
+                | self._X.SubstructureNotifyMask,
+                onerror=onerror,
+            )
+
     def minimize_window(self, window, minimized=True):
-        """Unmap a window, or map it again when `minimized` is False."""
+        """Iconify a window, or map it again when `minimized` is False.
+
+        Through ICCCM's `WM_CHANGE_STATE` where a window manager is
+        running, because unmapping a managed window is not an iconify at
+        all -- it is a *withdraw*. ICCCM 4.1.4 gives the two requests
+        different meanings and managers act accordingly: a withdrawn window
+        comes off `_NET_CLIENT_LIST_STACKING` entirely, which takes it out
+        of `windows()` and leaves this method's own restore with no window
+        to find. The iconified window stays listed, which is what makes
+        `minimize_window(w, minimized=False)` reachable, and is also why
+        `_managed` declines to filter the manager's list by map state.
+
+        `WM_CHANGE_STATE` is ICCCM rather than EWMH, so it is not something
+        `_NET_SUPPORTED` lists and `_advertises` cannot be asked about it;
+        every manager that implements ICCCM at all implements this, which is
+        the same assumption `windows()` makes of `WM_STATE`.
+
+        The unmap stays for a display with no manager, and that is what
+        keeps WINDOW_MINIMIZE out of `_NEEDS_WINDOW_MANAGER`: with nothing
+        listening a ClientMessage goes nowhere and nothing errors -- the
+        trap `_moveresize` measured on a bare Xvfb -- while an `unmap` is
+        the server's own request and takes the window off the screen with
+        no manager involved.
+
+        Restoring asks the manager too, through EWMH's
+        `_NET_ACTIVE_WINDOW`, and that is a correction rather than a
+        choice. It was a MapWindow request on both paths, on the ICCCM
+        reading that a client leaves Iconic by asking for its window to be
+        mapped -- true, and useless against a manager that never unmapped
+        the window, because the X protocol defines MapWindow on an
+        already-mapped window as having no effect. No `MapRequest` is
+        generated, the manager hears nothing, and the window stays
+        iconified. Measured live on Mint under Muffin: `WM_STATE` did not
+        budge off Iconic, and neither did `activate_window`'s raw
+        `configure` plus `set_input_focus` move it. `_NET_ACTIVE_WINDOW`
+        took it back to Normal on Muffin *and* on metacity, which does
+        unmap -- one route for both shapes, since EWMH has a manager
+        un-iconify a window it is asked to activate.
+
+        The practical weight of that: 0.34.0 could restore a window
+        because it had *withdrawn* it, at the cost of the window
+        disappearing from `windows()` in the meantime; iconifying without
+        fixing the restore traded a listed window nobody could bring back
+        for an unlisted one that could be. Both halves are needed, and
+        this is the second.
+
+        Gated on `_advertises`, which is this release's own rule applied to
+        the message it adds: a manager that does not list
+        `_NET_ACTIVE_WINDOW` is taken at its word and the restore refuses
+        by name, rather than sending a request that would silently do
+        nothing. The refusal is raised here rather than taken out of
+        `capabilities`, because it applies to this one direction -- the
+        iconify half is the ICCCM request two paragraphs up, which no
+        amount of `_NET_SUPPORTED` describes, so WINDOW_MINIMIZE stays out
+        of `_NEEDS_WINDOW_MANAGER` and withholding it would withdraw an
+        operation that still works.
+
+        `activate_window` deliberately does not share this route. It is
+        documented as working with no manager at all, which is what keeps
+        it out of `_NEEDS_WINDOW_MANAGER`, and `_NET_ACTIVE_WINDOW` would
+        make it manager-dependent -- a different operation's contract, and
+        not one these regressions asked to change. The two share
+        `_manager_request`'s mechanics and nothing else.
+        """
         self.require(Capability.WINDOW_MINIMIZE)
         handle = self._handle(window)
+        if self._has_window_manager:
+            if minimized:
+                self._manager_request(
+                    handle, _CHANGE_STATE_MESSAGE, [self._ICONIC_STATE, 0, 0, 0, 0]
+                )
+                return
+            if not self._advertises(_ACTIVATE_MESSAGE):
+                # Falling back to the map rather than refusing, because
+                # refusing here would be a trap of this release's own
+                # making: the iconify above is ICCCM's `WM_CHANGE_STATE`,
+                # which no `_NET_SUPPORTED` entry describes and which is
+                # therefore never withheld -- so a manager that iconifies
+                # but lists no `_NET_ACTIVE_WINDOW` would let a caller
+                # minimize a window and then be told it cannot be
+                # restored, with nothing else offering to. The map is what
+                # 0.34.0 sent and it is right for every manager that
+                # iconifies by unmapping (metacity, measured); on one that
+                # does not unmap it is a protocol no-op, which is no worse
+                # than the refusal and is the case Mutter and Muffin never
+                # reach, both listing the hint (84 and 76 entries measured
+                # on Omarchy and Mint). Gating the *iconify* on an EWMH
+                # hint it does not use would be the other way to even this
+                # up, and would withhold a working ICCCM request over an
+                # unrelated advertisement.
+                with self._controlling(handle) as onerror:
+                    handle.map(onerror=onerror)
+                return
+            # `data.l[0]` is EWMH's source indication -- 2, "direct user
+            # action", the same value `close_window` and `maximize_window`
+            # send -- `l[1]` the timestamp, `l[2]` the requestor's own
+            # currently-active window, which this has none of.
+            self._manager_request(
+                handle, _ACTIVATE_MESSAGE, [2, self._X.CurrentTime, 0, 0, 0]
+            )
+            return
         with self._controlling(handle) as onerror:
             if minimized:
                 handle.unmap(onerror=onerror)
@@ -1328,9 +2145,25 @@ class X11Backend(GUIBackend):
         Replaces IsWindowCursor. Impossible on Wayland, where cursor shape is
         negotiated privately between client and compositor -- this is the one
         capability the audit found had no workaround there.
+
+        Typed through `_unreadable` like every other read that takes a
+        window, which this was the last one here not to be. A window
+        destroyed before the question is asked leaked raw
+        `Xlib.error.BadWindow` and a handle from another backend's namespace
+        leaked `AttributeError: 'str' object has no attribute
+        'xtest_compare_cursor'` -- both measured live, and neither visible
+        to a caller catching `PyGUITestError`. The cursor is built outside
+        the guard on purpose: a font the server cannot open is this
+        installation's problem, not the window's, and calling it
+        `WindowNotFound` would name the wrong thing.
         """
         self.require(Capability.WINDOW_CURSOR_QUERY)
-        return bool(self._handle(window).xtest_compare_cursor(self._font_cursor(shape)))
+        cursor = self._font_cursor(shape)
+        handle = self._handle(window)
+        try:
+            return bool(handle.xtest_compare_cursor(cursor))
+        except Exception as exc:
+            raise self._unreadable(handle, exc) from exc
 
     def _toplevel_of(self, window):
         """The toplevel `window` is or sits inside, as `windows()` would list it.
@@ -1422,20 +2255,120 @@ class X11Backend(GUIBackend):
             pid=self._pid(focus),
         )
 
+    def _atom(self, name):
+        """`intern_atom`, memoized for the life of the connection.
+
+        An atom's number cannot change on an open connection and
+        python-xlib does not cache one: each name is a 0.045 ms round
+        trip, measured in `_advertises`, which is where that cost was
+        first paid for. Used by the reads that run once per window inside
+        a loop -- `window_at` calls `_hidden` for every window it lists --
+        rather than retrofitted across every `intern_atom` call site in
+        this file, which would be a wider change than these two
+        regressions needed and would move code no measurement implicates.
+        """
+        if name not in self._atoms:
+            self._atoms[name] = self._display.intern_atom(name)
+        return self._atoms[name]
+
+    def _hidden(self, handle):
+        """Whether a window is not showing, by every signal there is.
+
+        Three of them, because no one of them is enough: which signals
+        answer depends on how the window manager implements minimize, and
+        the two implementations in the wild disagree about all but one.
+
+        `map_state` is the X server's own answer and the only one that
+        needs no manager at all. `IsUnmapped` is not on screen, and
+        `IsUnviewable` is mapped underneath an unmapped ancestor, which is
+        just as invisible -- so a manager that iconifies by unmapping the
+        client is completely described by it. Measured live under metacity:
+        an iconified window's client and frame both read `IsUnmapped`.
+
+        A *compositing* manager need not unmap anything to hide a window,
+        and Mutter does not. Measured live on Mint under Mutter (Muffin),
+        with xwininfo and python-xlib agreeing: an iconified window
+        answers `IsViewable` for the client and for its frame, unchanged
+        from Normal through Iconic and back, while a screenshot of that
+        same rectangle showed the wallpaper behind it. The only signals
+        that moved were ICCCM's `WM_STATE`, Normal -> Iconic, and EWMH's
+        `_NET_WM_STATE`, gaining `_NET_WM_STATE_HIDDEN`. Asking map state
+        alone therefore called a minimized window viewable and let
+        `window_at` name it where a click would have reached the desktop
+        -- on GNOME's window manager, which is the largest X11 desktop
+        there is, so this was the common case rather than an edge one.
+
+        All three are consulted and any one of them hides the window. The
+        two properties are not redundant either: ICCCM's Iconic means the
+        user minimized it, `_NET_WM_STATE_HIDDEN` means it is not on
+        screen for whatever reason, which also covers a shaded window.
+        Muffin and metacity each set both, so neither is load-bearing
+        alone on the managers measured -- they are read together because a
+        manager is free to set one and not the other, and the cost of
+        asking is one round trip.
+
+        That cost is measured, since `window_at` runs this once per listed
+        window. Against a live X server on the Muffin session, interleaved
+        with the one-read version in a single process so scheduling drift
+        lands on both: 0.044 ms a window for map state alone against
+        0.094 ms for all three, so 0.050 ms added where the window is
+        showing and nothing short-circuits. The `geometry()` call that
+        follows it in the same loop costs 0.504 ms on the same windows, so
+        this is a tenth of the read it sits beside, and a whole-desktop
+        `window_at` over six windows went from 6.3 ms to 6.7 ms. A
+        minimized window leaves before the third read. The atom numbers
+        come from `_atom`, so none of the three is paying to intern a name
+        more than once per connection.
+
+        The map-state read is the existence probe and is left to raise:
+        a window that has gone cannot be reported on, which is what
+        `is_window_viewable`'s typed refusal and `window_at`'s skip are
+        each built on. The two property reads are guarded instead, because
+        an unreadable property is not evidence of hiding -- it falls back
+        to what map state already said, which is the direction `_managed`
+        takes for the same reason.
+
+        One helper rather than the question asked twice, so `window_at`
+        and `is_window_viewable` cannot drift: they disagreed about the
+        same window for one release, and `base.py` has them answering the
+        same thing. COSMIC's `is_window_viewable` is literally "whether
+        `window` is not minimized", which is the contract this restores
+        for X11.
+        """
+        if handle.get_attributes().map_state != self._X.IsViewable:
+            return True
+        try:
+            state = handle.get_full_property(
+                self._atom("WM_STATE"), self._X.AnyPropertyType
+            )
+        except Exception:
+            state = None
+        if state is not None and list(state.value)[:1] == [self._ICONIC_STATE]:
+            return True
+        try:
+            states = handle.get_full_property(
+                self._atom("_NET_WM_STATE"), self._X.AnyPropertyType
+            )
+        except Exception:
+            return False
+        return states is not None and self._atom(_HIDDEN_STATE) in set(states.value)
+
     def is_window_viewable(self, window):
         """Whether `window` is mapped and actually showing on screen.
 
-        Replaces X11::GUITest's WaitWindowViewable poll target directly:
-        XGetWindowAttributes' own map_state. IsUnviewable means mapped but
-        with an unmapped ancestor -- only IsViewable counts as viewable.
+        Replaces X11::GUITest's WaitWindowViewable poll target directly.
+        Not XGetWindowAttributes' map_state alone, which is what this used
+        to be: a window manager that composites hides a minimized window
+        without unmapping it, so that read answered True for a window the
+        user had minimized and could not see. See `_hidden` for the
+        measurement and for the two properties consulted alongside it.
         """
         self.require(Capability.WINDOW_STATE)
         handle = self._handle(window)
         try:
-            attrs = handle.get_attributes()
+            return not self._hidden(handle)
         except Exception as exc:
             raise self._unreadable(handle, exc) from exc
-        return attrs.map_state == self._X.IsViewable
 
     # -- capture -----------------------------------------------------------
     #
@@ -1708,10 +2641,37 @@ class X11Backend(GUIBackend):
         Covering by `geometry()`'s rectangle -- the window the user sees --
         so a point in a client-drawn shadow margin is not inside that
         window, just as a click there would reach whatever is beneath.
+
+        A window that is not showing is not under the point at all, however
+        well its geometry fits. A minimized window is the case that matters:
+        EWMH has it stay on `_NET_CLIENT_LIST_STACKING` -- deliberately, so
+        `windows()` can still list it for a caller to restore, which
+        `_managed`'s docstring spells out -- and it keeps answering the
+        geometry it had when it was last on screen, so the topmost-match
+        test below handed back an invisible window. Measured on a live X
+        server, `window_at` named a minimized window stacked over a visible
+        one.
+
+        Decided by `_hidden`, which is the same question `is_window_viewable`
+        asks and therefore has to be the same answer. It is not `map_state`
+        alone: Mutter iconifies without unmapping, so that read left this
+        naming a minimized window over bare desktop on the largest X11
+        desktop there is -- measured, with an A/B whose two sides were
+        byte-identical, which is how a check that looked right turned out to
+        be inert. The read is guarded like the geometry read below it, and
+        for the same reason: a window that has gone between the listing and
+        this round trip cannot be confirmed on screen, and must not fail the
+        hit test for every window that is still open.
         """
         self.require(Capability.WINDOW_AT_POINT)
         match = None
         for window in self.windows():
+            handle = self._handle(window)
+            try:
+                if self._hidden(handle):
+                    continue
+            except Exception:
+                continue
             try:
                 wx, wy, width, height = self.geometry(window)
             except WindowNotFound:

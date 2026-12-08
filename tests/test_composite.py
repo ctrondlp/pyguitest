@@ -6,10 +6,16 @@ different members.
 """
 
 import inspect
+import os
+import tempfile
 import unittest
 import warnings
+from unittest import mock
 
-from pyguitest.backends.base import GUIBackend, Window
+from pyguitest import tools
+from pyguitest.backends import capture as capture_module
+from pyguitest.backends.base import GUIBackend, Screen, Window
+from pyguitest.backends.capture import ToolCaptureBackend
 from pyguitest.backends.composite import (
     _WINDOW_ARGUMENT,
     CaptureFallbackWarning,
@@ -17,6 +23,13 @@ from pyguitest.backends.composite import (
 )
 from pyguitest.capabilities import Capability, CapabilitySet
 from pyguitest.errors import CapabilityUnsupported, PyGUITestError
+from pyguitest.png import write_rgb
+
+SHOT = os.path.join(tempfile.gettempdir(), "pyguitest-composite-shot.png")
+"""Where the stub tools in this file actually write.
+
+Under the platform's own temp directory rather than a literal `/tmp`: the
+fake runner really does open it."""
 
 
 class Fake(GUIBackend):
@@ -170,6 +183,49 @@ class TestComposite(unittest.TestCase):
         with self.assertRaises(CapabilityUnsupported) as ctx:
             composite.capture()
         self.assertIs(ctx.exception.capability, Capability.SCREEN_CAPTURE)
+
+    def test_desktop_region_answers_the_inherited_none_rather_than_raising(self):
+        # desktop_region is the one dispatched operation whose GUIBackend
+        # body is a real, documented answer -- None, "the capture starts at
+        # screen (0, 0) at one pixel per unit" -- not a raising stub. A
+        # member declaring SCREEN_INFO without overriding it (every Linux
+        # backend) answers None used bare, so the composite must not be the
+        # one shape that raises CapabilityUnsupported instead.
+        screens = Fake("x11", {Capability.SCREEN_INFO}, marker="x11")
+        composite = CompositeBackend([screens, self.input])
+        self.assertIsNone(composite.desktop_region())
+
+    def test_desktop_region_is_none_with_no_screen_info_member_too(self):
+        # Parity with a bare backend again: GUIBackend.desktop_region never
+        # requires SCREEN_INFO, so even a member that lacks the capability
+        # answers None -- a composite of such members must do the same.
+        self.assertIsNone(self.composite.desktop_region())
+
+    def test_desktop_region_still_routes_to_a_member_that_overrides_it(self):
+        # The documented default must not shadow a real answer: a member
+        # that genuinely knows the desktop rectangle (Windows' virtual
+        # desktop, macOS' main display in points) is still the provider.
+        class VirtualDesktop(Fake):
+            def desktop_region(self):
+                return (-1920, 0, 3840, 1080)
+
+        screens = VirtualDesktop("win", {Capability.SCREEN_INFO}, marker="win")
+        composite = CompositeBackend([screens, self.input])
+        self.assertEqual(composite.desktop_region(), (-1920, 0, 3840, 1080))
+
+    def test_close_continues_past_a_member_that_fails_to_close(self):
+        # One member failing to close -- its process already gone, its
+        # socket torn down -- must not leak every later member's resources,
+        # an open /dev/uinput device among them in the real case.
+        class Explosive(Fake):
+            def close(self):
+                raise RuntimeError("already torn down")
+
+        failing = Explosive("ipc", {Capability.WINDOW_EVENTS}, marker="ipc")
+        composite = CompositeBackend([failing, self.elements, self.input])
+        composite.close()
+        self.assertTrue(self.elements.closed)
+        self.assertTrue(self.input.closed)
 
     def test_capture_region_unsupported_tries_the_next_member_without_caching(self):
         # The third capture outcome, distinct from a cached mechanism failure
@@ -1983,3 +2039,201 @@ class TestWindowIdentityAcrossMembers(unittest.TestCase):
             Window(handle=1, backend=bare),
             Window(handle=1, backend=Fake("x11", {Capability.WINDOW_LIST})),
         )
+
+
+class TestTheCompositeLendsItsLogicalEnvelope(unittest.TestCase):
+    """A scaled session the capture member cannot measure on its own.
+
+    `fit_to_capture` converts a logical region into the device pixels of
+    a scaled screenshot, and it can only do that against a *logical
+    desktop size*. A capture backend has no way to learn one: a
+    screenshot tool knows pixels and nothing else, and the Screenshot
+    portal answers a file and nothing else. Asked alone, the only source
+    either has is Mutter's own DisplayConfig -- so the conversion reached
+    GNOME and nowhere else, and a KDE session at 150% using spectacle or
+    the portal went on cropping the wrong rectangle in silence.
+
+    The composite is where the missing half already is. It is the single
+    funnel every region crop passes through (see `_grab`), and it can
+    reach its own SCREEN_INFO member, whose `screens()` reports logical
+    sizes on every backend that provides it. So it lends what it knows to
+    the member doing the cropping, and the capture backends stay as they
+    are: no new argument on `capture()`, and a backend used bare keeps
+    exactly the probe it had.
+    """
+
+    SPECTACLE = next(t for t in tools.CAPTURE_TOOLS if t.name == "spectacle")
+
+    def setUp(self):
+        # No Mutter: this is the KDE/wlroots shape, where the only
+        # envelope available is the one the composite can supply. Patched
+        # at the probe rather than at `logical_envelope`, so the real
+        # preference order is what runs.
+        self.mutter = mock.patch.object(
+            capture_module._displayconfig, "layout_size", return_value=None
+        )
+        self.mutter.start()
+        self.addCleanup(self.mutter.stop)
+        self.calls = []
+
+    def _screen(self, index, width, height, scale=1.0):
+        return Screen(index=index, width=width, height=height, scale=scale)
+
+    def _info(self, screens, name="kscreen"):
+        """A SCREEN_INFO member reporting `screens`, counting its calls."""
+        outer = self
+
+        class Info(Fake):
+            def screens(self):
+                outer.calls.append("screens")
+                if isinstance(screens, Exception):
+                    raise screens
+                return list(screens)
+
+        return Info(name, {Capability.SCREEN_INFO})
+
+    def _capturer(self, device_size):
+        """A real ToolCaptureBackend whose tool writes a PNG of that size."""
+
+        def runner(argv):
+            self.calls.append(argv)
+            if argv[0] in ("magick", "convert"):
+                with open(argv[-1], "wb") as handle:
+                    handle.write(b"\x89PNG\r\n\x1a\n")
+            else:
+                width, height = device_size
+                write_rgb(argv[-1], width, height, (bytes(3 * width),) * height)
+            return argv
+
+        return ToolCaptureBackend(self.SPECTACLE, runner=runner)
+
+    def _cropped(self, composite, region):
+        """The `-crop` argument the crop command was handed."""
+        composite.capture(path=SHOT, region=region)
+        crop = next(c for c in self.calls if c and c[0] in ("magick", "convert"))
+        return crop[crop.index("-crop") + 1]
+
+    def test_a_single_output_session_at_150_percent_crops_in_device_pixels(self):
+        # KWin at 150% on a 1920x1080 panel: kscreen reports one logical
+        # 1280x720 output, spectacle writes 1920x1080 pixels, and the
+        # region is in the logical units `geometry()` answers in.
+        composite = CompositeBackend(
+            [
+                self._info([self._screen(0, 1280, 720, scale=1.5)]),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "300x150+150+150"
+        )
+
+    def test_an_unscaled_single_output_session_is_cropped_exactly_as_before(self):
+        # The whole fleet. The region must reach the crop untouched, and
+        # it is the same assertion as the bare-backend case.
+        composite = CompositeBackend(
+            [self._info([self._screen(0, 1920, 1080)]), self._capturer((1920, 1080))]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "200x100+100+100"
+        )
+
+    def test_mutters_own_answer_is_preferred_over_the_screens_fallback(self):
+        # DisplayConfig is multi-output aware where `screens()` cannot be,
+        # so it answers first wherever it answers at all -- and then
+        # `screens()` is never even asked, which is what keeps this free
+        # on the desktop that already worked.
+        self.mutter.stop()
+        with mock.patch.object(
+            capture_module._displayconfig, "layout_size", return_value=(1280, 720)
+        ):
+            composite = CompositeBackend(
+                [
+                    self._info([self._screen(0, 999, 999)]),
+                    self._capturer((1920, 1080)),
+                ]
+            )
+            cropped = self._cropped(composite, (100, 100, 200, 100))
+        self.mutter.start()
+        self.assertEqual(cropped, "300x150+150+150")
+        self.assertNotIn("screens", self.calls)
+
+    def test_a_multi_output_session_without_mutter_is_left_as_it_was(self):
+        # `Screen` carries no origin, so a bounding box cannot be built
+        # out of two of them -- the sizes alone cannot say whether the
+        # outputs sit side by side, stacked, or mirrored. Rather than
+        # guess an envelope, this leaves the old behaviour in place.
+        composite = CompositeBackend(
+            [
+                self._info(
+                    [self._screen(0, 1280, 720, 1.5), self._screen(1, 1920, 1080)]
+                ),
+                self._capturer((3200, 1080)),
+            ]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "200x100+100+100"
+        )
+
+    def test_a_screen_info_member_that_raises_does_not_fail_the_capture(self):
+        # The envelope is an improvement on the crop, not a precondition
+        # for it: a kscreen call that fails must leave the capture doing
+        # what it did before, not turn a working screenshot into an error.
+        composite = CompositeBackend(
+            [
+                self._info(PyGUITestError("kscreen is not running")),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "200x100+100+100"
+        )
+
+    def test_a_composite_with_no_screen_info_member_is_unchanged(self):
+        composite = CompositeBackend(
+            [
+                Fake("input:ydotool", {Capability.TEXT_ENTRY}),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "200x100+100+100"
+        )
+
+    def test_a_member_declaring_screen_info_without_screens_is_skipped(self):
+        # The same shape `_INHERITED_DEFAULT` exists for: a declared
+        # capability is not an implementation, and the inherited
+        # `screens()` raises.
+        composite = CompositeBackend(
+            [
+                Fake("declares-only", {Capability.SCREEN_INFO}),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "200x100+100+100"
+        )
+
+    def test_a_whole_screen_capture_never_asks_for_an_envelope(self):
+        # Nothing is cropped, so nothing needs converting -- and the
+        # lookup is lazy precisely so this path pays nothing for it.
+        composite = CompositeBackend(
+            [
+                self._info([self._screen(0, 1280, 720, 1.5)]),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        composite.capture(path=SHOT)
+        self.assertNotIn("screens", self.calls)
+
+    def test_the_hint_does_not_outlive_the_capture_it_was_lent_for(self):
+        # It is lent for the duration of one member's capture and taken
+        # back afterwards, so a later bare call cannot be answered with a
+        # stale envelope from whatever composite ran last.
+        composite = CompositeBackend(
+            [
+                self._info([self._screen(0, 1280, 720, 1.5)]),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        self._cropped(composite, (100, 100, 200, 100))
+        self.assertIsNone(capture_module.logical_envelope())

@@ -7,6 +7,7 @@ can always name one, and detection is only the default.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 
@@ -150,9 +151,13 @@ def _combine(members):
     except BaseException:
         # Every already-built member -- an open X display, a uinput device,
         # a live IPC socket -- would otherwise be dropped without close() if
-        # composing them failed.
+        # composing them failed. Each close is best-effort (the shape
+        # Session.drag uses for its own cleanup): one member failing to
+        # close must neither leak the members after it nor replace the
+        # composing failure as the error the caller sees.
         for member in members:
-            member.close()
+            with contextlib.suppress(Exception):
+                member.close()
         raise
 
 
@@ -206,8 +211,13 @@ def _build_named(environment, names, options):
                 raise BackendUnavailable(f"backend {name!r} cannot drive this session")
             built.append(backend)
     except BaseException:
+        # Cleanup only, as above -- and best-effort per member, _combine's
+        # shape: one backend failing to close must neither leak the ones
+        # built after it nor replace the factory's own error, which is the
+        # specific answer the caller named this backend to get.
         for backend in built:
-            backend.close()
+            with contextlib.suppress(Exception):
+                backend.close()
         raise
     return built
 

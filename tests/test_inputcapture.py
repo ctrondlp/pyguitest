@@ -70,7 +70,16 @@ class FakeInputCaptureSession:
         restore_token=None,
         timeout_on_wait=False,
         failed_barriers=(),
+        fail_on=(),
     ):
+        self.fail_on = set(fail_on)
+        """Steps that answer with a raw libei PortalError.
+
+        Every one of these can fail against a real compositor -- a session
+        closed under it, a malformed reply, a barrier request refused at
+        the protocol level -- and only `wait_for_activation` was ever
+        wrapped, so the rest leaked `libei.portal`'s own exception type
+        straight through this module's stated contract."""
         self.restore_token = restore_token
         self._zones = [(1920, 1080, 0, 0)] if zones is None else zones
         self._zone_set = zone_set
@@ -82,22 +91,32 @@ class FakeInputCaptureSession:
         self.calls: list[tuple] = []
         self.closed = False
 
+    def _maybe_fail(self, step):
+        """Raise libei's own error for a step a test asked to fail."""
+        if step in self.fail_on:
+            raise FakePortalError(f"the compositor rejected {step}")
+
     def zones(self, timeout=60.0):
         self.calls.append(("zones",))
+        self._maybe_fail("zones")
         return self._zone_set, list(self._zones)
 
     def set_pointer_barriers(self, barriers, zone_set, timeout=60.0):
         self.calls.append(("set_pointer_barriers", barriers, zone_set))
+        self._maybe_fail("set_pointer_barriers")
         return list(self._failed_barriers)
 
     def enable(self, timeout=60.0):
         self.calls.append(("enable",))
+        self._maybe_fail("enable")
 
     def disable(self, timeout=60.0):
         self.calls.append(("disable",))
+        self._maybe_fail("disable")
 
     def release(self, activation_id, cursor_position=None, timeout=60.0):
         self.calls.append(("release", activation_id, cursor_position))
+        self._maybe_fail("release")
 
     def wait_for_activation(self, timeout=None):
         self.calls.append(("wait_for_activation", timeout))
@@ -423,6 +442,70 @@ class TestWaitForPointerActivation(InputCaptureTestCase):
             c for c in self.session.calls if c[0] == "set_pointer_barriers"
         )
         self.assertEqual(barriers_call[1], [])
+
+
+class TestNoRawLibeiErrorEscapes(InputCaptureTestCase):
+    """A raw libei exception is not part of this API -- for every call.
+
+    The module says so in `wait_for_pointer_activation`'s own handler, and
+    `negotiate()` keeps it too, but the five other session calls that
+    method makes were unguarded: a `libei.portal.PortalError` from
+    `zones()`, `set_pointer_barriers()`, `enable()`, `release()` or
+    `disable()` went straight past this package's error model to the
+    caller, who cannot catch what they were never told about -- and for
+    `release()` it also skipped the `disable()` on the next line, leaving
+    the user's pointer captured away from their own desktop after a
+    failure.
+    """
+
+    def _gui(self, **kwargs):
+        session = FakeInputCaptureSession(**kwargs)
+        with mock.patch.object(
+            self.portal.InputCaptureSession, "negotiate", return_value=session
+        ):
+            return self.module.InputCaptureBackend(), session
+
+    def test_a_portal_error_from_any_step_is_this_packages_own_error(self):
+        for step in (
+            "zones",
+            "set_pointer_barriers",
+            "enable",
+            "release",
+            "disable",
+        ):
+            with self.subTest(step=step):
+                gui, _session = self._gui(fail_on={step})
+                with self.assertRaises(PyGUITestError) as ctx:
+                    gui.wait_for_pointer_activation(timeout=5.0)
+                self.assertNotIsInstance(ctx.exception, FakePortalError)
+                self.assertIn(step, str(ctx.exception))
+
+    def test_a_failing_release_still_hands_input_back(self):
+        # Release is the call that ends the capture for this activation and
+        # disable is what unarms the barriers; one failing must not skip
+        # the other, or the pointer stays diverted from the desktop.
+        gui, session = self._gui(fail_on={"release"})
+        with self.assertRaises(PyGUITestError):
+            gui.wait_for_pointer_activation(timeout=5.0)
+        self.assertIn("disable", [call[0] for call in session.calls])
+
+    def test_a_release_failure_is_what_the_caller_hears_about(self):
+        # Both calls failing: the one that actually broke is release, and a
+        # plain `finally` would have replaced it with disable's error --
+        # the same trap `type_text`'s unwinding avoids in uinput.py.
+        gui, _session = self._gui(fail_on={"release", "disable"})
+        with self.assertRaises(PyGUITestError) as ctx:
+            gui.wait_for_pointer_activation(timeout=5.0)
+        self.assertIn("release", str(ctx.exception))
+
+    def test_a_barrier_refusal_at_the_protocol_level_never_enables(self):
+        # Distinct from the compositor refusing the barriers it was given
+        # (reported in the return value, covered above): here the call
+        # itself failed, so there is nothing armed and nothing to wait for.
+        gui, session = self._gui(fail_on={"set_pointer_barriers"})
+        with self.assertRaises(PyGUITestError):
+            gui.wait_for_pointer_activation(timeout=5.0)
+        self.assertNotIn("enable", [call[0] for call in session.calls])
 
 
 class TestClose(InputCaptureTestCase):
