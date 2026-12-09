@@ -6,6 +6,7 @@ one, and the capability set is how a caller discovers the difference.
 """
 
 import array
+import itertools
 import os
 import struct
 import sys
@@ -2420,8 +2421,17 @@ class TestInput(X11TestCase):
 
         reads = []
         self.gui._read_active_group = lambda: (reads.append(1), 0)[1]
+        # The clock is driven rather than the host's taken on trust. Four
+        # characters through a fake keymap finish well inside one tick of
+        # Windows' `time.monotonic`, whose resolution is 15.6 ms against
+        # Linux's 1 ns -- so every reading in the call came back *equal*,
+        # a pin shortened to nothing still looked unexpired, and this
+        # failed on Windows alone for the clock's reasons and not the
+        # pin's. A step per reading ages the pin out wherever it runs.
+        ticks = itertools.count(1000.0, 1.0)
         with mock.patch.object(x11_module, "_GROUP_PIN_SECONDS", 0.0):
-            self.gui.type_text("aaaa")
+            with mock.patch.object(x11_module.time, "monotonic", lambda: next(ticks)):
+                self.gui.type_text("aaaa")
         self.assertGreater(
             len(reads), 1, "an aged-out pin was reused for the whole string"
         )
