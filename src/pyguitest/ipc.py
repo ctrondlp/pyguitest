@@ -364,7 +364,8 @@ class SwaySocket:
         if self._expired(deadline):
             # Nothing is sent at all: a half-done handshake would leave an
             # acknowledgement pending for the next request() to trip over.
-            return self._unsubscribed()
+            # And nothing is torn down either -- see `_no_stream`.
+            return self._no_stream()
         self._send(SUBSCRIBE, json.dumps(list(events)))
         self._subscribed = True
         if not self._acknowledged(deadline):
@@ -390,6 +391,27 @@ class SwaySocket:
         """
         self._subscribed = False
         self._queued_events.clear()
+        self._sock.settimeout(DEFAULT_TIMEOUT)
+        return iter(())
+
+    def _no_stream(self):
+        """An empty stream that leaves an existing subscription alone.
+
+        `_unsubscribed`'s counterpart, for the one path that sends no
+        SUBSCRIBE at all: a call whose budget was already spent. The two
+        looked interchangeable -- both answer with no events -- but the i3
+        IPC has no unsubscribe, so a connection that subscribed earlier is
+        still subscribed, and sway goes on sending to it. `_subscribed` is
+        what makes `request` queue the events it reads instead of dropping
+        them, so tearing that state down because *this* call had no budget
+        left silenced a live subscription and discarded what it had
+        already collected -- a `wait_for_window` whose timeout had run out
+        taking the previous one down with it.
+
+        The timeout is still restored, for the reason `_unsubscribed`
+        gives: a request() afterwards must be protected by
+        DEFAULT_TIMEOUT.
+        """
         self._sock.settimeout(DEFAULT_TIMEOUT)
         return iter(())
 
@@ -627,6 +649,14 @@ class SwayCLI:
             descriptor = stdout.fileno()
             while True:
                 while "\n" in buffer:
+                    if deadline is not None and deadline - time.monotonic() <= 0:
+                        # "Until `deadline`" has to hold for a line already
+                        # in hand, too. One read can take a backlog of
+                        # several, and the consumer acts on each one it is
+                        # handed -- so draining the buffer regardless let a
+                        # busy stream deliver events well past the budget
+                        # the caller asked to be bounded by.
+                        return
                     line, buffer = buffer.split("\n", 1)
                     yield line + "\n"
                 if deadline is not None:
@@ -995,18 +1025,36 @@ class NiriSocket:
         sock.sendall(json.dumps(request).encode() + b"\n")
 
     @staticmethod
-    def _lines(sock, pending=b""):
+    def _lines(sock, pending=b"", deadline=None):
         """Yield complete lines from `sock`, buffering partial reads.
 
         Every reply and every event is one line, but nothing guarantees a
         recv() lands on that boundary -- a long window list arrives in
         several chunks, and two events can arrive in one.
+
+        `deadline` is a time.monotonic() value, and it is **this
+        generator** that applies it, before every recv() and before every
+        line handed over. Its caller cannot: one `next()` here can cost
+        several recv() calls, so a timeout the caller set per line was a
+        fresh full budget for each fragment, and a peer dribbling bytes
+        with no newline among them could hold the read open indefinitely
+        under a deadline that had long passed. None leaves the socket's
+        own timeout alone, which is what `request` wants -- whatever
+        `_connect` set -- and lets `event_stream` block indefinitely when
+        it was given no budget.
         """
         while True:
             while b"\n" in pending:
+                if deadline is not None and deadline - time.monotonic() <= 0:
+                    return
                 line, pending = pending.split(b"\n", 1)
                 if line.strip():
                     yield line
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                sock.settimeout(remaining)
             chunk = sock.recv(8192)
             if not chunk:
                 if pending.strip():
@@ -1063,33 +1111,29 @@ class NiriSocket:
                     return
                 sock.settimeout(remaining)
             self._send(sock, "EventStream")
-            lines = self._lines(sock)
+            # One generator across both reads below, not two. Its buffer
+            # holds whatever arrived alongside the acknowledgement, and
+            # events do arrive in the same recv() as it -- a second
+            # generator built for the event loop would start with an empty
+            # buffer and those events would be gone. It also owns the
+            # socket timeout from here on, recomputing it before every
+            # recv(): see `_lines`.
+            lines = self._lines(sock, deadline=deadline)
             try:
-                while True:
-                    if deadline is not None:
-                        # Recomputed per read, not set once: `_lines` can call
-                        # recv several times before a whole line arrives, and a
-                        # single timeout applied to each of them lets a stream
-                        # of fragments keep the handshake alive long past the
-                        # caller's budget.
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            return
-                        sock.settimeout(remaining)
-                    line = next(lines, None)
-                    if line is None:
-                        return
-                    _niri_reply(json.loads(line))  # the "Handled" acknowledgement
-                    break
+                line = next(lines, None)
             except TimeoutError:
                 return
+            if line is None:
+                return
+            _niri_reply(json.loads(line))  # the "Handled" acknowledgement
             while True:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return
-                    sock.settimeout(remaining)
-                else:
+                if deadline is None:
+                    # No budget means wait indefinitely for events, where
+                    # `_connect` left DEFAULT_TIMEOUT on the socket for the
+                    # request/reply life it was opened for. Lowered only
+                    # here, past the handshake, so an unbounded caller is
+                    # still not left hanging on a compositor that never
+                    # acknowledges the subscription at all.
                     sock.settimeout(None)
                 try:
                     line = next(lines)

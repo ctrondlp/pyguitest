@@ -211,7 +211,12 @@ class FakeProxy:
 
     def __init__(self, windows=None, connection=None):
         self.windows = list(windows) if windows is not None else [_EDITOR, _BROWSER]
+        self._appears_after = None
+        self._list_fails = False
+        self._list_calls = 0
         self.calls = []
+        self.timeouts = []
+        """(method, timeout_ms) per call, so a cap can be asserted on."""
         self._connection = connection or FakeConnection()
 
     def get_connection(self):
@@ -220,11 +225,42 @@ class FakeProxy:
     def call_sync(self, method, parameters, flags, timeout, cancellable):
         args = parameters.value if parameters is not None else None
         self.calls.append((method, args))
+        self.timeouts.append((method, timeout))
         handler = getattr(self, f"_{method}")
         return handler(*(args or ()))
 
+    def arm_after_the_next_scan(self, appears=None, list_fails=False):
+        """Arm behaviour that starts one `ListWindows` call from now.
+
+        The sequence `wait_for_window` has to survive: its scan misses a
+        window that opens behind it, and the live recheck that follows an
+        event then confirms it. `appears` is a window reported from the
+        call *after* the next one, so the next -- the wait's own scan --
+        still misses it. A test that appends to `windows` instead hands
+        the window to the scan, which answers from it and leaves the whole
+        event path untested: those tests all passed with event reading
+        removed entirely.
+
+        `list_fails` makes those later calls raise instead, standing in
+        for a recheck that does not answer in time.
+
+        Counted from here rather than from the fake's birth, because the
+        harness has already called `ListWindows` once by the time a test
+        body runs.
+        """
+        self._appears_after = appears
+        self._list_fails = list_fails
+        self._list_calls = 0
+
     def _ListWindows(self):
-        return FakeReply((list(self.windows),))
+        self._list_calls += 1
+        later = self._list_calls > 1
+        if later and self._list_fails:
+            raise RuntimeError("ListWindows timed out")
+        windows = list(self.windows)
+        if later and self._appears_after is not None:
+            windows.append(self._appears_after)
+        return FakeReply((windows,))
 
     def _index(self, wid):
         for i, window in enumerate(self.windows):
@@ -812,10 +848,6 @@ class TestScreens(unittest.TestCase):
         self.assertIs(ctx.exception.capability, Capability.SCREEN_INFO)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CapturingProxy(FakeProxy):
     """A FakeProxy whose extension implements CaptureWindow.
 
@@ -1164,13 +1196,15 @@ class TestWindowEvents(GnomeShellTestCase):
         # now checked against the live list before it is returned, because an
         # event can describe a window that has already closed. See
         # `_still_open`.
-        self.proxy.windows.append(_TERMINAL)
+        # Listed only from the second call on, so the initial scan misses it
+        # and the match has to come from the event stream.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
         self.driver.scripted.append(("new", 3, "Terminal"))
         found = self.gui.wait_for_window("Term", timeout=1)
         self.assertEqual(found.title, "Terminal")
 
     def test_wait_for_window_ignores_a_close_event(self):
-        self.proxy.windows.append(_TERMINAL)
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
         self.driver.scripted.extend([("close", 1, "Editor"), ("new", 3, "Terminal")])
         found = self.gui.wait_for_window("Terminal", timeout=1)
         self.assertEqual(found.title, "Terminal")
@@ -1191,10 +1225,69 @@ class TestWindowEvents(GnomeShellTestCase):
 
     def test_a_later_live_match_is_still_returned_after_a_stale_one(self):
         # Waiting past the stale event must not cost the real one behind it.
-        self.proxy.windows.append(_TERMINAL)
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
         self.driver.scripted.extend([("title", 9, "Terminal"), ("new", 3, "Terminal")])
         found = self.gui.wait_for_window("Terminal", timeout=1)
         self.assertEqual(found.handle, 3)
+
+    def test_the_live_recheck_is_capped_at_the_remaining_wait(self):
+        """From PR #91 review: the recheck must fit the caller's budget.
+
+        It is a second synchronous call, and it used to go out carrying the
+        module-wide `_CALL_TIMEOUT_MS`. Skipping it once the budget was
+        spent was not enough: with any budget left at all, a shell slow to
+        answer could overrun the documented timeout by most of five
+        seconds.
+        """
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        found = self.gui.wait_for_window("Term", timeout=0.4)
+        self.assertEqual(found.title, "Terminal")
+        # The scan goes out uncapped -- it runs before any of the budget is
+        # spent -- and the recheck behind it is the capped one.
+        recheck = [t for method, t in self.proxy.timeouts if method == "ListWindows"][
+            -1
+        ]
+        self.assertLessEqual(recheck, 400)
+        self.assertGreater(recheck, 0, "zero means `no timeout` to GDBus")
+
+    def test_an_uncapped_wait_leaves_the_module_timeout_alone(self):
+        # timeout=None is "wait as long as it takes", so there is no budget
+        # to cap against and the call keeps the module-wide ceiling.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        self.gui.wait_for_window("Term")
+        recheck = [t for method, t in self.proxy.timeouts if method == "ListWindows"][
+            -1
+        ]
+        from pyguitest.backends import gnomeshell
+
+        self.assertEqual(recheck, gnomeshell._CALL_TIMEOUT_MS)
+
+    def test_a_per_call_cap_can_only_shorten_the_module_timeout(self):
+        # A caller working to a longer deadline than the module ceiling
+        # does not get to raise it.
+        from pyguitest.backends import gnomeshell
+
+        self.gui._list_windows(timeout_ms=99999)
+        self.assertEqual(
+            self.proxy.timeouts[-1], ("ListWindows", gnomeshell._CALL_TIMEOUT_MS)
+        )
+
+    def test_a_recheck_that_cannot_answer_returns_the_window(self):
+        """An unverifiable recheck must not raise out of the wait.
+
+        A capped call that does not answer leaves the question open. That
+        is where this stood before the recheck existed -- the event was
+        taken at its word -- and the caller's own next call still reports a
+        shell that is genuinely gone. Raising from a wait documented to
+        answer within its timeout would be the worse of the two.
+        """
+        # The scan still answers; only the recheck behind it fails.
+        self.proxy.arm_after_the_next_scan(list_fails=True)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        found = self.gui.wait_for_window("Term", timeout=0.4)
+        self.assertEqual(found.title, "Terminal")
 
     def test_wait_for_window_times_out_to_none(self):
         self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
@@ -1228,14 +1321,12 @@ class TestWindowEventsWithNoContextPushed(unittest.TestCase):
     def test_events_still_arrive(self):
         # Listed as well as announced: a match is checked against the live
         # window list before being returned -- see `_still_open`.
-        self.proxy.windows.append(_TERMINAL)
+        # Listed only from the second call on, so the initial scan misses it
+        # and the match has to come from the event stream.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
         self.driver.scripted.append(("new", 3, "Terminal"))
         found = self.gui.wait_for_window("Term", timeout=1)
         self.assertEqual(found.title, "Terminal")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestSafeWrite(unittest.TestCase):
@@ -1312,3 +1403,7 @@ class TestSafeWrite(unittest.TestCase):
         extension_dir = self.SCRIPT.parent / "pyguitest-window-control@pyguitest.local"
         shipped = sorted(p.name for p in extension_dir.glob("*.js"))
         self.assertEqual(shipped, ["extension.js", "safewrite.js"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -389,9 +389,36 @@ class X11Backend(GUIBackend):
             and self.environment.session_type is SessionType.XWAYLAND
         )
 
-    @property
-    def _manages_this_screen(self):
-        """Whether *any* window manager owns this screen, EWMH or not.
+    def _screen_number_of(self, handle):
+        """The X screen `handle` sits on, or the default screen's number.
+
+        Separate X screens -- the `:0.1` of a `:0.0` -- each have their
+        own root window, their own manager and their own `WM_S<n>`
+        selection, and `windows()` lists across every one of them (see
+        its `screen_count` loop). So "which screen" is a question about
+        the window, not about the connection, and the default screen is
+        only the right answer for a window that happens to be on it.
+
+        The window's root comes from `query_tree`, which is one round
+        trip and reads nothing the manager has to have set. Falls back to
+        the default screen for a handle that cannot be read at all --
+        destroyed, or from another backend's namespace -- rather than
+        raising here: the callers below are deciding which *protocol* to
+        use, and their own operation reports a window that has gone.
+        """
+        with contextlib.suppress(Exception):
+            root = handle.query_tree().root
+            for index in range(self._display.screen_count()):
+                # python-xlib compares two resource objects on one display
+                # by resource id (Xlib.xobject.resource.Resource.__eq__),
+                # so this is an identity test on the window and not on the
+                # wrapper the connection happened to hand back.
+                if self._display.screen(index).root == root:
+                    return index
+        return self._display.get_default_screen()
+
+    def _manages_screen(self, handle):
+        """Whether *any* window manager owns `handle`'s screen, EWMH or not.
 
         `_has_window_manager` answers the narrower question the four
         `_NEEDS_WINDOW_MANAGER` operations need: is there an **EWMH**
@@ -404,6 +431,13 @@ class X11Backend(GUIBackend):
         stop. ICCCM 2.8 has a manager acquire ownership of the
         `WM_S<screen>` selection, so that is what is asked here.
 
+        Asked for the screen the *window* is on. `WM_S0` of the default
+        screen was close enough for the one-screen desktop, and wrong for
+        the arrangement this backend otherwise supports: a window on
+        `:0.1` whose manager owns `WM_S1` answered "no manager" and took
+        the `UnmapWindow` path -- the withdraw, on a managed window,
+        which is the exact regression this check was added to prevent.
+
         Live and uncached, like `_advertises`: a manager can be started
         or replaced under a long-lived session, and this answer decides
         which protocol a request is sent in rather than merely which
@@ -413,7 +447,7 @@ class X11Backend(GUIBackend):
             return True
         with contextlib.suppress(Exception):
             selection = self._display.intern_atom(
-                f"WM_S{self._display.get_default_screen()}"
+                f"WM_S{self._screen_number_of(handle)}"
             )
             return bool(self._display.get_selection_owner(selection))
         return False
@@ -2048,7 +2082,7 @@ class X11Backend(GUIBackend):
         """
         self.require(Capability.WINDOW_MINIMIZE)
         handle = self._handle(window)
-        if self._manages_this_screen:
+        if self._manages_screen(handle):
             if minimized:
                 self._manager_request(
                     handle, _CHANGE_STATE_MESSAGE, [self._ICONIC_STATE, 0, 0, 0, 0]

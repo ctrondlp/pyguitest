@@ -536,6 +536,10 @@ class SwayBackend(_WindowBackend):
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
+        # The caller's own budget, so the liveness check below cannot
+        # outlast it: that check is another round trip, with a timeout of
+        # its own.
+        deadline = None if timeout is None else time.monotonic() + timeout
         subscriber, payloads = self._subscribe_window_events(timeout)
         with contextlib.closing(
             self._window_event_stream(subscriber, payloads)
@@ -547,12 +551,12 @@ class SwayBackend(_WindowBackend):
                 if (
                     event.change in ("new", "title")
                     and pattern.search(event.window.title)
-                    and self._still_open(event.window)
+                    and self._still_open(event.window, deadline)
                 ):
                     return event.window
         return None
 
-    def _still_open(self, window):
+    def _still_open(self, window, deadline=None):
         """Whether sway still lists `window`, asked by handle.
 
         By handle rather than by title, and against `windows()` rather
@@ -560,7 +564,21 @@ class SwayBackend(_WindowBackend):
         -- `geometry`, `activate_window`, `is_window_viewable` -- will be
         resolved against, so a window this answers True for is one the
         caller can act on.
+
+        Skipped once the caller's budget is spent, as
+        `GnomeShellBackend._still_open` and
+        `KWinEventsBackend._still_open` skip theirs: this is a `get_tree`
+        under `ipc.DEFAULT_TIMEOUT`, or a `swaymsg` process, and either
+        can run far longer than the timeout this wait documents.
+        Unverified is not "gone" -- the event said the window was there --
+        so it is taken at its word rather than discarded on the way out.
+        Not *capped* at the remaining time the way the GNOME call is: the
+        transports here take no per-call timeout, and one is not worth
+        threading through four of them for a check that only runs when a
+        title has already matched.
         """
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return True
         handle = self._handle(window)
         return any(w.handle == handle for w in self.windows())
 

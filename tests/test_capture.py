@@ -516,7 +516,13 @@ class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
         return ToolCaptureBackend(BY_NAME[tool], runner=runner)
 
     def _cropped(self, gui, region):
-        """The `-crop` argument the crop command was handed."""
+        """The `-crop` argument the crop command was handed.
+
+        Cleared first, so a test can ask about several regions in turn:
+        the count below is "this capture ran a crop", not "a crop has run
+        at some point".
+        """
+        self.calls.clear()
         gui.capture(path=SHOT, region=region)
         self.assertEqual(len(self.calls), 2, "the crop must have run")
         return self.calls[1][self.calls[1].index("-crop") + 1]
@@ -550,6 +556,32 @@ class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
         gui = self._backend(device_size=(1920, 1080), envelope=(1745, 982))
         # 110%: origin floored, far edge ceiled, as at every other scale.
         self.assertEqual(self._cropped(gui, (100, 100, 200, 80)), "221x89+110+110")
+
+    def test_a_whole_desktop_region_keeps_the_last_column(self):
+        """From PR #91 review: the midpoint can sit below the true scale.
+
+        2048x1536 of a 546x410 envelope is an exact 3.75, but the envelope
+        arrives rounded, so the interval the scale is solved in has a
+        midpoint of 3.749084 -- and 546 of those ceils to 2047. One column
+        of the image, lost from a region that asked for all of it, and the
+        clamp behind it only ever trims. A region covering the envelope
+        covers the image whatever the true scale is, so that edge is taken
+        as known rather than computed.
+        """
+        gui = self._backend(device_size=(2048, 1536), envelope=(546, 410))
+        self.assertEqual(self._cropped(gui, (0, 0, 546, 410)), "2048x1536+0+0")
+
+    def test_reaching_an_edge_cannot_shrink_or_overrun_the_crop(self):
+        # The rule is one-directional: it extends to the image's own edge
+        # and no further, and a region that stops short of the envelope is
+        # left to the arithmetic.
+        gui = self._backend(device_size=(2048, 1536), envelope=(546, 410))
+        # Right edge only: the bottom stops short and keeps its covering.
+        self.assertEqual(self._cropped(gui, (273, 0, 273, 200)), "1025x750+1023+0")
+        # Neither edge reached: untouched by this rule.
+        self.assertEqual(self._cropped(gui, (10, 10, 100, 100)), "376x376+37+37")
+        # The bottom edge, from an origin the rule must not move.
+        self.assertEqual(self._cropped(gui, (0, 205, 546, 205)), "2048x768+0+768")
 
     def test_a_one_pixel_rounding_disagreement_is_not_a_scale(self):
         # The other side of dropping the floor: a logical size is the mode
@@ -626,6 +658,27 @@ class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
         clamped = capture_module._clamp_region(scaled, (1080, 1920))
         self.assertEqual(clamped[:3], (0, 0, 1080))
         self.assertLessEqual(clamped[3], 1920)
+
+    def test_the_far_edge_rule_only_ever_extends(self):
+        """Asked of the function, not through the crop.
+
+        `fit_to_capture` clamps straight after it, which makes an
+        extension and a plain assignment produce the same crop -- so the
+        "only outwards" half of the rule is only visible here. It matters
+        because the rule must not depend on what runs after it: an
+        overhang belongs to the clamp, which exists to trim it with the
+        reasons for that already written down.
+        """
+        from pyguitest.backends import capture as capture_module
+
+        # A scaled rectangle that already overhangs, from a scale estimate
+        # a shade *above* the true factor. Left where it is.
+        self.assertEqual(
+            capture_module._reach_far_edges(
+                (0, 0, 2049, 1538), (0, 0, 546, 410), (546, 410), (2048, 1536)
+            ),
+            (0, 0, 2049, 1538),
+        )
 
     def test_the_clamp_moves_only_the_far_edge(self):
         from pyguitest.backends import capture as capture_module

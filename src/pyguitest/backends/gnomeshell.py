@@ -19,6 +19,7 @@ gnome-shell-extension/README.md.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import tempfile
@@ -314,7 +315,7 @@ class GnomeShellBackend(GUIBackend):
         """The extension's window id, for a Window or a raw id."""
         return window.handle if isinstance(window, Window) else window
 
-    def _call(self, method, signature=None, args=None):
+    def _call(self, method, signature=None, args=None, timeout_ms=None):
         """Call `method` on the extension, unpacking its GVariant reply.
 
         Only `__init__`'s own probe call used to be wrapped -- every later
@@ -324,11 +325,20 @@ class GnomeShellBackend(GUIBackend):
         here so every caller (`windows()`, `geometry()`, `move_window()`,
         etc.) gets the same typed failure without repeating the try/except
         at each call site.
+
+        `timeout_ms` lowers `_CALL_TIMEOUT_MS` for one call, for a caller
+        working to a deadline of its own that is shorter than it -- see
+        `_still_open`. It only ever shortens: a caller cannot buy more
+        patience than the module-wide ceiling.
         """
         parameters = self._GLib.Variant(signature, args) if signature else None
+        if timeout_ms is None:
+            timeout_ms = _CALL_TIMEOUT_MS
+        else:
+            timeout_ms = min(timeout_ms, _CALL_TIMEOUT_MS)
         try:
             reply = self._proxy.call_sync(
-                method, parameters, self._Gio.DBusCallFlags.NONE, _CALL_TIMEOUT_MS, None
+                method, parameters, self._Gio.DBusCallFlags.NONE, timeout_ms, None
             )
         except Exception as exc:
             raise BackendUnavailable(
@@ -371,7 +381,7 @@ class GnomeShellBackend(GUIBackend):
 
         The extension is still what gets this backend *constructed* (see
         `__init__`), so a GNOME session without it gets no SCREEN_INFO
-        here either -- an artefact of where this method lives rather than
+        here either -- an artifact of where this method lives rather than
         of what Mutter allows. A caller who wants outputs without window
         control can call the module directly, which is what `_screen_size`
         does.
@@ -392,15 +402,17 @@ class GnomeShellBackend(GUIBackend):
             )
         ]
 
-    def _list_windows(self):
+    def _list_windows(self, timeout_ms=None):
         """The extension's raw window tuples.
 
         Each is (id, pid, title, x, y, width, height, minimized, focused,
         wm_class) against an extension carrying the app_id field (see
         metadata.json's "0.4.0-appid"), or the same minus wm_class against
         an older one -- see _window for how the two are told apart.
+
+        `timeout_ms` caps this one call, for `_still_open`'s recheck.
         """
-        (raw,) = self._call("ListWindows")
+        (raw,) = self._call("ListWindows", timeout_ms=timeout_ms)
         return raw
 
     def _window(self, raw):
@@ -653,16 +665,39 @@ class GnomeShellBackend(GUIBackend):
         against the list the caller's own next call will be resolved
         against, so a True here is a window that can be acted on.
         """
-        if deadline is not None and deadline - time.monotonic() <= 0:
-            # The caller's budget is already spent, so there is no time to
-            # ask: another synchronous `ListWindows` carries its own
-            # `_CALL_TIMEOUT_MS` and would overrun the timeout this wait
-            # documents. Unverified is not "gone" -- the event said the
-            # window was there -- so it is taken at its word rather than
-            # discarded on the way out.
-            return True
+        timeout_ms = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # The caller's budget is already spent, so there is no time
+                # to ask. Unverified is not "gone" -- the event said the
+                # window was there -- so it is taken at its word rather
+                # than discarded on the way out.
+                return True
+            # Cap the call at what is left. Skipping the check once the
+            # budget was spent was not enough on its own: with any budget
+            # left at all, however little, the call went out carrying the
+            # module-wide `_CALL_TIMEOUT_MS`, so a shell slow to answer
+            # could overrun the timeout this wait documents by most of
+            # five seconds. Rounded up, not down: GDBus reads special
+            # values out of this argument (-1 for the proxy default,
+            # G_MAXINT for none), so a computed cap has to stay a positive
+            # millisecond count, and `ceil` keeps any remainder above zero
+            # at 1 or more.
+            timeout_ms = math.ceil(remaining * 1000)
         handle = self._handle(window)
-        return any(raw[0] == handle for raw in self._list_windows())
+        try:
+            raw_windows = self._list_windows(timeout_ms=timeout_ms)
+        except BackendUnavailable:
+            # The capped call did not answer in time. Unverified again, and
+            # treated the same way: a shell that is genuinely gone has
+            # already failed the scan above, or will fail the caller's own
+            # next call -- which is where this stood before the recheck
+            # existed. Returning the window is no worse than that; raising
+            # out of a wait documented to answer within its timeout would
+            # be.
+            return True
+        return any(raw[0] == handle for raw in raw_windows)
 
     def _find(self, window):
         """This window's full raw tuple, or raise WindowNotFound."""

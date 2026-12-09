@@ -67,6 +67,70 @@ one; `docs/validation.md` has the round's own account, with the numbers.
 
 ### Fixed
 
+- **A further round on the same pull request, in the code the round before
+  it added.** Every `wait_for_window` that learned to recheck a matched
+  window against the live list could then overrun the timeout it
+  documents: the recheck is a second synchronous call, and it went out
+  carrying the backend's own ceiling — five seconds on GNOME, five on
+  KWin's `kdotool`, ten on sway's IPC. Skipping it once the budget was
+  spent was not enough, because with any budget left at all, however
+  little, the full ceiling still applied. GNOME's call is capped at
+  whatever is left now; sway's and KWin's are skipped on a spent budget
+  the way GNOME's already was; and a recheck that cannot answer in time
+  returns the window rather than raising out of a wait documented to
+  answer within its timeout. KWin's also stopped reading a title per open
+  window to answer a question about handles, which cost a process each.
+- **niri's event-stream deadline is applied before every `recv()`**, not
+  once per line. One line can take several reads, so a peer sending bytes
+  with no newline among them got a fresh full budget per fragment and the
+  read stayed open indefinitely under a deadline that had long passed. The
+  same generator now also refuses to hand over a line it is already
+  holding once the deadline is spent — for sway's `swaymsg` reader too,
+  where a backlog read in one chunk otherwise delivered events the
+  caller's budget no longer covered.
+- **A sway `subscribe` whose deadline had already passed took down the
+  subscription already running on that connection.** It sends no SUBSCRIBE
+  at all, but it took the "unsubscribed" exit, which clears the flag that
+  makes `request` queue the events it reads — and the i3 IPC has no
+  unsubscribe, so sway went on sending to a connection that had stopped
+  collecting. One `wait_for_window` running out of time silenced the
+  previous one's stream.
+- **A region covering the whole logical desktop could lose the image's
+  last column.** The capture scale is solved as an interval between two
+  already-rounded sizes, and the midpoint of that interval can sit a shade
+  below the true factor: measured, a 2048x1536 capture of a 546x410
+  envelope is an exact 3.75, the midpoint is 3.749084, and the
+  whole-envelope rectangle came out 2047 wide — with the clamp behind it
+  able only to trim. A region that covers the envelope on an axis now
+  reaches the image's edge on that axis, which is true whatever the scale
+  turns out to be.
+- **X11 asked `WM_S0` about a window on another screen.** Separate X
+  screens each have their own root, their own manager and their own
+  `WM_S<n>` selection, and `windows()` lists across all of them — so
+  `minimize_window` on a window on `:0.1` whose manager owns `WM_S1`
+  answered "no manager" and sent the bare `UnmapWindow`, which is a
+  *withdraw*: the exact regression that check was added to prevent.
+  Validated against a two-screen X server, where the old code answers
+  False for the managed screen and the new one True.
+- **Nine test files ran a fraction of their own tests when executed
+  directly, and a tenth ran none at all.** `unittest.main()` had drifted
+  into the middle of each, and Python runs a module top to bottom:
+  everything defined below it was never collected — one file ran six of
+  its fifty-five. The tenth had no such block to drift, so running it
+  printed not a line and exited 0, which reads as a pass to a reader and
+  to a script alike. `unittest discover` imports a module instead of
+  executing it and collects every class, so CI was always complete and
+  only someone running the one file they were working on saw the short
+  count — exactly when being told "OK" is load-bearing. `test_style.py`
+  pins both rules now. Several tests that did
+  run were also passing for the wrong reason, and say so in their own
+  docstrings: a GNOME wait that answered from its initial scan rather
+  than from the event stream it was testing, a buffered-line test whose
+  writer exited (and whose EOF is itself readability), a UTF-8 split test
+  whose two bytes arrived in one write, a handshake test whose empty
+  stream was also what success looked like, and an assertion raced
+  against a server thread.
+
 - **Seven more defects a review of the pull request turned up**, each in
   code this release itself changed. On COSMIC, a quarter-turned output got
   the wrong capture scale: `wl_output.mode` is hardware orientation while

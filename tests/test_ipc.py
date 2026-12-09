@@ -158,8 +158,16 @@ class TestSwayFraming(unittest.TestCase):
         with mock.patch.object(ipc, "DEFAULT_TIMEOUT", 0.05):
             with self.assertRaises((TimeoutError, OSError)):
                 self.ipc.get_tree()
-        # The stale GET_TREE reply arrives, and nothing else does.
+        # The stale GET_TREE reply arrives, and a real window event behind
+        # it. The event is what makes the assertion below discriminating:
+        # an empty stream is also what a *confirmed* handshake with nothing
+        # to report looks like, so without an event waiting to be yielded
+        # this passed whether the reply was taken as the acknowledgement or
+        # not. A handshake that accepted it reads the event and hands it
+        # over; one still waiting for a SUBSCRIBE frame drops it and times
+        # out empty.
         self.server.sendall(frame({"stale": True}, ipc.GET_TREE))
+        self.server.sendall(frame({"change": "new"}, ipc.EVENT_FLAG | 3))
         events = self.ipc.subscribe(["window"], deadline=time.monotonic() + 0.2)
         self.assertEqual(list(events), [], "a GET_TREE reply confirmed the subscribe")
         # And the stale reply was consumed, so its credit is spent.
@@ -169,6 +177,31 @@ class TestSwayFraming(unittest.TestCase):
         self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
         self.server.sendall(frame({"change": "new"}, ipc.EVENT_FLAG | 3))
         events = self.ipc.subscribe(["window"], deadline=time.monotonic() + 0.3)
+        self.assertEqual(next(iter(events)), {"change": "new"})
+
+    def test_a_spent_budget_does_not_take_a_live_subscription_down(self):
+        """From PR #91 review: nothing was sent, so nothing should be undone.
+
+        A `subscribe` whose deadline has already passed sends no SUBSCRIBE
+        -- but it took the "unsubscribed" exit, which clears the flag and
+        the queue. The i3 IPC has no unsubscribe, so the connection was
+        still subscribed and sway still sending: the earlier
+        subscription's queued events were discarded and `request` stopped
+        collecting more. One `wait_for_window` running out of time took
+        the previous one's stream down with it.
+        """
+        self.server.sendall(frame({"success": True}, ipc.SUBSCRIBE))
+        events = self.ipc.subscribe(["window"], deadline=time.monotonic() + 0.3)
+        # An event reaches the socket ahead of a request's reply, so
+        # `request` reads it and queues it for the subscription above.
+        self.server.sendall(frame({"change": "new"}, ipc.EVENT_FLAG | 3))
+        self.server.sendall(frame({"ok": True}, ipc.GET_TREE))
+        self.assertEqual(self.ipc.get_tree(), {"ok": True})
+        self.assertEqual(self.ipc._queued_events, [{"change": "new"}])
+        # Now a second subscribe with nothing left to spend.
+        spent = self.ipc.subscribe(["window"], deadline=time.monotonic() - 1)
+        self.assertEqual(list(spent), [])
+        self.assertTrue(self.ipc._subscribed, "a live subscription was marked off")
         self.assertEqual(next(iter(events)), {"change": "new"})
 
     def test_an_abandoned_acknowledgement_cannot_confirm_the_next_subscribe(self):
@@ -575,9 +608,9 @@ class TestNiriWire(unittest.TestCase):
             for line in reply_lines:
                 server.sendall(line)
 
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
+        self.server_thread = threading.Thread(target=serve, daemon=True)
+        self.server_thread.start()
+        self.addCleanup(self.server_thread.join, 2)
 
         transport = ipc.NiriSocket(path="<pair>")
         transport._connect = lambda: client
@@ -650,7 +683,94 @@ class TestNiriWire(unittest.TestCase):
         self.assertEqual(
             list(transport.event_stream(deadline=time.monotonic() - 1)), []
         )
+        # Joined before the assertion, not asserted against a worker still
+        # running: `self.received` is appended to by the server thread, so
+        # reading it straight after the call would have passed on the race
+        # alone -- a request that *was* sent might simply not have been
+        # recorded yet. `event_stream` closes the client socket on its way
+        # out, which ends the server's recv() and so the thread, whether it
+        # saw a request or not.
+        self.server_thread.join(2)
+        self.assertFalse(self.server_thread.is_alive())
         self.assertEqual(self.received, [], "it asked for a stream it could not read")
+
+    def _dribbling(self, ack):
+        """A NiriSocket whose server sends `ack`, then bytes with no newline.
+
+        The shape a per-line timeout cannot bound: every fragment arrives
+        well inside the budget, and no line is ever completed, so a timeout
+        reset once per line is a fresh full budget for each of them.
+        """
+        server, client = socket.socketpair()
+        self.addCleanup(server.close)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        self.received = []
+
+        def serve():
+            buffer = b""
+            while b"\n" not in buffer:
+                chunk = server.recv(4096)
+                if not chunk:
+                    return
+                buffer += chunk
+            self.received.append(buffer)
+            server.sendall(ack)
+            while not stop.wait(0.02):
+                try:
+                    server.sendall(b"x")
+                except OSError:
+                    return
+
+        self.server_thread = threading.Thread(target=serve, daemon=True)
+        self.server_thread.start()
+        transport = ipc.NiriSocket(path="<pair>")
+        transport._connect = lambda: client
+        return transport
+
+    def test_a_fragment_dribble_cannot_outlast_the_deadline(self):
+        """From PR #91 review: the deadline belongs on every recv().
+
+        It was recomputed once per *line*, and one `next()` on the line
+        reader can cost several recv() calls. A peer sending bytes with no
+        newline among them therefore got a full fresh budget per fragment,
+        and the read stayed open indefinitely under a deadline that had
+        long passed -- which is the one thing the deadline exists to stop.
+
+        Read on a thread because the failure is a hang, not a wrong
+        answer: a straight `list()` here would never return.
+        """
+        transport = self._dribbling(b'{"Ok":"Handled"}\n')
+        events = []
+        done = threading.Event()
+
+        def drain():
+            events.extend(transport.event_stream(deadline=time.monotonic() + 0.3))
+            done.set()
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        self.assertTrue(
+            done.wait(6), "still reading fragments six seconds past a 0.3s deadline"
+        )
+        self.assertEqual(events, [])
+
+    def test_a_buffered_event_is_not_handed_over_past_the_deadline(self):
+        """A line already in hand is still bounded by the deadline.
+
+        The acknowledgement and both events arrive in one recv(), so the
+        second event is sitting in the reader's buffer while the caller
+        works through the first. Draining the buffer regardless delivered
+        it well past the budget the caller asked to be bounded by.
+        """
+        transport = self._transport(
+            b'{"Ok":"Handled"}\n{"WindowClosed":{"id":1}}\n{"WindowClosed":{"id":2}}\n'
+        )
+        events = []
+        for event in transport.event_stream(deadline=time.monotonic() + 0.2):
+            events.append(event)
+            time.sleep(0.25)  # the budget runs out while the caller works
+        self.assertEqual(events, [{"WindowClosed": {"id": 1}}])
 
     def test_a_protocol_refusal_still_raises_rather_than_going_quiet(self):
         # The budget must not swallow a real refusal: niri answering with an
@@ -884,10 +1004,6 @@ class TestCLIFallback(unittest.TestCase):
         self.assertEqual(closed, ["niri"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestTheCliLineBuffer(unittest.TestCase):
     """From PR #91 review: select() watches the pipe, readline() the buffer.
 
@@ -904,16 +1020,44 @@ class TestTheCliLineBuffer(unittest.TestCase):
         self.assertEqual([line.strip() for line in lines], ["first", "second"])
 
     def test_a_quiet_pipe_does_not_strand_a_buffered_line(self):
-        # The same shape with a deadline: the second line must arrive without
-        # waiting for more bytes that will never come.
-        start = time.monotonic()
-        lines = list(
-            ipc.SwayCLI._stream(
-                ["printf", "tick\nevent\n"], deadline=time.monotonic() + 5
-            )
+        """The same shape with a deadline, and a writer that stays open.
+
+        `printf` alone exits, and its exit closes the pipe -- and EOF *is*
+        readability, so `select` returns at once and the end-of-stream
+        branch flushes the buffer. That made this pass against the reader
+        it was written to catch. The `sleep` holds the pipe open and quiet
+        instead, which is the real subscription's shape: a compositor that
+        sent two events in one write and then had nothing more to say.
+        """
+        stream = ipc.SwayCLI._stream(
+            ["sh", "-c", "printf 'tick\nevent\n'; sleep 5"],
+            deadline=time.monotonic() + 5,
         )
-        self.assertEqual([line.strip() for line in lines], ["tick", "event"])
-        self.assertLess(time.monotonic() - start, 4, "it waited on a quiet pipe")
+        self.addCleanup(stream.close)
+        start = time.monotonic()
+        got = [next(stream).strip(), next(stream).strip()]
+        elapsed = time.monotonic() - start
+        self.assertEqual(got, ["tick", "event"])
+        self.assertLess(elapsed, 3, "the second line waited on a quiet pipe")
+
+    def test_a_buffered_line_is_not_handed_over_past_the_deadline(self):
+        """Handing the buffer over early must not mean handing it over late.
+
+        Both lines arrive in one write, so the second is in the reader's
+        buffer while the caller works through the first. Draining it
+        regardless delivered an event the caller's budget no longer
+        covered -- and the caller acts on every line it is handed.
+        """
+        stream = ipc.SwayCLI._stream(
+            ["sh", "-c", "printf 'tick\nevent\n'; sleep 5"],
+            deadline=time.monotonic() + 0.2,
+        )
+        self.addCleanup(stream.close)
+        got = []
+        for line in stream:
+            got.append(line.strip())
+            time.sleep(0.25)  # the budget runs out while the caller works
+        self.assertEqual(got, ["tick"])
 
     def test_a_final_line_with_no_newline_is_still_yielded(self):
         lines = list(ipc.SwayCLI._stream(["printf", "no-newline"], deadline=None))
@@ -924,10 +1068,26 @@ class TestTheCliDecoder(unittest.TestCase):
     """From the second review: `os.read` splits wherever the pipe flushes."""
 
     def test_a_multibyte_character_split_across_reads_survives(self):
-        # printf writes the two bytes of e-acute; a chunk boundary inside it
-        # decoded chunk-by-chunk gave two replacement characters.
-        # Octal escapes, so printf writes the raw bytes: passing the
-        # characters instead would hand subprocess an already-decoded string
-        # and test nothing about a split.
-        lines = list(ipc.SwayCLI._stream(["printf", r"caf\303\251\n"], deadline=None))
+        """A chunk boundary inside e-acute gave two replacement characters.
+
+        Octal escapes, so printf writes the raw bytes: passing the
+        characters instead would hand subprocess an already-decoded string
+        and test nothing about a split.
+
+        Two writes with a pause between them, because one `printf` put both
+        bytes in a single write -- and a single write is a single `os.read`,
+        where even a chunk-by-chunk decoder gets the pair together and
+        decodes them correctly. The split has to fall at a read boundary to
+        be the split this is about.
+        """
+        lines = list(
+            ipc.SwayCLI._stream(
+                ["sh", "-c", r"printf 'caf\303'; sleep 0.3; printf '\251\n'"],
+                deadline=None,
+            )
+        )
         self.assertEqual([line.strip() for line in lines], ["café"])
+
+
+if __name__ == "__main__":
+    unittest.main()

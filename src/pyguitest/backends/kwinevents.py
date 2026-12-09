@@ -1035,6 +1035,9 @@ class KWinEventsBackend(GUIBackend):
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
+        # The caller's own budget, so the live recheck below cannot outlast
+        # it: that is another `kdotool` process, with a timeout of its own.
+        deadline = None if timeout is None else time.monotonic() + timeout
         context = self._subscribe_window_events()
         with contextlib.closing(self._window_event_stream(context, timeout)) as events:
             existing = [
@@ -1046,23 +1049,60 @@ class KWinEventsBackend(GUIBackend):
                 handle, found = existing[-1]
                 return Window(handle=handle, backend=self, title=found)
             for event in events:
-                if event.change in ("new", "title") and pattern.search(
-                    event.window.title
+                if (
+                    event.change in ("new", "title")
+                    and pattern.search(event.window.title)
+                    and self._still_open(event.window, deadline)
                 ):
                     return event.window
         return None
 
+    def _still_open(self, window, deadline=None):
+        """Whether kdotool still lists `window`, asked by handle.
+
+        The same check `SwayBackend` and `GnomeShellBackend` apply, and
+        for the same reason: an event can describe a window that has
+        already gone. A dialog that takes a matching title and then
+        closes during the kdotool scan is omitted by that scan and then
+        handed back by the stream, which still has its `title`
+        notification queued ahead of its `close` -- and `geometry()` on
+        what was returned raises. Asked against the same listing the
+        caller's own next call resolves against, so a True here is a
+        window that can be acted on.
+
+        Handles only, not `_existing_windows`: the titles are compared
+        against nothing here, and reading them costs one `kdotool
+        getwindowname` *per open window*, where this needs one process in
+        total.
+
+        Skipped once the caller's budget is spent, as
+        `GnomeShellBackend._still_open` skips its own: a process carrying
+        `_SUBPROCESS_TIMEOUT` (five seconds) would overrun the timeout
+        this wait documents. Unverified is not "gone" -- the event said
+        the window was there -- so it is taken at its word rather than
+        discarded on the way out.
+        """
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return True
+        return window.handle in self._handles()
+
+    def _handles(self):
+        """Every window handle kdotool currently sees, in its own order."""
+        return [
+            handle
+            for handle in (
+                line.strip()
+                for line in self._runner(["kdotool", "search", "."]).splitlines()
+            )
+            if handle
+        ]
+
     def _existing_windows(self):
         """(handle, title) for every window kdotool currently sees."""
-        handles = self._runner(["kdotool", "search", "."]).splitlines()
-        result = []
-        for handle in handles:
-            handle = handle.strip()
-            if not handle:
-                continue
-            title = self._runner(["kdotool", "getwindowname", handle])
-            result.append((handle, title))
-        return result
+        return [
+            (handle, self._runner(["kdotool", "getwindowname", handle]))
+            for handle in self._handles()
+        ]
 
     def close(self):
         """Unload the script and release the D-Bus service."""

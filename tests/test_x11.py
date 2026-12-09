@@ -360,6 +360,9 @@ class FakeDisplay:
         return 0
 
     def get_selection_owner(self, selection):
+        self.selections_asked.append(selection)
+        if selection in self.selection_owners:
+            return self.selection_owners[selection]
         return self.icccm_owner
 
     def __init__(self, *a, **kw):
@@ -382,6 +385,16 @@ class FakeDisplay:
         self.wm_check = FakeWindow("", geom=(-100, -100, 1, 1))
         self.wm_check.supporting_wm = _WM_CHECK_ID
         self._by_id = {100: self.editor, 101: self.browser, _WM_CHECK_ID: self.wm_check}
+        # Which WM_S<n> selections have been asked about, and who owns
+        # them. The dict is consulted per selection, so a test can model a
+        # display whose screens are managed differently; `icccm_owner`
+        # remains the catch-all answer for everything it does not name.
+        self.selections_asked = []
+        self.selection_owners = {}
+        # Extra X screens -- the `:0.1` of a `:0.0` -- each with their own
+        # root. Empty by default: one screen is what every other test here
+        # assumes, and `windows()` lists across all of them.
+        self.extra_roots = []
         self.synced = 0
         self.events = []
         self.closed = False
@@ -409,7 +422,7 @@ class FakeDisplay:
         return name in self.extensions
 
     def screen_count(self):
-        return 1
+        return 1 + len(self.extra_roots)
 
     # A 32-bit TrueColor visual with the usual x86 channel masks, plus a
     # decoy visual before it so a backend that grabs the first one it sees
@@ -425,7 +438,7 @@ class FakeDisplay:
         return types.SimpleNamespace(
             width_in_pixels=1920,
             height_in_pixels=1080,
-            root=self.root,
+            root=self.root if n == 0 else self.extra_roots[n - 1],
             root_visual=self._VISUAL.visual_id,
             allowed_depths=[
                 types.SimpleNamespace(depth=24, visuals=[self._DECOY, self._VISUAL])
@@ -1406,7 +1419,7 @@ class TestWindows(X11TestCase):
         ):
             self.gui._display.icccm_owner = object()
             try:
-                self.assertTrue(self.gui._manages_this_screen)
+                self.assertTrue(self.gui._manages_screen(window.handle))
                 _ROOT.sent_events.clear()
                 self.gui.minimize_window(window)
             finally:
@@ -1425,11 +1438,48 @@ class TestWindows(X11TestCase):
             type(self.gui), "_has_window_manager", property(lambda self: False)
         ):
             self.gui._display.icccm_owner = None
-            self.assertFalse(self.gui._manages_this_screen)
+            self.assertFalse(self.gui._manages_screen(window.handle))
             _ROOT.sent_events.clear()
             self.gui.minimize_window(window)
         self.assertFalse(window.handle.mapped, "the bare path must unmap")
         self.assertEqual(_ROOT.sent_events, [])
+
+    def test_the_manager_is_asked_about_the_windows_own_screen(self):
+        """From PR #91 review: `WM_S0` is only the default screen's selection.
+
+        Separate X screens each have their own root, their own manager and
+        their own `WM_S<n>`, and `windows()` lists across all of them. A
+        window on `:0.1` whose manager owns `WM_S1` was asked about with
+        `WM_S0`, answered "no manager", and took the `UnmapWindow` path --
+        the withdraw, on a managed window, which is the exact regression
+        this check exists to prevent.
+        """
+        display = self.gui._display
+        second = FakeWindow("", geom=(0, 0, 1280, 1024))
+        remote = FakeWindow("Editor on the second screen", geom=(0, 0, 640, 480))
+        second._children = [remote]
+        remote._parent = second
+        display.extra_roots = [second]
+        # Nobody manages the default screen; somebody manages the other one.
+        display.icccm_owner = None
+        display.selection_owners = {"WM_S1": object()}
+        with mock.patch.object(
+            type(self.gui), "_has_window_manager", property(lambda self: False)
+        ):
+            self.assertEqual(self.gui._screen_number_of(remote), 1)
+            self.assertTrue(
+                self.gui._manages_screen(remote),
+                "the window's own screen is managed",
+            )
+            # And the window on screen 0 still gets screen 0's answer.
+            self.assertFalse(self.gui._manages_screen(self.gui.windows()[0].handle))
+        self.assertIn("WM_S1", display.selections_asked)
+
+    def test_an_unreadable_handle_falls_back_to_the_default_screen(self):
+        # A handle from another backend's namespace has no query_tree at
+        # all. Deciding which protocol to use must not raise here -- the
+        # operation itself reports the window that is not there.
+        self.assertEqual(self.gui._screen_number_of("{a-kwin-uuid}"), 0)
 
     def test_restoring_asks_the_manager_to_activate_rather_than_mapping(self):
         # Regression, measured live on Mint under Muffin: this used to be a
@@ -2256,9 +2306,19 @@ class TestInput(X11TestCase):
         version of this change read per character and claimed in its own
         docstring that the cost was negligible; it was not.
         """
+        from pyguitest.backends import x11 as x11_module
+
         reads = []
         self.gui._read_active_group = lambda: (reads.append(1), 0)[1]
-        self.gui.type_text("aaaaaaaaaa")  # 10 chars the fake keymap carries
+        # The clock is frozen, so the pin cannot age out under this test and
+        # the count is a statement about *per character* alone. The pin is
+        # 50 ms of real time, and ten characters through a fake keymap
+        # normally take a fraction of that -- but under a loaded machine or
+        # a slower interpreter they need not, and this then read twice and
+        # failed for a reason that had nothing to do with its subject. How
+        # long the pin lasts is the next two tests' business.
+        with mock.patch.object(x11_module.time, "monotonic", return_value=1000.0):
+            self.gui.type_text("aaaaaaaaaa")  # 10 chars the fake keymap carries
         self.assertEqual(
             len(reads), 1, f"read the group {len(reads)} times for 10 characters"
         )
@@ -2741,10 +2801,6 @@ class TestUnavailable(unittest.TestCase):
 
         self.assertEqual(len(created), 1)
         self.assertTrue(created[0].closed)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestCapture(X11TestCase):
@@ -3317,3 +3373,7 @@ class TestKeysymGroupsAreLoaded(unittest.TestCase):
                     f"{name!r} answers NoSymbol, so the {group!r} group is "
                     "not loaded and press_key cannot name that family",
                 )
+
+
+if __name__ == "__main__":
+    unittest.main()

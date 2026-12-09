@@ -455,6 +455,37 @@ def _clamp_region(region, size):
     return (x, y, max(right - x, 0), max(bottom - y, 0))
 
 
+def _reach_far_edges(scaled, region, envelope, size):
+    """`scaled` extended to the image edge on any axis `region` filled.
+
+    The scale is solved from two already-rounded sizes, so it is only ever
+    accurate to within the interval `capture_scale` narrows it to -- and
+    the midpoint of that interval can sit a shade *below* the true factor.
+    Measured: a 2048x1536 capture of a 546x410 envelope is an exact 3.75,
+    the interval's midpoint is 3.749084, and the whole-envelope rectangle
+    comes out 2047 wide. One column of the image, lost from a region that
+    asked for all of it, and `_clamp_region` cannot give it back because
+    trimming is the only direction it moves in.
+
+    So the far edge is not computed on that axis, it is *known*: a region
+    covering the envelope covers the image, whatever the true scale turns
+    out to be. Only outwards, and only to the image's own edge, so this
+    can neither shrink a rectangle nor push one past the buffer. A region
+    that stops short of the envelope keeps the arithmetic, where the
+    midpoint is the closest estimate available and its error is at most
+    the rounding either size arrived with.
+    """
+    x, y, width, height = scaled
+    left, top, logical_width, logical_height = region
+    envelope_width, envelope_height = envelope
+    image_width, image_height = size
+    if left + logical_width >= envelope_width:
+        width = max(width, image_width - x)
+    if top + logical_height >= envelope_height:
+        height = max(height, image_height - y)
+    return (x, y, width, height)
+
+
 def _scale_region(region, scale):
     """A logical rectangle in the device pixels of a scaled capture.
 
@@ -529,7 +560,12 @@ def fit_to_capture(image, region, source):
             )
         if scale != 1.0:
             region = fit_region(region, envelope, "logical desktop")
-            region = _scale_region(region, scale)
+            scaled = _scale_region(region, scale)
+            # Before the clamp, because the two move in opposite directions
+            # and this one knows something the arithmetic does not -- see
+            # `_reach_far_edges`.
+            scaled = _reach_far_edges(scaled, region, envelope, size)
+            region = scaled
             # Clamped to the image, and only the rounding can need it: the
             # region was just checked against the logical desktop, so the
             # only way its scaled form reaches past the pixels is the outward

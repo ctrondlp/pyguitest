@@ -36,6 +36,19 @@ What follows is in the order it happened, which is the right order for
 reading how something was found and the wrong one for asking "has my desktop
 been tried at all". The same record sorted that way instead:
 
+- **A fix is where the next defect lives** — [the second round on one pull
+  request](#a-review-round-whose-own-subject-was-the-round-before-it-2026-12-09):
+  three `wait_for_window` rechecks added to make a wait honest could each
+  overrun the timeout they document, because skipping the check on a
+  *spent* budget leaves the case where a little is left and the backend's
+  full five- or ten-second ceiling still applies; a niri deadline was
+  recomputed per line where one line costs several reads; and a scale
+  solved from two rounded sizes lost the image's last column. Live on a
+  two-screen `Xvfb` for the one finding that needed a real server —
+  `WM_S0` was being asked about windows on other screens — and A/B'd
+  there against the pre-fix build. The round also found nine test files
+  running a fraction of their tests when executed directly, and several
+  tests passing for reasons unrelated to their subject.
 - **The unit two coordinate spaces share only at scale 1** — [the
   2026-12-07 review](#a-full-cross-platform-review-and-the-class-scale-1-had-been-hiding-2026-12-07):
   three capture paths mixed a compositor's logical units with its hardware
@@ -7493,3 +7506,88 @@ focus, so Escape went elsewhere" -- and with no keyboard delivery at all,
 that is indistinguishable from "Escape was never delivered". Those rows are
 consistent with the GNOME action-dialog condition rather than evidence for
 it.
+
+## A review round whose own subject was the round before it (2026-12-09)
+
+The same pull request, read again after its first round of fixes landed —
+so every finding here is in code that was written to close a finding, which
+is the state a review is least likely to reach and most likely to find
+something in. Most of it is **unit-tested** and **non-vacuously proven**:
+each fix was checked by neutralising it and watching the new test go red,
+which is the only way to tell a test that pins behaviour from one that
+merely runs beside it. One slice is **live-session tested** against a real
+X server, and it is the one that needed to be.
+
+**The shape that repeated.** Three backends had learned, in the round
+before, to recheck a matched window against the live window list before
+returning it. Each recheck is a *second* synchronous call, and each went
+out carrying its backend's own ceiling rather than what was left of the
+caller's timeout: five seconds on GNOME, five on KWin's `kdotool`, ten on
+sway's IPC. The first round had guarded this by skipping the recheck once
+the budget was *spent* — which is the easy half, and not the half that
+bites: with any budget left at all, however little, the full ceiling still
+applied. A `wait_for_window(timeout=0.1)` could therefore return after five
+seconds, from inside the code added to make it honest. GNOME's call is
+capped at the remaining time now; sway's and KWin's take the spent-budget
+skip the GNOME one already had, and their docstrings say plainly that the
+call itself is *not* capped and why. KWin's also stopped spawning one
+`kdotool getwindowname` per open window to answer a question that reads only
+handles.
+
+**A deadline on the wrong loop.** niri's event stream recomputed its budget
+once per *line*, and one line can cost several `recv()` calls. A peer
+sending bytes with no newline among them therefore got a fresh full budget
+for every fragment, and the read stayed open indefinitely under a deadline
+that had long since passed — the one thing the deadline exists to stop. The
+budget belongs to the line reader itself now, applied before every read and
+before every line it hands over; the same pre-yield check went onto sway's
+`swaymsg` reader, where a backlog taken in one chunk was otherwise delivered
+in full regardless of the budget. This is the defect a *test* could not have
+caught by inspection: the failure is a hang, not a wrong answer, so the test
+written for it reads on a thread and asserts the thread finished.
+
+**Live on a two-screen X server.** `minimize_window` consults the screen's
+`WM_S<n>` selection owner to tell an ICCCM-only manager from no manager at
+all — and asked about `WM_S0` whichever screen the window was on, while
+`windows()` lists across every screen the display has. Driven against a real
+`Xvfb :98 -screen 0 1280x1024x24 -screen 1 1024x768x24` with a window on
+each screen and the `WM_S1` selection owned: the pre-fix build answers
+"unmanaged" for the window on screen 1 — which sends the bare `UnmapWindow`,
+a *withdraw*, on a managed window — and the fixed build answers "managed"
+for it and "unmanaged" for the one on screen 0, which is the truth in both
+cases. Both halves measured, on the same server, in the same run.
+
+**Arithmetic, measured rather than reasoned.** The capture scale is solved
+as an interval between two already-rounded sizes, and its midpoint can sit a
+shade below the true factor: a 2048x1536 capture of a 546x410 envelope is an
+exact 3.75, the midpoint is 3.749084, and the whole-envelope rectangle came
+out 2047 wide — one column of the image lost from a region that asked for all
+of it, with the clamp behind it able only to trim. A region covering the
+envelope on an axis now reaches the image's edge on that axis, which needs no
+arithmetic to know. The rule only ever extends, and that half is pinned by a
+test of the function itself: `fit_to_capture` clamps straight afterwards, so
+through the public path an extension and a plain assignment produce the same
+crop and the mutation survives.
+
+**And the finding that was about the suite rather than the code.** Nine test
+files had `unittest.main()` sitting in the middle of them, and a tenth had
+no such block at all -- so `python3 tests/test_portal_dbusmock.py` printed
+not a line and exited 0, which a reader and a shell script both read as a
+pass. Python runs a
+module top to bottom, so everything defined below it was never collected —
+`test_tools.py` ran six of its fifty-five tests and reported OK. `unittest
+discover` imports the module instead of executing it and collects every
+class, so CI was always complete and the gate was never wrong; the short
+count was visible only to someone running the one file they were working on,
+which is precisely when a green result is load-bearing. `test_style.py`
+pins both rules now, next to the comment conventions. Several tests that
+*were* running turned out to pass for reasons unrelated to their subject,
+and each now says so in its own docstring: a GNOME wait answering from its
+initial scan rather than from the event stream under test — all four of
+those passed with event reading removed outright — a buffered-line test
+whose writer exited, where EOF is itself readability; a UTF-8 split test
+whose two bytes arrived in a single write, which even a per-chunk decoder
+handles; a handshake test whose empty stream was also what success looks
+like; an assertion raced against a server thread; and a read-count test that
+depended on ten characters taking less than the 50 ms group pin, which on a
+loaded machine they need not.

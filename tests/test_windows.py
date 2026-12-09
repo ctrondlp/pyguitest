@@ -7,9 +7,11 @@ workspace view rather than the screen.
 """
 
 import json
+import time
 import unittest
 from unittest import mock
 
+from pyguitest.backends.base import Window
 from pyguitest.backends.windows import (
     HyprlandBackend,
     NiriBackend,
@@ -1577,10 +1579,6 @@ class TestCompositorSelection(unittest.TestCase):
             self.assertIsNone(for_compositor(Compositor.WLROOTS))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 SUBSCRIBE_EVENTS = [
     {
         "change": "new",
@@ -1784,6 +1782,33 @@ class TestTheWaitDoesNotReturnAWindowThatHasAlreadyClosed(unittest.TestCase):
         found = SwayBackend(transport).wait_for_window("Untitled")
         self.assertEqual(found.handle, 11)
         self.assertEqual(found.title, "Untitled - Editor")
+
+    def test_a_spent_budget_takes_the_event_at_its_word(self):
+        """The check is a `get_tree`, under its own ten-second timeout.
+
+        With the caller's budget gone there is no time to ask, so it is
+        skipped rather than overrunning the timeout the wait documents --
+        the same guard `GnomeShellBackend` and `KWinEventsBackend` apply.
+        Unverified is not "gone": the event said the window was there, and
+        the alternative is discarding a real match on the way out.
+
+        Asked of `_still_open` directly, because moving the clock far
+        enough to expire the budget also expires the event stream's own
+        deadline and leaves nothing to recheck.
+        """
+        # The default tree does not list id 11, so a check that runs at
+        # all answers "gone".
+        transport = FakeSway()
+        gui = SwayBackend(transport)
+        window = Window(handle=11, backend=gui, title="Untitled - Editor")
+        self.assertFalse(gui._still_open(window))
+        reads = transport.calls.count("get_tree")
+        self.assertTrue(gui._still_open(window, deadline=time.monotonic() - 1))
+        self.assertEqual(
+            transport.calls.count("get_tree"),
+            reads,
+            "a spent budget still read the tree",
+        )
 
     def test_the_wait_goes_on_after_a_match_that_had_already_closed(self):
         # "If its handle is gone, continue waiting within the original
@@ -2284,3 +2309,7 @@ class TestHyprlandLuaDispatch(unittest.TestCase):
         self.gui.resize_window(address, 500, 400)
         self.assertIn("window.float", self.transport.dispatched[-2])
         self.assertIn("window.resize", self.transport.dispatched[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

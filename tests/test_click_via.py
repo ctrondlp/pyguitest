@@ -172,10 +172,6 @@ class TestSessionClickVia(unittest.TestCase):
         self.assertEqual(session.click_via, "action")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _Screen:
     def __init__(self, width, height):
         self.width, self.height = width, height
@@ -295,3 +291,7 @@ class TestAnUnreachableAimIsRefused(unittest.TestCase):
         self.assertEqual(
             session._element_center(self._element(), "click"), (570, 26145)
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

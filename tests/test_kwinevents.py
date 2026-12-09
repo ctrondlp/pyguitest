@@ -30,15 +30,27 @@ def _skip_without_pygobject(test):
 
 
 class Recorder:
-    """Records every argv a fake kdotool runner is asked to run."""
+    """Records every argv a fake kdotool runner is asked to run.
+
+    A mapped value may be a list, in which case successive calls take the
+    next entry and the last one stays -- the same idiom `FakeSway.trees`
+    uses in test_windows.py, and for the same reason: two reads of the
+    window list can legitimately answer differently, because a window
+    opened or closed between them. That is exactly the sequence
+    `wait_for_window` has to survive -- a scan that misses a window and a
+    live check that then confirms it.
+    """
 
     def __init__(self, outputs=None):
         self.calls = []
-        self.outputs = outputs or {}
+        self.outputs = dict(outputs or {})
 
     def __call__(self, argv):
         self.calls.append(argv)
-        return self.outputs.get(tuple(argv), "")
+        answer = self.outputs.get(tuple(argv), "")
+        if isinstance(answer, list):
+            return answer.pop(0) if len(answer) > 1 else answer[0]
+        return answer
 
 
 class TestKWinEventsBackend(unittest.TestCase):
@@ -1003,7 +1015,10 @@ class TestKWinEventsBackend(unittest.TestCase):
         self.assertEqual(window.handle, "{uuid-3}")
 
     def test_wait_for_window_falls_through_to_a_new_event(self):
-        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        # The scan misses it and the live check then confirms it: a match
+        # from the stream is rechecked against the current list before it is
+        # returned, because an event can name a window that has closed.
+        runner = Recorder(outputs={("kdotool", "search", "."): ["", "{uuid-3}"]})
         gui = self._backend(runner=runner)
         self._deliver(gui, ("new", "{uuid-3}", "gedit"))
         window = gui.wait_for_window("gedit", timeout=2)
@@ -1018,12 +1033,78 @@ class TestKWinEventsBackend(unittest.TestCase):
         self.assertIsNone(window)
 
     def test_wait_for_window_matches_a_title_event_too(self):
-        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        runner = Recorder(outputs={("kdotool", "search", "."): ["", "{uuid-5}"]})
         gui = self._backend(runner=runner)
         self._deliver(gui, ("title", "{uuid-5}", "Untitled Document - gedit"))
         window = gui.wait_for_window("gedit", timeout=2)
         self.assertIsNotNone(window)
         self.assertEqual(window.handle, "{uuid-5}")
+
+    def test_wait_for_window_keeps_waiting_past_a_closed_match(self):
+        """From PR #91's second round: KWin lacked the guard sway had.
+
+        A dialog that takes a matching title and then closes during the
+        kdotool scan is omitted by that scan and handed back by the stream,
+        which still has its `title` notification queued ahead of its
+        `close`. The wait returned the closed handle and `geometry()` on it
+        raised.
+        """
+        # Announced but never listed: it closed before the scan.
+        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        gui = self._backend(runner=runner)
+        self._deliver(gui, ("title", "{uuid-9}", "gedit"))
+        self.assertIsNone(gui.wait_for_window("gedit", timeout=0.3))
+
+    def test_the_recheck_reads_handles_without_reading_every_title(self):
+        """One process, not one per open window.
+
+        `_existing_windows` pairs each handle with a `kdotool
+        getwindowname`, and the recheck compares handles only -- so
+        reusing it spawned a process per window on the desktop to answer a
+        question none of their titles bear on.
+        """
+        runner = Recorder(
+            outputs={
+                ("kdotool", "search", "."): ["", "{uuid-1}\n{uuid-2}\n{uuid-3}\n"],
+                ("kdotool", "getwindowname", "{uuid-1}"): "Calculator",
+                ("kdotool", "getwindowname", "{uuid-2}"): "gedit",
+                ("kdotool", "getwindowname", "{uuid-3}"): "Files",
+            }
+        )
+        gui = self._backend(runner=runner)
+        self._deliver(gui, ("new", "{uuid-2}", "gedit"))
+        window = gui.wait_for_window("gedit", timeout=2)
+        self.assertEqual(window.handle, "{uuid-2}")
+        # The scan reads titles because it matches on them; the recheck
+        # after the event does not read a single one.
+        names = [call for call in runner.calls if call[1] == "getwindowname"]
+        self.assertEqual(names, [], f"the recheck read {len(names)} titles")
+
+    def test_a_spent_budget_takes_the_event_at_its_word(self):
+        """The recheck is a process carrying its own five-second timeout.
+
+        With the caller's budget gone there is no time to ask, so the
+        check is skipped rather than overrunning the timeout the wait
+        documents. Unverified is not "gone" -- the event said the window
+        was there -- and the alternative is discarding a real match on the
+        way out.
+
+        Asked of `_still_open` directly: the clock would otherwise have to
+        be moved under the event stream as well, whose own deadline then
+        expires and leaves nothing to recheck.
+        """
+        from pyguitest.backends.base import Window
+
+        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        gui = self._backend(runner=runner)
+        window = Window(handle="{uuid-7}", backend=gui, title="gedit")
+        # Listed by nothing, so a check that runs at all answers "gone".
+        self.assertFalse(gui._still_open(window))
+        spawned = len(runner.calls)
+        self.assertTrue(gui._still_open(window, deadline=time.monotonic() - 1))
+        self.assertEqual(
+            len(runner.calls), spawned, "a spent budget still spawned a process"
+        )
 
     def test_wait_for_window_times_out_with_no_match(self):
         runner = Recorder(outputs={("kdotool", "search", "."): ""})

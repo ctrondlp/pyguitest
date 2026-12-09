@@ -384,10 +384,6 @@ class TestReportReachesTheBackend(unittest.TestCase):
         session.report()  # must not raise
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestCaptureJoinsTwoMembers(unittest.TestCase):
     """capture(window=...) is the one operation needing two members.
 
@@ -2237,3 +2233,7 @@ class TestTheCompositeLendsItsLogicalEnvelope(unittest.TestCase):
         )
         self._cropped(composite, (100, 100, 200, 100))
         self.assertIsNone(capture_module.logical_envelope())
+
+
+if __name__ == "__main__":
+    unittest.main()
