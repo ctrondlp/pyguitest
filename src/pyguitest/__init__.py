@@ -2534,6 +2534,18 @@ class Session:
         type through a scancode-injecting backend (uinput, ydotool) that
         cannot know the active layout, rather than typing the wrong
         characters -- see GUIBackend.type_text.
+
+        One refusal is not optional, and it is worth knowing before you
+        meet it. A desktop can have several keyboard layouts configured
+        with one of them active; on X11 a character that exists only in an
+        inactive one raises `CapabilityUnsupported`, with a message naming
+        the layout it lives in. Switching layout engages the group toggle
+        chosen in the keyboard settings -- a modifier combination rather
+        than a key with a name to press -- so there is nothing to press on
+        the caller's behalf, and the fix is to make that layout active for
+        the session. Refusing is the useful behavior: the alternative is
+        pressing the key position the character would occupy and letting
+        the active layout decide what actually arrives.
         """
         delay = self.key_delay if delay is None else delay
         self.backend.type_text(text, delay=delay, **kwargs)
