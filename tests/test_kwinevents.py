@@ -10,6 +10,7 @@ script -- those are what scripts/validate-kwin-events.sh and
 examples/_kwin_events_validate.py check against a real desktop.
 """
 
+import subprocess
 import time
 import unittest
 from unittest import mock
@@ -1105,6 +1106,89 @@ class TestKWinEventsBackend(unittest.TestCase):
         self.assertEqual(
             len(runner.calls), spawned, "a spent budget still spawned a process"
         )
+
+    def test_a_scan_that_did_not_run_takes_the_event_at_its_word(self):
+        """From PR #91's third round: a timed-out kdotool discarded a match.
+
+        `_run_kdotool` returned `''` for a command that never ran -- missing
+        binary, or still going at `_SUBPROCESS_TIMEOUT` -- which is the same
+        answer a desktop with no windows gives. So the recheck parsed an
+        empty handle list out of a scan that had simply failed, found the
+        window listed nowhere, and threw away a match the event had
+        reported, which is the one direction `_still_open`'s docstring rules
+        out. The budget skip did not cover it: with any budget left, the
+        process still went out and still came back empty.
+        """
+        from pyguitest.backends.base import Window
+
+        # None is a kdotool that did not run; '' would be one that ran and
+        # listed nothing, and the two must not be the same answer.
+        runner = Recorder(outputs={("kdotool", "search", "."): None})
+        gui = self._backend(runner=runner)
+        window = Window(handle="{uuid-8}", backend=gui, title="gedit")
+        self.assertTrue(
+            gui._still_open(window, deadline=time.monotonic() + 30),
+            "a failed scan was read as 'the window is gone'",
+        )
+        self.assertIsNone(gui._handles(), "a failed scan is not an empty desktop")
+        # And the wait keeps the window rather than waiting out its timeout.
+        self._deliver(gui, ("new", "{uuid-8}", "gedit"))
+        found = gui.wait_for_window("gedit", timeout=2)
+        self.assertIsNotNone(found, "the match was discarded")
+        self.assertEqual(found.handle, "{uuid-8}")
+
+    def test_the_real_runner_tells_a_failure_from_an_empty_answer(self):
+        """The distinction above, pinned on the subprocess wrapper itself.
+
+        Every other test here injects a runner, which is exactly how this
+        could be fixed in `_still_open` and left broken in production: the
+        fake decides what a timeout looks like. So this one patches
+        `subprocess.run` and asks `_run_kdotool` directly.
+        """
+        from pyguitest.backends import kwinevents
+
+        gui = self._backend()
+        cases = {
+            "a timeout": subprocess.TimeoutExpired(["kdotool"], 5.0),
+            "a missing binary": FileNotFoundError("kdotool"),
+        }
+        for label, failure in cases.items():
+            with self.subTest(label):
+                with mock.patch.object(
+                    kwinevents.subprocess, "run", side_effect=failure
+                ):
+                    self.assertIsNone(
+                        gui._run_kdotool(["kdotool", "search", "."]),
+                        f"{label} answered like a command that ran",
+                    )
+        # And a command that really ran keeps answering with its output --
+        # the empty string included, which is a desktop with no windows.
+        for stdout, expected in (("", ""), ("  {uuid-1}\n", "{uuid-1}")):
+            with self.subTest(stdout=stdout):
+                completed = subprocess.CompletedProcess(["kdotool"], 0, stdout, "")
+                with mock.patch.object(
+                    kwinevents.subprocess, "run", return_value=completed
+                ):
+                    self.assertEqual(gui._run_kdotool(["kdotool"]), expected)
+
+    def test_a_failed_scan_is_still_an_empty_existing_window_listing(self):
+        # The title match has nothing to compare against either way, so this
+        # caller keeps the answer it always gave rather than growing a None.
+        runner = Recorder(outputs={("kdotool", "search", "."): None})
+        gui = self._backend(runner=runner)
+        self.assertEqual(gui._existing_windows(), [])
+
+    def test_a_name_that_did_not_run_pairs_as_an_empty_title(self):
+        # `_existing_windows` is documented as (handle, str) and a getwindowname
+        # that failed must not put a None into a listing that gets `.search`ed.
+        runner = Recorder(
+            outputs={
+                ("kdotool", "search", "."): "{uuid-1}\n",
+                ("kdotool", "getwindowname", "{uuid-1}"): None,
+            }
+        )
+        gui = self._backend(runner=runner)
+        self.assertEqual(gui._existing_windows(), [("{uuid-1}", "")])
 
     def test_wait_for_window_times_out_with_no_match(self):
         runner = Recorder(outputs={("kdotool", "search", "."): ""})

@@ -1411,19 +1411,25 @@ class TestWindows(X11TestCase):
         all -- and for one of those, the bare `UnmapWindow` this fell back
         to is a *withdraw*, which is exactly the confusion this method was
         rewritten to stop. ICCCM 2.8 has such a manager own `WM_S0`.
+
+        The absent handshake is modelled on the root rather than by
+        patching `_has_window_manager` off. PR #91's third round made the
+        point: the property reads the default root and the gate now reads
+        the *window's* root, so patching the property would leave the real
+        read underneath to answer "managed" from this fake's default and
+        the ICCCM branch below would never be reached.
         """
         window = self.gui.windows()[0]
         # No EWMH handshake, but somebody owns the screen's selection.
-        with mock.patch.object(
-            type(self.gui), "_has_window_manager", property(lambda self: False)
-        ):
-            self.gui._display.icccm_owner = object()
-            try:
-                self.assertTrue(self.gui._manages_screen(window.handle))
-                _ROOT.sent_events.clear()
-                self.gui.minimize_window(window)
-            finally:
-                self.gui._display.icccm_owner = None
+        self.gui._display.root.supporting_wm = None
+        self.gui._display.icccm_owner = object()
+        try:
+            self.assertFalse(self.gui._has_window_manager, "the fixture must be bare")
+            self.assertTrue(self.gui._manages_screen(window.handle))
+            _ROOT.sent_events.clear()
+            self.gui.minimize_window(window)
+        finally:
+            self.gui._display.icccm_owner = None
         self.assertTrue(window.handle.mapped, "this backend unmapped it itself")
         self.assertEqual(len(_ROOT.sent_events), 1)
         message, _mask = _ROOT.sent_events[0]
@@ -1434,13 +1440,11 @@ class TestWindows(X11TestCase):
         # is no manager to act on a client message, and the direct map/unmap
         # is the only thing that does anything.
         window = self.gui.windows()[0]
-        with mock.patch.object(
-            type(self.gui), "_has_window_manager", property(lambda self: False)
-        ):
-            self.gui._display.icccm_owner = None
-            self.assertFalse(self.gui._manages_screen(window.handle))
-            _ROOT.sent_events.clear()
-            self.gui.minimize_window(window)
+        self.gui._display.root.supporting_wm = None
+        self.gui._display.icccm_owner = None
+        self.assertFalse(self.gui._manages_screen(window.handle))
+        _ROOT.sent_events.clear()
+        self.gui.minimize_window(window)
         self.assertFalse(window.handle.mapped, "the bare path must unmap")
         self.assertEqual(_ROOT.sent_events, [])
 
@@ -1460,20 +1464,99 @@ class TestWindows(X11TestCase):
         second._children = [remote]
         remote._parent = second
         display.extra_roots = [second]
-        # Nobody manages the default screen; somebody manages the other one.
+        # Nobody manages either screen by EWMH; somebody owns WM_S1.
+        display.root.supporting_wm = None
+        second.supporting_wm = None
         display.icccm_owner = None
         display.selection_owners = {"WM_S1": object()}
-        with mock.patch.object(
-            type(self.gui), "_has_window_manager", property(lambda self: False)
-        ):
-            self.assertEqual(self.gui._screen_number_of(remote), 1)
-            self.assertTrue(
-                self.gui._manages_screen(remote),
-                "the window's own screen is managed",
-            )
-            # And the window on screen 0 still gets screen 0's answer.
-            self.assertFalse(self.gui._manages_screen(self.gui.windows()[0].handle))
+        self.assertEqual(self.gui._screen_number_of(remote), 1)
+        self.assertTrue(
+            self.gui._manages_screen(remote),
+            "the window's own screen is managed",
+        )
+        # And the window on screen 0 still gets screen 0's answer.
+        self.assertFalse(self.gui._manages_screen(self.gui.windows()[0].handle))
         self.assertIn("WM_S1", display.selections_asked)
+
+    def test_an_ewmh_manager_on_screen_zero_does_not_answer_for_screen_one(self):
+        """From PR #91's third round: the EWMH shortcut read the wrong root.
+
+        The reversed arrangement of the test above, and the one the
+        second round's fix did not cover: screen 0 has a manager and
+        screen 1 has none. `_has_window_manager` reads the *default* root,
+        so the shortcut answered "managed" for a screen-1 window, the
+        iconify went out as a client message to screen 1's root with
+        nobody listening -- a silent no-op -- and the `UnmapWindow` that
+        would have minimized it was skipped. The window stayed visible.
+        """
+        display = self.gui._display
+        second = FakeWindow("", geom=(0, 0, 1280, 1024))
+        remote = FakeWindow("Editor on the second screen", geom=(0, 0, 640, 480))
+        second._children = [remote]
+        remote._parent = second
+        display.extra_roots = [second]
+        # Screen 0 is managed -- the fake's default handshake -- and screen 1
+        # has neither an EWMH manager nor an owner for WM_S1.
+        second.supporting_wm = None
+        display.icccm_owner = None
+        display.selection_owners = {}
+        self.assertTrue(self.gui._has_window_manager, "screen 0 is managed")
+        self.assertTrue(self.gui._manages_screen(display.editor))
+        self.assertFalse(
+            self.gui._manages_screen(remote),
+            "screen 0's manager answered for screen 1",
+        )
+        # And the operation follows the gate: the unmanaged screen takes the
+        # direct unmap rather than a client message nothing would act on.
+        # A raw handle, which `_handle` takes as readily as a `Window`: this
+        # window is on a root the fixture's `windows()` does not walk.
+        _ROOT.sent_events.clear()
+        self.gui.minimize_window(remote)
+        self.assertFalse(remote.mapped, "the unmanaged screen must unmap")
+        self.assertEqual(_ROOT.sent_events, [])
+        self.assertIn("WM_S1", display.selections_asked)
+
+    def test_restore_reads_activation_support_from_the_windows_own_screen(self):
+        """From PR #91's third round: `_advertises` read the default root too.
+
+        `_NET_SUPPORTED` is a per-root property and each screen's manager
+        advertises its own. Read off screen 0, a screen-1 window under a
+        manager that *does* list `_NET_ACTIVE_WINDOW` took the `map()`
+        fallback -- and on a manager that iconifies without unmapping,
+        MapWindow on an already-mapped window is defined to do nothing, so
+        the window stayed minimized with no way back.
+
+        The client message itself is asserted on `_ROOT`, which is where
+        this fake funnels every `send_event`; the subject here is which
+        root the *advertisement* was read from.
+        """
+        display = self.gui._display
+        second = FakeWindow("", geom=(0, 0, 1280, 1024))
+        remote = FakeWindow("Editor on the second screen", geom=(0, 0, 640, 480))
+        second._children = [remote]
+        remote._parent = second
+        display.extra_roots = [second]
+        # Screen 1's manager advertises activation; screen 0's does not.
+        display.root.net_supported = ("_NET_WM_STATE",)
+        second.net_supported = _WM_ADVERTISED
+        self.assertEqual(self.gui._screen_number_of(remote), 1)
+        _ROOT.sent_events.clear()
+        self.gui.minimize_window(remote, minimized=False)
+        self.assertEqual(len(_ROOT.sent_events), 1, "screen 0's answer was used")
+        message, _mask = _ROOT.sent_events[0]
+        self.assertEqual(message.client_type, "_NET_ACTIVE_WINDOW")
+
+    def test_each_screens_advertisement_is_cached_separately(self):
+        # One slot handed the second screen the first screen's answer for a
+        # second -- the cache turning a per-screen property into a shared one.
+        display = self.gui._display
+        second = FakeWindow("", geom=(0, 0, 1280, 1024))
+        display.extra_roots = [second]
+        display.root.net_supported = ("_NET_WM_STATE",)
+        second.net_supported = _WM_ADVERTISED
+        self.assertFalse(self.gui._advertises("_NET_ACTIVE_WINDOW"))
+        self.assertTrue(self.gui._advertises("_NET_ACTIVE_WINDOW", screen=1))
+        self.assertFalse(self.gui._advertises("_NET_ACTIVE_WINDOW", screen=0))
 
     def test_an_unreadable_handle_falls_back_to_the_default_screen(self):
         # A handle from another backend's namespace has no query_tree at
@@ -3218,7 +3301,10 @@ class TestCapture(X11TestCase):
         # changes this property, and the next read after the window sees it.
         self.assertIn(Capability.WINDOW_PLACEMENT, self.gui.capabilities)
         self.gui._display.root.net_supported = ("_NET_WM_STATE",)
-        self.gui._advertised_at -= self.gui._ADVERTISED_TTL + 0.01
+        # Keyed by screen number since the third round; the default screen is
+        # the one `capabilities` read.
+        default = self.gui._display.get_default_screen()
+        self.gui._advertised_at[default] -= self.gui._ADVERTISED_TTL + 0.01
         self.assertNotIn(Capability.WINDOW_PLACEMENT, self.gui.capabilities)
 
     def test_no_environment_is_assumed_to_be_a_real_x_server(self):

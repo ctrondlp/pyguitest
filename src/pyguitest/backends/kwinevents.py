@@ -752,7 +752,17 @@ class KWinEventsBackend(GUIBackend):
             )
 
     def _run_kdotool(self, argv):
-        """Run a kdotool command, returning its stripped stdout, or ''."""
+        """Run a kdotool command, returning its stripped stdout, or None.
+
+        None for a command that did not run at all -- kdotool missing, or
+        still going at `_SUBPROCESS_TIMEOUT` -- and that is deliberately
+        not the `''` a command that ran and printed nothing returns. The
+        two were the same answer until PR #91's third round, which is how
+        `_still_open` came to read a timed-out scan as "no such window"
+        and discard a live match: see its docstring. Callers that are
+        matching on output treat the two the same way; the one that is
+        deciding whether a window exists does not.
+        """
         try:
             result = subprocess.run(
                 argv,
@@ -762,7 +772,7 @@ class KWinEventsBackend(GUIBackend):
                 timeout=_SUBPROCESS_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return ""
+            return None
         return (result.stdout or "").strip()
 
     @property
@@ -1081,27 +1091,52 @@ class KWinEventsBackend(GUIBackend):
         this wait documents. Unverified is not "gone" -- the event said
         the window was there -- so it is taken at its word rather than
         discarded on the way out.
+
+        **A scan that did not run is unverified too**, which is why
+        `_handles` answers None for one rather than an empty list. The
+        budget skip above was not enough on its own: with any budget left,
+        a kdotool that timed out or failed to spawn returned no output,
+        the empty list that parsed out of it listed the window nowhere,
+        and the match was discarded on exactly the reading this docstring
+        rules out -- the one case where "gone" is the answer a caller
+        cannot recover from, because the window really was there.
         """
         if deadline is not None and deadline - time.monotonic() <= 0:
             return True
-        return window.handle in self._handles()
+        handles = self._handles()
+        if handles is None:
+            return True
+        return window.handle in handles
 
     def _handles(self):
-        """Every window handle kdotool currently sees, in its own order."""
+        """Every window handle kdotool sees, in its own order, or None.
+
+        None for a scan that did not run -- see `_run_kdotool` -- which is
+        a different answer from the empty list a desktop with no windows
+        gives, and `_still_open` turns on the difference.
+        """
+        listing = self._runner(["kdotool", "search", "."])
+        if listing is None:
+            return None
         return [
             handle
-            for handle in (
-                line.strip()
-                for line in self._runner(["kdotool", "search", "."]).splitlines()
-            )
+            for handle in (line.strip() for line in listing.splitlines())
             if handle
         ]
 
     def _existing_windows(self):
-        """(handle, title) for every window kdotool currently sees."""
+        """(handle, title) for every window kdotool currently sees.
+
+        A failed scan is the empty listing here, where `_still_open` keeps
+        the distinction: this feeds a *match* on titles, and a window no
+        scan returned is one no title can be compared against -- the same
+        answer either way. A `getwindowname` that did not run leaves the
+        title empty rather than None, which is the type the pairing has
+        always carried.
+        """
         return [
-            (handle, self._runner(["kdotool", "getwindowname", handle]))
-            for handle in self._handles()
+            (handle, self._runner(["kdotool", "getwindowname", handle]) or "")
+            for handle in (self._handles() or [])
         ]
 
     def close(self):

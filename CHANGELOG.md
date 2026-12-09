@@ -67,6 +67,42 @@ one; `docs/validation.md` has the round's own account, with the numbers.
 
 ### Fixed
 
+- **A third round on the same pull request, in the code the second round
+  added.** Both findings are the same mistake in different places: a fix
+  made one call site aware of something the gate above it still answered
+  the old way.
+
+  **KWin read a `kdotool` scan that never ran as "the window is gone".**
+  The runner answered `''` for a command that timed out or could not spawn,
+  which is also what a desktop with no windows answers — so the recheck
+  parsed an empty handle list out of a failed scan, found the matched
+  window listed nowhere, and discarded a match the event had reported.
+  Skipping the recheck on a spent budget did not cover it: with any budget
+  left the process still went out, and still came back empty. A command
+  that did not run now answers `None`, distinct from the empty string, and
+  an unverifiable window is returned rather than dropped — which is what
+  the docstring already promised and what GNOME's recheck already did.
+  **Measured on Plasma 6 Wayland with a stalling `kdotool`: the old build
+  waits out its whole budget and answers nothing, the new one answers the
+  window.**
+
+  **Two display-wide answers to a per-screen question on X11.** Asking
+  `WM_S<n>` about the window's own screen was only one of three reads that
+  decide a minimize, and the other two still went to the default root.
+  `_NET_SUPPORTING_WM_CHECK`: screen 0 having an EWMH manager made the
+  shortcut answer "managed" for a window on screen 1 that had none, so the
+  iconify went out as a client message to a root with nobody listening — a
+  silent no-op, with the `UnmapWindow` that would have minimized it
+  skipped. `_NET_SUPPORTED`: the restore read activation support off screen
+  0, so a screen-1 window under a manager advertising `_NET_ACTIVE_WINDOW`
+  took the `MapWindow` fallback instead, which is defined to do nothing on
+  a window that is still mapped — leaving it minimized with no way back.
+  Both reads take the window's screen now, and the advertisement cache is
+  keyed by it rather than holding one slot for the display. **Measured on a
+  two-screen X server: the old build leaves the screen-1 window visible
+  after a minimize and sends no activation on a restore, the new one
+  unmaps it and sends exactly one.**
+
 - **A further round on the same pull request, in the code the round before
   it added.** Every `wait_for_window` that learned to recheck a matched
   window against the live list could then overrun the timeout it

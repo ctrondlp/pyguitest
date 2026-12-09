@@ -7512,11 +7512,15 @@ it.
 The same pull request, read again after its first round of fixes landed —
 so every finding here is in code that was written to close a finding, which
 is the state a review is least likely to reach and most likely to find
-something in. Most of it is **unit-tested** and **non-vacuously proven**:
-each fix was checked by neutralising it and watching the new test go red,
-which is the only way to tell a test that pins behaviour from one that
-merely runs beside it. One slice is **live-session tested** against a real
-X server, and it is the one that needed to be.
+something in. Each fix carries a control condition — neutralise it, watch
+the new test go red — which is the only way to tell a test that pins
+behaviour from one that merely runs beside it. Where that control is a unit
+one the entry is **unit-tested** and says so: a fake cannot establish for
+the platform it stands in for that a pass is load-bearing, which is what
+**non-vacuously proven** claims above. Three findings reach that tier, each
+driven against the pre-fix build and the fixed build on the same live
+session in the same run: the `WM_S<n>` screen fix below, and both of the
+third round's, measured on a two-screen X server and on Plasma 6 Wayland.
 
 **The shape that repeated.** Three backends had learned, in the round
 before, to recheck a matched window against the live window list before
@@ -7568,6 +7572,49 @@ arithmetic to know. The rule only ever extends, and that half is pinned by a
 test of the function itself: `fit_to_capture` clamps straight afterwards, so
 through the public path an extension and a plain assignment produce the same
 crop and the mutation survives.
+
+**And then a third round, on the second round's own code.** Twice over, a
+fix had taught one call site something the gate above it still answered the
+old way. Both are **non-vacuously proven**: driven live against the pre-fix
+build and the fixed build, on the same session, in the same run.
+
+*KWin read a scan that never ran as "the window is gone".* The recheck was
+handed `''` by a `kdotool` that had timed out or failed to spawn — the same
+answer a desktop with no windows gives — so the handle list parsed empty,
+the matched window was listed nowhere, and the match was discarded: the one
+reading the recheck's own docstring rules out, and the opposite of what
+GNOME's does with the same failure. Measured on the Fedora 44 KDE box,
+Plasma 6 on Wayland, with a `kdotool` on `PATH` that stalls past the
+five-second ceiling so the real wrapper takes its real `TimeoutExpired`,
+and a KWrite window opened a second into the wait so the match arrives on
+the event stream rather than in the opening scan. The pre-fix build waits
+out its whole thirty-second budget and answers None; the fixed build
+answers the window in 10.0 s — five seconds of stalled scan, five of
+stalled recheck — and `_handles()` reports None rather than an empty
+desktop. The positive control, the same script with the real `kdotool`,
+finds the window in 1.7 s. The `None` is pinned on the subprocess wrapper
+itself rather than through an injected runner: every other test in that
+file supplies the runner, which is exactly how this could have been fixed
+in the recheck and left broken in production.
+
+*X11 had two display-wide answers left to a per-screen question.* Asking
+`WM_S<n>` about the window's own screen turned out to be one of three reads
+behind a minimize, and the other two still went to the default root.
+Measured on `Xvfb :98 -screen 0 1280x1024x24 -screen 1 1024x768x24`, with
+the EWMH properties published from a separate real X connection and a
+client window on each screen. With a manager on screen 0 and none on screen
+1, the pre-fix build answers "managed" for the screen-1 window and leaves
+it `IsViewable` after `minimize_window` — the client message went to a root
+with nobody listening, and the `UnmapWindow` that would have minimized it
+was skipped — where the fixed build answers "unmanaged" and leaves it
+`IsUnmapped`. With screen 1's manager advertising `_NET_ACTIVE_WINDOW` and
+screen 0's not, restoring the screen-1 window sends no activation at all
+pre-fix, because the advertisement was read off screen 0 and the
+`MapWindow` fallback does nothing to a window that is still mapped; the
+fixed build sends exactly one, naming that window, and the manager
+connection watching root 1 receives it. The unit test for the first of
+these had masked the branch by patching the display-wide property off, so
+the fix came with the reversed arrangement the old test could not see.
 
 **And the finding that was about the suite rather than the code.** Nine test
 files had `unittest.main()` sitting in the middle of them, and a tenth had

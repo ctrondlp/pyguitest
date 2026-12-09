@@ -333,12 +333,16 @@ class X11Backend(GUIBackend):
         self._cursors = {}
         # `_advertises`' two caches. The atom numbers are fixed for the life
         # of this connection; the advertised set is re-read on a timer, and
-        # `_advertised_at` of None is "never read" -- distinct from an
-        # `_advertised` of None, which is the manager having no readable
-        # `_NET_SUPPORTED` at all.
+        # a screen missing from `_advertised_at` is "never read" -- distinct
+        # from an `_advertised[screen]` of None, which is that screen's
+        # manager having no readable `_NET_SUPPORTED` at all.
+        #
+        # Keyed by screen number, because the property is a per-screen one:
+        # separate X screens have separate managers advertising separately,
+        # and a single slot handed screen 1's question screen 0's answer.
         self._wm_atoms: dict[str, int] | None = None
-        self._advertised: set[int] | None = None
-        self._advertised_at: float | None = None
+        self._advertised: dict[int, set[int] | None] = {}
+        self._advertised_at: dict[int, float] = {}
         # `_has_xkb`'s cache: an extension cannot appear on an open
         # connection, so this is asked once. None is "not asked yet".
         self._xkb_present: bool | None = None
@@ -417,7 +421,7 @@ class X11Backend(GUIBackend):
                     return index
         return self._display.get_default_screen()
 
-    def _manages_screen(self, handle):
+    def _manages_screen(self, handle, screen=None):
         """Whether *any* window manager owns `handle`'s screen, EWMH or not.
 
         `_has_window_manager` answers the narrower question the four
@@ -438,23 +442,38 @@ class X11Backend(GUIBackend):
         the `UnmapWindow` path -- the withdraw, on a managed window,
         which is the exact regression this check was added to prevent.
 
+        **The EWMH shortcut is asked about the same screen**, which
+        `_has_window_manager` cannot answer: that property reads the
+        *default* root, so screen 0 having a manager made this answer
+        "managed" for a window on screen 1 that had none. The iconify then
+        went out as a `WM_CHANGE_STATE` client message to screen 1's root
+        with nobody listening -- a silent no-op, the window left visible,
+        and the direct `UnmapWindow` that would have minimized it skipped.
+        The screen-aware half of this method was added in PR #91's second
+        round and this gate kept the display-wide answer; the third round
+        is this line.
+
         Live and uncached, like `_advertises`: a manager can be started
         or replaced under a long-lived session, and this answer decides
         which protocol a request is sent in rather than merely which
         capability is advertised.
+
+        `screen` is the window's screen number when a caller has already
+        resolved it -- `minimize_window` needs it for `_advertises` too,
+        and `_screen_number_of` is a round trip.
         """
-        if self._has_window_manager:
+        if screen is None:
+            screen = self._screen_number_of(handle)
+        if self._manages_root(screen):
             return True
         with contextlib.suppress(Exception):
-            selection = self._display.intern_atom(
-                f"WM_S{self._screen_number_of(handle)}"
-            )
+            selection = self._display.intern_atom(f"WM_S{screen}")
             return bool(self._display.get_selection_owner(selection))
         return False
 
     @property
     def _has_window_manager(self):
-        """Whether an EWMH-compliant window manager is running on this display.
+        """Whether an EWMH-compliant window manager runs on the default screen.
 
         `_NET_SUPPORTING_WM_CHECK` on the root is the spec's own answer to
         "is there a manager": a compliant one owns that property and points
@@ -481,10 +500,29 @@ class X11Backend(GUIBackend):
         feeds a capability set that `supports()` is expected to answer from
         without ever throwing, and claiming the manager-dependent operations
         is the one answer that cannot be recovered from -- they fail silently.
+
+        The default screen, because that is the scope a capability set has:
+        `capabilities` is one answer for the connection and cannot be two.
+        `_manages_screen` asks `_manages_root` about the screen the window
+        is actually on, which is the question an individual request needs.
+        """
+        return self._manages_root()
+
+    def _manages_root(self, screen=None):
+        """Whether an EWMH manager owns `screen`'s root, handshake intact.
+
+        `_has_window_manager`'s body, taken per screen. Separate X screens
+        -- the `:0.1` of a `:0.0` -- each have their own root and their own
+        manager, so the handshake is a question about a screen rather than
+        about the connection, and reading the default root answered for the
+        wrong one. `screen` of None is the default screen, which is what
+        the capability set wants.
         """
         try:
+            if screen is None:
+                screen = self._display.get_default_screen()
             atom = self._display.intern_atom("_NET_SUPPORTING_WM_CHECK")
-            root = self._display.screen().root
+            root = self._display.screen(screen).root
             owner = root.get_full_property(atom, self._X.AnyPropertyType)
             if owner is None or not owner.value:
                 return False
@@ -1633,7 +1671,7 @@ class X11Backend(GUIBackend):
         if collected:
             raise self._unreadable(handle, collected[0])
 
-    def _advertises(self, *messages):
+    def _advertises(self, *messages, screen=None):
         """Whether the running manager lists every one of `messages`.
 
         `_has_window_manager` answers "is there a manager". This answers the
@@ -1679,8 +1717,12 @@ class X11Backend(GUIBackend):
         second, and the names are compared as numbers rather than named back:
         a real `_NET_SUPPORTED` runs to dozens of entries and
         `get_atom_name` would be a round trip each.
+
+        `screen` names the root to read the advertisement off, for a caller
+        acting on one particular window; None is the default screen, which
+        is what `capabilities` asks for. See `_advertised_messages`.
         """
-        advertised = self._advertised_messages()
+        advertised = self._advertised_messages(screen)
         if advertised is None:
             return False
         if self._wm_atoms is None:
@@ -1701,29 +1743,35 @@ class X11Backend(GUIBackend):
     _ADVERTISED_TTL = 1.0
     """How long a `_NET_SUPPORTED` read is reused. See `_advertises`."""
 
-    def _advertised_messages(self):
-        """The atoms the manager advertises, re-read at most once a second.
+    def _advertised_messages(self, screen=None):
+        """The atoms `screen`'s manager advertises, re-read once a second.
 
         None when the property is absent or unreadable, which `_advertises`
         turns into a refusal -- see its docstring for why that direction is
         the safe one.
+
+        Per screen, and cached per screen. `_NET_SUPPORTED` lives on a root
+        window and a display can have several, each with its own manager
+        advertising its own hints; read off the default root alone, screen
+        1's restore was gated on screen 0's manager. `screen` of None is
+        the default screen, which is the scope `capabilities` has.
         """
+        if screen is None:
+            screen = self._display.get_default_screen()
         now = time.monotonic()
-        if (
-            self._advertised_at is not None
-            and now - self._advertised_at < self._ADVERTISED_TTL
-        ):
-            return self._advertised
+        read_at = self._advertised_at.get(screen)
+        if read_at is not None and now - read_at < self._ADVERTISED_TTL:
+            return self._advertised[screen]
         try:
-            root = self._display.screen().root
+            root = self._display.screen(screen).root
             prop = root.get_full_property(
                 self._display.intern_atom("_NET_SUPPORTED"), self._X.AnyPropertyType
             )
-            self._advertised = None if prop is None else set(prop.value)
+            self._advertised[screen] = None if prop is None else set(prop.value)
         except Exception:
-            self._advertised = None
-        self._advertised_at = now
-        return self._advertised
+            self._advertised[screen] = None
+        self._advertised_at[screen] = now
+        return self._advertised[screen]
 
     def _frame_extents(self, handle):
         """The shadow a client draws around its own visible window, or None.
@@ -2062,11 +2110,21 @@ class X11Backend(GUIBackend):
         for an unlisted one that could be. Both halves are needed, and
         this is the second.
 
-        Gated on `_advertises`, which is this release's own rule applied to
-        the message it adds: a manager that does not list
-        `_NET_ACTIVE_WINDOW` is taken at its word and the restore refuses
-        by name, rather than sending a request that would silently do
-        nothing. The refusal is raised here rather than taken out of
+        Gated on `_advertises` **about the window's own screen**, the same
+        correction `_manages_screen` needed one paragraph of this method
+        earlier: read off the default root, the advertisement answered for
+        screen 0's manager, so a screen-1 window under a manager that does
+        list `_NET_ACTIVE_WINDOW` took the `map()` fallback instead -- and
+        on a manager that iconifies without unmapping, `map()` on a mapped
+        window is defined to do nothing, which left the window minimized
+        with no way back. The screen is resolved once here and handed to
+        both gates; `_screen_number_of` is a `query_tree` round trip.
+
+        This is the release's own rule applied to the message it adds: a
+        manager that does not list `_NET_ACTIVE_WINDOW` is taken at its
+        word and the restore refuses by name, rather than sending a
+        request that would silently do nothing. The refusal is raised
+        here rather than taken out of
         `capabilities`, because it applies to this one direction -- the
         iconify half is the ICCCM request two paragraphs up, which no
         amount of `_NET_SUPPORTED` describes, so WINDOW_MINIMIZE stays out
@@ -2082,13 +2140,14 @@ class X11Backend(GUIBackend):
         """
         self.require(Capability.WINDOW_MINIMIZE)
         handle = self._handle(window)
-        if self._manages_screen(handle):
+        screen = self._screen_number_of(handle)
+        if self._manages_screen(handle, screen):
             if minimized:
                 self._manager_request(
                     handle, _CHANGE_STATE_MESSAGE, [self._ICONIC_STATE, 0, 0, 0, 0]
                 )
                 return
-            if not self._advertises(_ACTIVATE_MESSAGE):
+            if not self._advertises(_ACTIVATE_MESSAGE, screen=screen):
                 # Falling back to the map rather than refusing, because
                 # refusing here would be a trap of this release's own
                 # making: the iconify above is ICCCM's `WM_CHANGE_STATE`,
