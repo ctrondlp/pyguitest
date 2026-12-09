@@ -40,6 +40,7 @@ from pyguitest.backends.windows import for_compositor
 from pyguitest.capabilities import Capability, CapabilitySet
 from pyguitest.errors import (
     CapabilityUnsupported,
+    CaptureRegionUnsupported,
     PyGUITestError,
     WindowNotFound,
 )
@@ -880,6 +881,68 @@ class TestScaledOutputRegions(unittest.TestCase):
         self.assertLessEqual(width, 1280)
         self.assertLessEqual(height, 800)
         self.assertGreater(width, 0)
+        os.unlink(path)
+
+    def test_a_quarter_turned_output_reports_its_logical_orientation(self):
+        """From PR #91 review: the mode and logical_size are on different axes.
+
+        `wl_output.mode` is the panel as the hardware scans it and a
+        transform is applied after; `xdg_output.logical_size` is in the
+        transformed space. Comparing them directly read a 1920x1080 output
+        turned 90 degrees at 100% as scale 1.78 -- `1920 / 1080` -- so every
+        crop derived from it came out that much too large, and one near the
+        far edge went negative and raised out of `_crop_bgra`.
+        """
+        turned = _output(0, 0, 1920, 1080, scale=1, logical=(1080, 1920))
+        turned.transform = 1
+        self.assertEqual(turned.oriented_mode, (1080, 1920))
+        self.assertAlmostEqual(turned.effective_scale, 1.0, places=3)
+        self.assertNotAlmostEqual(turned.effective_scale, 1920 / 1080, places=3)
+
+    def test_an_upright_output_is_unaffected_by_the_orientation_swap(self):
+        upright = _output(0, 0, 1920, 1080, scale=1, logical=(1920, 1080))
+        self.assertEqual(upright.oriented_mode, (1920, 1080))
+        self.assertAlmostEqual(upright.effective_scale, 1.0, places=3)
+
+    def test_a_region_on_a_turned_output_is_refused_not_miscropped(self):
+        # A correct scale is still not enough: the buffer is in hardware
+        # orientation, so a logical origin maps into it through a rotation.
+        # Scaling alone names a plausible rectangle in the wrong part of the
+        # image, which is the failure this region path was rewritten to stop.
+        backend, _ = self._backend(
+            {1: _output(0, 0, 1920, 1080, scale=1, logical=(1080, 1920))}
+        )
+        next(iter(backend._conn._outputs.values())).transform = 1
+        with self.assertRaises(CaptureRegionUnsupported) as caught:
+            backend.capture(region=(0, 0, 100, 100))
+        self.assertIn("transformed", str(caught.exception))
+
+    def test_a_region_on_a_half_turned_output_is_refused_too(self):
+        """From the second review: 180 and the flips preserve the dimensions.
+
+        `_quarter_turned` is False for transforms 2, 4 and 6, so the guard
+        let them through -- and a half turn leaves the mode and the logical
+        size identical while moving where a logical point lands in the
+        buffer entirely. A scale-only crop then returns a plausible
+        rectangle from the wrong part of the image, which is the one outcome
+        this path exists to refuse.
+        """
+        for transform in (2, 4, 6):
+            with self.subTest(transform=transform):
+                backend, _ = self._backend(
+                    {1: _output(0, 0, 1280, 800, scale=1, logical=(1280, 800))}
+                )
+                next(iter(backend._conn._outputs.values())).transform = transform
+                with self.assertRaises(CaptureRegionUnsupported):
+                    backend.capture(region=(0, 0, 100, 80))
+
+    def test_an_untransformed_output_still_crops(self):
+        # The guard must not refuse the ordinary case.
+        backend, _ = self._backend(
+            {1: _output(0, 0, 1280, 800, scale=1, logical=(1280, 800))}
+        )
+        path = backend.capture(region=(10, 10, 100, 80))
+        self.assertEqual(png_size(path), (100, 80))
         os.unlink(path)
 
     def test_an_integer_scale_crops_exactly_as_it_did_before(self):

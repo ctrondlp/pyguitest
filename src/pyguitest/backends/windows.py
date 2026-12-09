@@ -1460,12 +1460,19 @@ class NiriBackend(_WindowBackend):
         method and `Session.find_window` naming the same window when
         several share a title.
 
-        No separate `windows()` scan, unlike every other backend's version
-        of this method, and nothing is lost by it: niri's event stream
-        opens with the windows that are already open, so the existing-match
-        check reads that snapshot instead. One source, one instant -- where
-        a scan beside a subscription is two, with a gap between them that a
-        window can open in.
+        No separate `windows()` scan for a positive wait, unlike every other
+        backend's version of this method, and nothing is lost by it: niri's
+        event stream opens with the windows that are already open, so the
+        existing-match check reads that snapshot instead. One source, one
+        instant -- where a scan beside a subscription is two, with a gap
+        between them that a window can open in.
+
+        **A zero budget is the exception**, and takes the scan: the snapshot
+        route cannot deliver a check at all without first opening a socket
+        and reading its acknowledgement, so `timeout=0` answered None for a
+        window that was already open. Every other backend answers a zero
+        budget with exactly one look, because `Session._poll_until` calls
+        its producer before it tests the deadline.
 
         `contextlib.closing` drops the stream on the early return, which is
         the common case here: the match is usually in the very first item.
@@ -1478,6 +1485,18 @@ class NiriBackend(_WindowBackend):
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
+        if timeout is not None and timeout <= 0:
+            # One check, and `windows()` is the only way to get one here.
+            # `Session._poll_until` calls its producer *before* testing the
+            # deadline, so every other backend answers a zero budget with a
+            # single look at the window list -- sway's event-based version
+            # keeps that by scanning beside its subscription. This one has
+            # no scan: the snapshot it reads instead arrives only after a
+            # socket has been opened and its acknowledgement read, which a
+            # zero budget does not allow, so an already-open window came
+            # back as None.
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            return existing[-1] if existing else None
         with contextlib.closing(self._changes(timeout)) as changes:
             for kind, payload in changes:
                 if kind == "snapshot":

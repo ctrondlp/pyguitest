@@ -46,7 +46,55 @@ one; `docs/validation.md` has the round's own account, with the numbers.
   symbol, which every caller has an arithmetic fallback for. Added for the
   X11 typing fix below, and public because the question is useful on its own.
 
+### Changed
+
+- **Restoring a minimized X11 window may now raise and focus it**, where it
+  previously promised not to. The restore path sends EWMH's
+  `_NET_ACTIVE_WINDOW` on a manager that advertises it, because that is the
+  only lever that works where iconifying leaves the window *mapped* --
+  Mutter and Muffin, measured, where the old unconditional `MapWindow` is a
+  protocol no-op and left a window listed but unrestorable. **The branch
+  turns on whether the hint is advertised, not on how the manager
+  iconifies**: a manager that unmaps still gets `_NET_ACTIVE_WINDOW` when it
+  advertises one, and `MapWindow` is what is sent only where the hint is
+  absent or no manager owns the screen. **Measured on Mint 22.3 under Muffin and on GhostBSD
+  under marco, both of which advertise the hint: with focus on window A,
+  restoring minimized window B leaves focus on B.** So a caller that focuses
+  A, restores B and then types is typing into B — read `active_window()`
+  afterwards, or call `focus_window` on the window you mean. The docstring
+  said restoring does not re-raise or re-focus, which was true of the
+  unconditional `MapWindow` this replaced.
+
 ### Fixed
+
+- **Seven more defects a review of the pull request turned up**, each in
+  code this release itself changed. On COSMIC, a quarter-turned output got
+  the wrong capture scale: `wl_output.mode` is hardware orientation while
+  `xdg_output.logical_size` is transformed, so the two were compared across
+  different axes and a 1920x1080 panel at 100% read as 1.78 — the transform
+  is parsed now, and a *region* crop on a turned output is refused rather
+  than scaled, because placing a rectangle on a rotated buffer needs a
+  rotation. The capture envelope's scale was derived from the width and
+  checked only against the height, which refused a uniformly scaled output
+  whose reported logical size had rounded, and with it every region on that
+  desktop. A GNOME `wait_for_window` could return a dialog that had already
+  closed. `wait_for_window(timeout=0)` on niri answered None for a window
+  that was already open, where every other backend owes exactly one check.
+  niri's event-stream acknowledgement ignored the caller's timeout and could
+  block for ten seconds. KWin's backlog sweep dropped notifications that
+  arrived during the sweep, and now ends at an ordered marker instead. And
+  on X11, `minimize_window` took the bare `UnmapWindow` path whenever the
+  *EWMH* handshake was missing — which an ICCCM-only manager reads as a
+  withdraw — so the screen's `WM_S<n>` selection owner is consulted too.
+
+- **X11 focus and listing could disagree about which window is which.**
+  Without `_NET_CLIENT_LIST_STACKING` to climb by, the focus lookup stopped
+  at the child of the root, which under a reparenting manager is the
+  decoration frame, while `windows()` reports the `WM_STATE` client inside
+  it. The two identities could then never compare equal, so
+  `wait_window_focus` answered False about a window that plainly held focus
+  — the defect that lookup exists to prevent, on the one path that has no
+  client list. Both now apply the same client-selection rule.
 
 - **A timed-out sway request's reply could be handed to the retry that
   followed it.** One connection carries replies and events together, so

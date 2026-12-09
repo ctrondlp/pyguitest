@@ -405,7 +405,7 @@ class _Output:
     sizing buffers and crops.
     """
 
-    __slots__ = ("x", "y", "width", "height", "scale", "name", "logical")
+    __slots__ = ("x", "y", "width", "height", "scale", "name", "logical", "transform")
 
     def __init__(self) -> None:
         self.x = 0
@@ -414,6 +414,11 @@ class _Output:
         self.height = 0
         self.scale = 1
         self.name = ""
+        self.transform = 0
+        """`wl_output.geometry`'s transform: 0 normal, 1/2/3 the quarter and
+        half turns, 4-7 those flipped. The odd values exchange the axes, so
+        the mode and the logical size are not measured the same way round --
+        see `oriented_mode`."""
         self.logical: tuple[int, int] | None = None
         """`xdg_output.logical_size`, or None where that protocol is absent.
 
@@ -424,6 +429,28 @@ class _Output:
         integer division is then the best available answer rather than a
         worse one than usual.
         """
+
+    @property
+    def oriented_mode(self) -> tuple[int, int]:
+        """The mode's size in the orientation `logical_size` is measured in.
+
+        `wl_output.mode` reports the panel as the hardware scans it; a
+        transform is applied *after* that, and `xdg_output.logical_size`
+        is in the transformed space. On a quarter turn the two are on
+        different axes, so comparing them directly reads a 1920x1080 output
+        turned 90 degrees at 100% as scale 1.78 -- `1920 / 1080` -- and
+        every crop derived from it comes out that much too large, or
+        negative near the far edge. Swapped here once, so the scale and the
+        fallback division both ask the question the right way round.
+
+        `windows._quarter_turned` decides which transforms swap, and is the
+        same rule `displayconfig.logical_monitors` applies to Mutter's.
+        """
+        from .windows import _quarter_turned  # noqa: PLC0415 - avoids a cycle
+
+        if _quarter_turned(self.transform):
+            return self.height, self.width
+        return self.width, self.height
 
     @property
     def logical_width(self) -> int:
@@ -463,14 +490,14 @@ class _Output:
         """
         if self.logical is not None:
             return self.logical[0]
-        return self.width // max(self.scale, 1)
+        return self.oriented_mode[0] // max(self.scale, 1)
 
     @property
     def logical_height(self) -> int:
         """`logical_width`'s vertical twin, same source and same fallback."""
         if self.logical is not None:
             return self.logical[1]
-        return self.height // max(self.scale, 1)
+        return self.oriented_mode[1] // max(self.scale, 1)
 
     @property
     def effective_scale(self) -> float:
@@ -483,8 +510,9 @@ class _Output:
         rely on -- `logical_width * scale` recovers the physical width, up
         to the pixel a floor dropped -- holds on both paths.
         """
-        if self.logical is not None and self.logical[0] > 0 and self.width > 0:
-            return self.width / self.logical[0]
+        mode_width = self.oriented_mode[0]
+        if self.logical is not None and self.logical[0] > 0 and mode_width > 0:
+            return mode_width / self.logical[0]
         return float(max(self.scale, 1))
 
 
@@ -937,6 +965,14 @@ class _CosmicConnection:
         reader = _Reader(payload)
         if opcode == _WOUT_GEOMETRY:
             output.x, output.y = reader.int_(), reader.int_()
+            # The rest of wl_output.geometry, read rather than skipped so the
+            # transform at the end of it can be had: physical millimetres,
+            # subpixel order, make and model. The transform decides whether
+            # the mode and `xdg_output.logical_size` are even on the same
+            # axes -- see `_Output.oriented_mode`.
+            reader.int_(), reader.int_(), reader.int_()
+            reader.string(), reader.string()
+            output.transform = reader.int_()
         elif opcode == _WOUT_MODE:
             flags = reader.uint()
             width, height = reader.int_(), reader.int_()
@@ -1639,6 +1675,29 @@ class CosmicBackend(_WindowBackend):
                 # pushed it over.
                 x, y, rw, rh = region
                 output = self._conn._outputs[output_id]
+                if output.transform:
+                    # The scale is right for a turned output (see
+                    # `oriented_mode`) but a scale is not enough to place the
+                    # rectangle: the buffer is in hardware orientation, so a
+                    # logical origin maps into it through a *rotation*, and
+                    # scaling alone names a plausible rectangle in the wrong
+                    # part of the image. Refused by name rather than cropped,
+                    # which is the whole policy this backend's region path
+                    # was rewritten around.
+                    raise CaptureRegionUnsupported(
+                        f"output {output.name!r} is transformed "
+                        f"(wl_output transform {output.transform}), and this "
+                        "backend maps a logical region onto the capture "
+                        "buffer by scale alone -- which cannot place a "
+                        "rectangle under any transform but the identity. "
+                        "Every non-zero value needs one, not only the quarter "
+                        "turns: 180 and the flips leave the dimensions alone "
+                        "and still move where a logical point lands in the "
+                        "buffer, so a scale-only crop returns a plausible "
+                        "rectangle from the wrong part of the image. Capture "
+                        "the whole output and crop it yourself, or set the "
+                        "output upright"
+                    )
                 scale = output.effective_scale
                 left = math.floor((x - output.x) * scale)
                 top = math.floor((y - output.y) * scale)

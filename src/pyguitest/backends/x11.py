@@ -133,6 +133,32 @@ def available():
     return _xlib() is not None
 
 
+_GROUP_PIN_SECONDS = 0.05
+"""How long one keyboard-group reading may be reused within a call.
+
+The pin exists because reading the group per character doubled the
+cost of typing -- measured on FreeBSD 15.1, 220 characters in 50.6 ms
+with no read against 100.3 ms with one each, since a single
+`XkbGetState` round trip is 186 us where a whole character costs
+about 230 us. Pinning for the *whole* call is the other extreme: a
+zero-delay string still spans many round trips, so a layout switched
+in the middle of a long one left the rest resolved under the group
+that was active when the call began -- the silently wrong character
+the group read exists to prevent, in a narrower window.
+
+So the reading is reused for a bounded *time* rather than for a
+whole call. At the measured per-character cost this covers about two
+hundred characters per read, which is under one percent of overhead,
+and it bounds how stale the group can be to this many seconds rather
+than to the length of the string. 50 ms is also below the floor of a
+person switching layout and resuming typing.
+
+What it cannot do is make the read and the injection atomic -- two
+separate requests to the server, with no way to bracket them -- so a
+switch landing between those two is a residual, not a bug this
+constant fixes. It narrows the exposure; nothing available closes it.
+"""
+
 _XKB_USE_CORE_KBD = 0x0100
 """XkbUseCoreKbd: the device spec meaning "the core keyboard"."""
 
@@ -323,7 +349,7 @@ class X11Backend(GUIBackend):
         self._xkb_state: tuple[int, Any] | None = None
         self._xkb_state_unavailable = False
         # Set by `_pin_group` for one public call; None means "read it fresh".
-        self._pinned_group: int | None = None
+        self._pinned_group: tuple[int, float] | None = None
         # `_atom`'s memo, for the names read per window inside a loop.
         self._atoms: dict[str, int] = {}
         self._held: dict[str, list[int]] = {}
@@ -362,6 +388,35 @@ class X11Backend(GUIBackend):
             self.environment is not None
             and self.environment.session_type is SessionType.XWAYLAND
         )
+
+    @property
+    def _manages_this_screen(self):
+        """Whether *any* window manager owns this screen, EWMH or not.
+
+        `_has_window_manager` answers the narrower question the four
+        `_NEEDS_WINDOW_MANAGER` operations need: is there an **EWMH**
+        manager, with both halves of its handshake intact. Iconifying
+        needs the wider one. ICCCM's `WM_CHANGE_STATE` predates EWMH and
+        a manager can implement it while publishing no
+        `_NET_SUPPORTING_WM_CHECK` at all -- and for such a manager the
+        bare `UnmapWindow` this used to fall back to is a *withdraw*,
+        which is the very confusion `minimize_window` was rewritten to
+        stop. ICCCM 2.8 has a manager acquire ownership of the
+        `WM_S<screen>` selection, so that is what is asked here.
+
+        Live and uncached, like `_advertises`: a manager can be started
+        or replaced under a long-lived session, and this answer decides
+        which protocol a request is sent in rather than merely which
+        capability is advertised.
+        """
+        if self._has_window_manager:
+            return True
+        with contextlib.suppress(Exception):
+            selection = self._display.intern_atom(
+                f"WM_S{self._display.get_default_screen()}"
+            )
+            return bool(self._display.get_selection_owner(selection))
+        return False
 
     @property
     def _has_window_manager(self):
@@ -872,8 +927,16 @@ class X11Backend(GUIBackend):
         asked, and nothing resolved a layout switch *mid-string* before this
         existed either.
         """
-        if self._pinned_group is not None:
-            return self._pinned_group
+        pinned = self._pinned_group
+        if pinned is not None:
+            group, read_at = pinned
+            if time.monotonic() - read_at <= _GROUP_PIN_SECONDS:
+                return group
+            # The pin has aged out: refresh it rather than dropping it, so a
+            # long string re-reads a few times instead of per character.
+            group = self._read_active_group()
+            self._pinned_group = (group, time.monotonic())
+            return group
         return self._read_active_group()
 
     @contextlib.contextmanager
@@ -887,7 +950,7 @@ class X11Backend(GUIBackend):
         if self._pinned_group is not None:
             yield
             return
-        self._pinned_group = self._read_active_group()
+        self._pinned_group = (self._read_active_group(), time.monotonic())
         try:
             yield
         finally:
@@ -1985,7 +2048,7 @@ class X11Backend(GUIBackend):
         """
         self.require(Capability.WINDOW_MINIMIZE)
         handle = self._handle(window)
-        if self._has_window_manager:
+        if self._manages_this_screen:
             if minimized:
                 self._manager_request(
                     handle, _CHANGE_STATE_MESSAGE, [self._ICONIC_STATE, 0, 0, 0, 0]
@@ -2208,7 +2271,17 @@ class X11Backend(GUIBackend):
                 if current in listed:
                     return current
             elif tree.parent == root:
-                return current
+                # The same client-selection rule `_toplevels` applies, and
+                # it has to be the same one: under a reparenting manager the
+                # child of the root is the *decoration frame*, while
+                # `windows()` reports the `WM_STATE` client inside it. This
+                # path returned the frame, so a focus comparison against a
+                # listed window could never be equal -- which is the exact
+                # failure this method exists to prevent, on the display that
+                # publishes no `_NET_CLIENT_LIST_STACKING` to climb by.
+                # `_wm_state_client` answers `current` itself where nothing
+                # reparents, so the no-manager case is unchanged.
+                return self._wm_state_client(current) or current
             parent = tree.parent
             if parent is None or parent == root and listed is not None:
                 # Reached the top without finding it on the manager's list:

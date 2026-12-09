@@ -43,6 +43,7 @@ from pyguitest.errors import (
 # (id, pid, title, x, y, width, height, minimized, focused)
 _EDITOR = (1, 100, "Editor", 0, 0, 800, 600, False, True)
 _BROWSER = (2, 200, "Browser", 800, 0, 400, 600, False, False)
+_TERMINAL = (3, 300, "Terminal", 0, 0, 640, 480, False, False)
 
 
 class FakeVariant:
@@ -1159,14 +1160,41 @@ class TestWindowEvents(GnomeShellTestCase):
         self.assertEqual(self.connection.subscriptions, {})
 
     def test_wait_for_window_picks_up_a_new_matching_window(self):
+        # The window is added to ListWindows as well as announced: a match is
+        # now checked against the live list before it is returned, because an
+        # event can describe a window that has already closed. See
+        # `_still_open`.
+        self.proxy.windows.append(_TERMINAL)
         self.driver.scripted.append(("new", 3, "Terminal"))
         found = self.gui.wait_for_window("Term", timeout=1)
         self.assertEqual(found.title, "Terminal")
 
     def test_wait_for_window_ignores_a_close_event(self):
+        self.proxy.windows.append(_TERMINAL)
         self.driver.scripted.extend([("close", 1, "Editor"), ("new", 3, "Terminal")])
         found = self.gui.wait_for_window("Terminal", timeout=1)
         self.assertEqual(found.title, "Terminal")
+
+    def test_wait_for_window_keeps_waiting_past_an_already_closed_match(self):
+        """From PR #91 review: an event can name a window that has gone.
+
+        A dialog that takes a matching title and then closes before the scan
+        still has its `title` signal queued ahead of its `close`, so the
+        scan correctly omits it and the stream then handed it back --
+        `geometry()` on the result raised `WindowNotFound`. The match is
+        checked against the live list now, and a stale one is waited past
+        rather than returned.
+        """
+        # Announced but never listed: the window closed before the scan.
+        self.driver.scripted.append(("title", 3, "Terminal"))
+        self.assertIsNone(self.gui.wait_for_window("Terminal", timeout=0.2))
+
+    def test_a_later_live_match_is_still_returned_after_a_stale_one(self):
+        # Waiting past the stale event must not cost the real one behind it.
+        self.proxy.windows.append(_TERMINAL)
+        self.driver.scripted.extend([("title", 9, "Terminal"), ("new", 3, "Terminal")])
+        found = self.gui.wait_for_window("Terminal", timeout=1)
+        self.assertEqual(found.handle, 3)
 
     def test_wait_for_window_times_out_to_none(self):
         self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
@@ -1188,9 +1216,8 @@ class TestWindowEventsWithNoContextPushed(unittest.TestCase):
         self.addCleanup(patcher.stop)
         from pyguitest.backends import gnomeshell
 
-        self.gui = gnomeshell.GnomeShellBackend(
-            proxy=FakeProxy(connection=self.connection)
-        )
+        self.proxy = FakeProxy(connection=self.connection)
+        self.gui = gnomeshell.GnomeShellBackend(proxy=self.proxy)
 
     def test_the_global_default_context_is_used(self):
         self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
@@ -1199,6 +1226,9 @@ class TestWindowEventsWithNoContextPushed(unittest.TestCase):
             self.assertIs(context, self.driver.global_default)
 
     def test_events_still_arrive(self):
+        # Listed as well as announced: a match is checked against the live
+        # window list before being returned -- see `_still_open`.
+        self.proxy.windows.append(_TERMINAL)
         self.driver.scripted.append(("new", 3, "Terminal"))
         found = self.gui.wait_for_window("Term", timeout=1)
         self.assertEqual(found.title, "Terminal")

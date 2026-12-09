@@ -352,6 +352,16 @@ class FakeWindow(_AsyncErrors):
 
 
 class FakeDisplay:
+    # Who owns this screen's WM_S<n> selection, which is how ICCCM 2.8 has a
+    # manager announce itself. None means nobody -- a bare X server.
+    icccm_owner = None
+
+    def get_default_screen(self):
+        return 0
+
+    def get_selection_owner(self, selection):
+        return self.icccm_owner
+
     def __init__(self, *a, **kw):
         _ROOT.sent_events = []
         self.editor = FakeWindow(
@@ -952,6 +962,45 @@ class TestWindows(X11TestCase):
         )
         self.assertEqual(self.gui.window_at(600, 500).title, "Reparented")
 
+    def test_focus_inside_a_frame_resolves_to_the_same_client_windows_lists(self):
+        """From PR #91 review: listing and focus used different identities.
+
+        With no `_NET_CLIENT_LIST_STACKING` to climb by, `_toplevel_of`
+        stopped at the child of the root -- which under a reparenting
+        manager is the *decoration frame* -- while `windows()` reports the
+        `WM_STATE` client inside it. The two could then never compare equal,
+        so `wait_window_focus` on a listed window answered False about a
+        window that plainly held focus: the exact failure `_toplevel_of`
+        exists to prevent, on the path that has no client list.
+        """
+        frame = FakeWindow("", geom=(500, 400, 420, 664))
+        client = FakeWindow("Reparented", geom=(10, 24, 400, 640), root_pos=(510, 424))
+        client.icccm_state = 1  # NormalState, as a manager sets it
+        frame._children.append(client)
+        client._parent = frame
+        self.gui._display.root._children.append(frame)
+        frame._parent = self.gui._display.root
+        # A GTK3 toplevel focuses a hidden child, so start one level deeper
+        # still: the climb must reach the client, not the frame.
+        inner = FakeWindow("", geom=(0, 0, 1, 1), root_pos=(510, 424))
+        client._children.append(inner)
+        inner._parent = client
+        listed = [w for w in self.gui.windows() if w.title == "Reparented"]
+        self.assertEqual(len(listed), 1)
+        resolved = self.gui._toplevel_of(inner)
+        self.assertIs(resolved, client, "focus resolved to the frame, not the client")
+        self.assertEqual(self.gui._handle(listed[0]), resolved)
+
+    def test_with_nothing_reparenting_the_root_child_is_still_the_answer(self):
+        # The rule must not change where no manager reparents: the child of
+        # the root *is* the toplevel there, and `_wm_state_client` answers
+        # with the window handed to it.
+        editor = self.gui._display.root._children[0]
+        inner = FakeWindow("", geom=(0, 0, 1, 1))
+        editor._children.append(inner)
+        inner._parent = editor
+        self.assertIs(self.gui._toplevel_of(inner), editor)
+
     def test_an_untitled_window_on_the_window_managers_list_is_kept_too(self):
         # The EWMH path is the one every real window manager takes, so it is
         # the path the live finding was made on.
@@ -1339,6 +1388,48 @@ class TestWindows(X11TestCase):
             mask,
             self.gui._X.SubstructureRedirectMask | self.gui._X.SubstructureNotifyMask,
         )
+
+    def test_an_icccm_only_manager_still_gets_the_iconify_request(self):
+        """From PR #91 review: the EWMH check is the wrong gate for this.
+
+        `_has_window_manager` asks whether an **EWMH** manager is running,
+        both halves of the handshake intact. A manager can implement ICCCM's
+        `WM_CHANGE_STATE` while publishing no `_NET_SUPPORTING_WM_CHECK` at
+        all -- and for one of those, the bare `UnmapWindow` this fell back
+        to is a *withdraw*, which is exactly the confusion this method was
+        rewritten to stop. ICCCM 2.8 has such a manager own `WM_S0`.
+        """
+        window = self.gui.windows()[0]
+        # No EWMH handshake, but somebody owns the screen's selection.
+        with mock.patch.object(
+            type(self.gui), "_has_window_manager", property(lambda self: False)
+        ):
+            self.gui._display.icccm_owner = object()
+            try:
+                self.assertTrue(self.gui._manages_this_screen)
+                _ROOT.sent_events.clear()
+                self.gui.minimize_window(window)
+            finally:
+                self.gui._display.icccm_owner = None
+        self.assertTrue(window.handle.mapped, "this backend unmapped it itself")
+        self.assertEqual(len(_ROOT.sent_events), 1)
+        message, _mask = _ROOT.sent_events[0]
+        self.assertEqual(message.client_type, "WM_CHANGE_STATE")
+
+    def test_a_bare_server_with_no_manager_at_all_still_unmaps(self):
+        # The path that must not change: with nobody owning the screen there
+        # is no manager to act on a client message, and the direct map/unmap
+        # is the only thing that does anything.
+        window = self.gui.windows()[0]
+        with mock.patch.object(
+            type(self.gui), "_has_window_manager", property(lambda self: False)
+        ):
+            self.gui._display.icccm_owner = None
+            self.assertFalse(self.gui._manages_this_screen)
+            _ROOT.sent_events.clear()
+            self.gui.minimize_window(window)
+        self.assertFalse(window.handle.mapped, "the bare path must unmap")
+        self.assertEqual(_ROOT.sent_events, [])
 
     def test_restoring_asks_the_manager_to_activate_rather_than_mapping(self):
         # Regression, measured live on Mint under Muffin: this used to be a
@@ -2171,6 +2262,37 @@ class TestInput(X11TestCase):
         self.assertEqual(
             len(reads), 1, f"read the group {len(reads)} times for 10 characters"
         )
+
+    def test_a_pinned_group_ages_out_within_a_long_call(self):
+        """From PR #91 review: a zero-delay string still spans many trips.
+
+        Pinning for the whole call left a layout switched mid-string
+        resolving the rest under the group that was active when the call
+        began -- the silently wrong character the group read exists to
+        prevent, in a narrower window. The reading is reused for a bounded
+        *time* instead, so a long string re-reads a few times rather than
+        once or per character.
+        """
+        from pyguitest.backends import x11 as x11_module
+
+        reads = []
+        self.gui._read_active_group = lambda: (reads.append(1), 0)[1]
+        with mock.patch.object(x11_module, "_GROUP_PIN_SECONDS", 0.0):
+            self.gui.type_text("aaaa")
+        self.assertGreater(
+            len(reads), 1, "an aged-out pin was reused for the whole string"
+        )
+
+    def test_a_short_call_still_reads_the_group_once(self):
+        from pyguitest.backends import x11 as x11_module
+
+        # The cost the pin is there for: within the bound, one reading serves
+        # the whole string.
+        reads = []
+        self.gui._read_active_group = lambda: (reads.append(1), 0)[1]
+        with mock.patch.object(x11_module, "_GROUP_PIN_SECONDS", 60.0):
+            self.gui.type_text("aaaaaaaaaa")
+        self.assertEqual(len(reads), 1)
 
     def test_a_paced_run_rereads_the_group_between_characters(self):
         """CodeRabbit caught this: the pin must not span a delay.

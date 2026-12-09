@@ -9,6 +9,7 @@ Stdlib only -- `socket`, `struct`, `json`. The CLI adapters remain as fallbacks
 for setups where the socket is not reachable but the tool is.
 """
 
+import codecs
 import contextlib
 import json
 import os
@@ -100,6 +101,19 @@ class SwaySocket:
         recover it -- the byte stream itself is out of step -- so the
         connection says so and refuses rather than guessing.
         """
+        self._subscribed = False
+        """Whether a consumer is reading events from this connection.
+
+        Only meaningful on the shared-socket fallback, and it exists
+        because the i3 IPC has no *unsubscribe*: once this connection
+        has sent SUBSCRIBE, sway goes on sending it events for as long
+        as it is open. A consumer that stopped reading -- a
+        `wait_for_window` that returned on its first match -- used to
+        leave every later `request()` queueing those events for
+        nobody, so the list grew for the life of the connection and a
+        *later* subscription was handed that whole stale backlog as
+        its first events. Kept only while somebody will read them.
+        """
         self._queued_events: list = []
         """Event payloads `request()` read while looking for its own reply.
 
@@ -187,7 +201,55 @@ class SwaySocket:
         if not header.startswith(_MAGIC):
             raise OSError("bad IPC magic; not a sway socket")
         length, message_type = _HEADER.unpack(header[len(_MAGIC) :])
-        return message_type, json.loads(self._recv_exactly(length) or b"null")
+        try:
+            body = self._recv_exactly(length)
+        except Exception as exc:
+            # Even a body read that consumed *nothing* desynchronises here:
+            # the header is already out of the socket, so whatever follows
+            # has no frame in front of it. `_recv_exactly`'s own guard only
+            # fires on a partial read, which is why this one stays.
+            if self._desynced is None:
+                self._desynced = (
+                    f"a read gave up before the {length}-byte body of a frame "
+                    "whose header had already been consumed "
+                    f"({type(exc).__name__})"
+                )
+            raise
+        return message_type, json.loads(body or b"null")
+
+    def _keep_event(self, body):
+        """Hold an event frame for the subscription, or drop it.
+
+        Dropped when nothing is subscribed: see `_subscribed`. An event
+        nobody will ever read is not data, it is a leak -- and worse, a
+        later subscription would be handed it as though it had just
+        happened.
+        """
+        if self._subscribed:
+            self._queued_events.append(body)
+
+    def _abandon(self, message_type):
+        """Record that a reply of this type was asked for and never read.
+
+        Whoever reads next must skip it, or they take ours for theirs.
+        """
+        self._abandoned[message_type] = self._abandoned.get(message_type, 0) + 1
+
+    def _spend_abandoned(self, message_type):
+        """Consume one abandoned-reply credit for `message_type`.
+
+        True when this frame belonged to an earlier request, so the
+        caller should read past it. Shared by `request` and `_events`
+        because either can be the one that consumes it -- a subscription
+        on this connection reads frames too, and dropping one there
+        without spending the credit left the next request discarding its
+        own reply and waiting for one that never came.
+        """
+        stale = self._abandoned.get(message_type, 0)
+        if not stale:
+            return False
+        self._abandoned[message_type] = stale - 1
+        return True
 
     def _require_synced(self):
         """Refuse to frame anything on a connection known to be out of step."""
@@ -240,21 +302,26 @@ class SwaySocket:
             while True:
                 reply_type, body = self._read()
                 if reply_type & EVENT_FLAG:
-                    self._queued_events.append(body)
-                elif reply_type == message_type:
-                    stale = self._abandoned.get(message_type, 0)
-                    if stale:
+                    self._keep_event(body)
+                elif reply_type != message_type:
+                    # Another request's reply, abandoned on its deadline, and
+                    # reading past it is how this connection resynchronises.
+                    # Its credit is spent here too: a timed-out SUBSCRIBE
+                    # acknowledgement consumed by a `get_tree()` without
+                    # spending one left the next `subscribe()` discarding its
+                    # own fresh acknowledgement as stale.
+                    self._spend_abandoned(reply_type)
+                else:
+                    if self._spend_abandoned(message_type):
                         # An earlier request of this type gave up and left
                         # its reply behind; this frame is that one, not ours.
-                        self._abandoned[message_type] = stale - 1
                         continue
                     pending = False
                     return body
         finally:
             if pending:
-                # We asked and did not read the answer. Whoever asks next for
-                # this type must skip it, or they get ours.
-                self._abandoned[message_type] = self._abandoned.get(message_type, 0) + 1
+                # We asked and did not read the answer; see `_abandon`.
+                self._abandon(message_type)
 
     def get_tree(self):
         """The full window tree."""
@@ -299,9 +366,12 @@ class SwaySocket:
             # acknowledgement pending for the next request() to trip over.
             return self._unsubscribed()
         self._send(SUBSCRIBE, json.dumps(list(events)))
+        self._subscribed = True
         if not self._acknowledged(deadline):
             return self._unsubscribed()
-        return self._events(deadline)
+        stream = self._subscription(deadline)
+        next(stream)  # the priming sentinel; see `_subscription`
+        return stream
 
     @staticmethod
     def _expired(deadline):
@@ -314,7 +384,12 @@ class SwaySocket:
         The timeout is restored on this path too, for the reason `_events`
         restores it on its own: a request() made on this connection
         afterwards must still be protected by DEFAULT_TIMEOUT.
+
+        Nothing is reading events after this, so anything already held for
+        a consumer is dropped -- see `_subscribed`.
         """
+        self._subscribed = False
+        self._queued_events.clear()
         self._sock.settimeout(DEFAULT_TIMEOUT)
         return iter(())
 
@@ -326,22 +401,72 @@ class SwaySocket:
         mistaken for the acknowledgement -- a connection subscribing a
         second time can have one waiting -- the same way `request` keeps
         them.
+
+        **The frame type is matched, not just the event bit.** Accepting any
+        non-event frame meant a late reply to an earlier, timed-out request
+        confirmed this handshake: on the shared-socket fallback a `GET_TREE`
+        that gave up still has its reply coming, and taking that as the
+        acknowledgement left `subscribe` believing it was listening when the
+        SUBSCRIBE had not been answered yet. Such a frame belongs to another
+        request, so its abandoned-reply credit is spent here exactly as
+        `_events` spends one, and reading continues.
+
+        **An acknowledgement abandoned on the deadline is recorded**, for
+        the same reason `request` records its own: ours is still in the
+        socket, and without the credit it would confirm the *next*
+        SUBSCRIBE -- which would then be listening to a subscription the
+        compositor had never registered.
         """
         try:
             while True:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        self._abandon(SUBSCRIBE)
                         return False
                     self._sock.settimeout(remaining)
                 message_type, body = self._read()
-                if not message_type & EVENT_FLAG:
-                    return True
-                self._queued_events.append(body)
+                if message_type & EVENT_FLAG:
+                    # Dropped, not kept. sway answers in order, so anything
+                    # arriving *before* this SUBSCRIBE's acknowledgement was
+                    # generated before the subscription existed -- the
+                    # previous consumer's, still in the socket because the i3
+                    # IPC has no unsubscribe. Queueing them handed the new
+                    # subscription a stale backlog as its first events, which
+                    # clearing `_queued_events` could not prevent because the
+                    # frames had not been read yet. The acknowledgement is
+                    # the boundary.
+                    continue
+                if message_type == SUBSCRIBE:
+                    if not self._spend_abandoned(SUBSCRIBE):
+                        return True
+                    # An earlier handshake's acknowledgement, not ours.
+                else:
+                    self._spend_abandoned(message_type)
         except TimeoutError:
+            self._abandon(SUBSCRIBE)
             return False
         finally:
             self._sock.settimeout(DEFAULT_TIMEOUT)
+
+    def _subscription(self, deadline):
+        """`_events`, with cleanup that survives an unread iterator.
+
+        Primed one step before it is handed over, which is what arms the
+        `finally` below: a generator that has never started runs no
+        cleanup at all when it is closed or collected. That is exactly
+        the common case here -- `SwayBackend.wait_for_window` finds its
+        match in the existing-window scan and closes this iterator
+        without reading a single event -- and the subscription then
+        stayed marked live, so every later `request()` went on keeping
+        event frames for a consumer that had gone.
+        """
+        try:
+            yield None  # consumed by `subscribe`
+            yield from self._events(deadline)
+        finally:
+            self._subscribed = False
+            self._queued_events.clear()
 
     def _events(self, deadline):
         """Yield event payloads until `deadline` (a time.monotonic() value).
@@ -375,9 +500,25 @@ class SwaySocket:
                 message_type, body = self._read()
                 if message_type & EVENT_FLAG:
                     yield body
+                else:
+                    # Not an event, so it is some earlier request's reply,
+                    # abandoned on its deadline -- and reading past it here is
+                    # what resynchronises this connection. The credit
+                    # `request` raised for that reply has to be spent *here*
+                    # too: otherwise the next request of the same type
+                    # discards its own good reply as stale and then waits for
+                    # one that will never arrive.
+                    self._spend_abandoned(message_type)
         except TimeoutError:
             return
         finally:
+            # The consumer is done, so events kept for it are not data any
+            # more -- see `_subscribed`. sway goes on sending them (the i3
+            # IPC has no unsubscribe), and queueing them for nobody grew the
+            # list for the life of the connection and handed a later
+            # subscription a stale backlog as its first events.
+            self._subscribed = False
+            self._queued_events.clear()
             # OSError suppressed because the connection is already closed
             # on the ordinary order of a release: `SwayBackend._release`
             # closes the subscription's socket, and this generator is
@@ -459,24 +600,53 @@ class SwayCLI:
         Uses select() rather than iterating the pipe directly, since a plain
         readline() blocks with no way to bound how long it waits.
 
+        **The line buffer is this generator's own, not the file object's**,
+        because the two readiness questions are not the same one. `select`
+        watches the *pipe*; `readline` reads whatever Python has already
+        pulled off it. When the startup tick and a window event reach stdout
+        together, one read takes both -- the tick is returned and the event
+        sits in the file object's buffer, where the next `select` cannot see
+        it, so a pipe that then goes quiet stranded that event until the
+        deadline and the caller waited out a notification it had already
+        been sent. Whole lines held here are handed over *before* the pipe is
+        waited on, which is the only order that cannot lose one.
+
         Yields `None` once before anything else, which `_stream` consumes:
         that is what starts this generator, and only a started generator
         runs the `finally` that terminates the process.
         """
         try:
             yield None
+            buffer = ""
+            # An incremental decoder, because `os.read` splits wherever the
+            # pipe happens to flush: a two-byte character arriving as
+            # b"\xc3" then b"\xa9" decoded chunk-by-chunk gives two
+            # replacement characters instead of "e-acute". The decoder keeps
+            # the half-character until its partner arrives.
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            descriptor = stdout.fileno()
             while True:
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    yield line + "\n"
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return
-                    ready, _, _ = select.select([stdout], [], [], remaining)
+                    ready, _, _ = select.select([descriptor], [], [], remaining)
                     if not ready:
                         return
-                line = stdout.readline()
-                if not line:
+                chunk = os.read(descriptor, 65536)
+                if not chunk:
+                    # End of stream: flush whatever the decoder still holds,
+                    # then a final line with no newline behind it is still a
+                    # line -- dropping it would lose the last event of a
+                    # subscription the compositor closed cleanly.
+                    buffer += decoder.decode(b"", True)
+                    if buffer:
+                        yield buffer
                     return
-                yield line
+                buffer += decoder.decode(chunk)
         finally:
             process.terminate()
             process.wait()
@@ -874,14 +1044,45 @@ class NiriSocket:
         Requesting the stream ends this connection's request/reply life --
         niri stops reading requests and writes events forever -- so this
         opens its own socket and never shares one with request().
+
+        **`deadline` bounds the acknowledgement too**, not just the events
+        after it. The read that consumes niri's "Handled" reply used to run
+        under whatever timeout `_connect` left on the socket -- DEFAULT_TIMEOUT
+        -- so a `wait_for_window(..., timeout=0.1)` against a compositor slow
+        to answer the EventStream request blocked for ten seconds, where that
+        call is documented as bounded by its own timeout. An expired budget is
+        an empty stream, which is how the wait reaches its ordinary "no
+        window" answer; a genuine protocol refusal still raises out of
+        `_niri_reply`, and the socket is closed either way.
         """
         sock = self._connect()
         try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                sock.settimeout(remaining)
             self._send(sock, "EventStream")
             lines = self._lines(sock)
-            for line in lines:
-                _niri_reply(json.loads(line))  # the "Handled" acknowledgement
-                break
+            try:
+                while True:
+                    if deadline is not None:
+                        # Recomputed per read, not set once: `_lines` can call
+                        # recv several times before a whole line arrives, and a
+                        # single timeout applied to each of them lets a stream
+                        # of fragments keep the handshake alive long past the
+                        # caller's budget.
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return
+                        sock.settimeout(remaining)
+                    line = next(lines, None)
+                    if line is None:
+                        return
+                    _niri_reply(json.loads(line))  # the "Handled" acknowledgement
+                    break
+            except TimeoutError:
+                return
             while True:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()

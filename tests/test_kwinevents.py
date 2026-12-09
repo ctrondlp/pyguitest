@@ -135,6 +135,105 @@ class TestKWinEventsBackend(unittest.TestCase):
         claimed["gio"].bus_unown_name.assert_called_once_with(7)
         claimed["connection"].unregister_object.assert_called_once_with(3)
 
+    def test_the_backlog_boundary_keeps_what_arrived_behind_the_marker(self):
+        """From PR #91 review: the clear() dropped events from the sweep.
+
+        Dispatching the queued backlog and then clearing the list threw away
+        anything that arrived *during* the dispatch -- a window opening in
+        that window of time lost its notification under a stream that looked
+        healthy. The marker is an ordered boundary: what is queued ahead of
+        this backend's own self-call is the past, what follows it is this
+        subscription's.
+        """
+        gui = self._backend()
+        gui._events.extend([("new", "1", "Old"), ("close", "1", "Old")])
+
+        class Connection:
+            """A bus that delivers the self-call, and one event behind it."""
+
+            def call(self, *args, **kwargs):
+                gui._boundary = len(gui._events)
+                gui._events.append(("new", "9", "Opened during the sweep"))
+
+        gui._connection = Connection()
+        gui._discard_backlog(self._glib().MainContext.default())
+        self.assertEqual(gui._events, [("new", "9", "Opened during the sweep")])
+        self.assertIsNone(gui._boundary, "the boundary must not persist")
+
+    def test_with_no_marker_the_whole_backlog_is_still_dropped(self):
+        # The fallback, which is what this did before: a connection that
+        # cannot carry the self-call must not leave a replayed backlog.
+        gui = self._backend()  # connect=False: no connection at all
+        gui._events.append(("new", "1", "Old"))
+        gui._discard_backlog(self._glib().MainContext.default())
+        self.assertEqual(gui._events, [])
+
+    def test_the_marker_notify_is_recorded_as_a_boundary_not_an_event(self):
+        # The handler's own branch, with the two objects Gio hands it.
+        from pyguitest.backends import kwinevents
+
+        class Params:
+            def __init__(self, values):
+                self._values = values
+
+            def unpack(self):
+                return self._values
+
+        class Invocation:
+            def return_value(self, _value):
+                pass
+
+        gui = self._backend()
+        gui._events.append(("new", "1", "Old"))
+        token = str(gui._sweep_token)
+        gui._handle_method_call(
+            None,
+            None,
+            None,
+            None,
+            "Notify",
+            Params((kwinevents._MARKER, token, "")),
+            Invocation(),
+        )
+        self.assertEqual(gui._boundary, 1)
+        self.assertEqual(gui._events, [("new", "1", "Old")], "marker queued as event")
+
+    def test_a_marker_from_an_expired_sweep_is_ignored(self):
+        """From the second review: a late marker is not this sweep's boundary.
+
+        A starved context can deliver a marker after its own sweep has given
+        up. With nothing to tell them apart the next sweep accepted it and
+        sliced the queue at a point that predates it, dropping the events
+        that had arrived since. The id carries the sweep it was sent for.
+        """
+        from pyguitest.backends import kwinevents
+
+        class Params:
+            def __init__(self, values):
+                self._values = values
+
+            def unpack(self):
+                return self._values
+
+        class Invocation:
+            def return_value(self, _value):
+                pass
+
+        gui = self._backend()
+        gui._events.append(("new", "1", "Old"))
+        stale = str(gui._sweep_token - 1)
+        gui._handle_method_call(
+            None,
+            None,
+            None,
+            None,
+            "Notify",
+            Params((kwinevents._MARKER, stale, "")),
+            Invocation(),
+        )
+        self.assertIsNone(gui._boundary, "a stale marker set a boundary")
+        self.assertEqual(gui._events, [("new", "1", "Old")])
+
     def _ownership_harness(self, gui, verdicts, pushed=True):
         """Drive the real `_host_service` with a faked `bus_own_name`.
 

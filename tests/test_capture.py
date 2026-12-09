@@ -579,6 +579,78 @@ class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
         gui = self._backend(device_size=(200, 100), envelope=(400, 100))
         self.assertEqual(self._cropped(gui, (10, 20, 50, 30)), "50x30+10+20")
 
+    def test_a_rounded_envelope_still_matches_a_uniform_scale(self):
+        """From PR #91 review: one axis is not enough to derive the scale.
+
+        The envelope arrives already rounded, so a scale taken from the
+        width alone can miss the height by more than the slack even on a
+        perfectly uniform output. Measured case: a 1080x1920 panel at 150.2%
+        is reported 711x1263 by `kscreen._logical`; the width gives 1.5190
+        and predicts a height of 1918 against the real 1920, two pixels out
+        -- which refused the scale and made `fit_to_capture` reject *every*
+        region on that desktop.
+        """
+        from pyguitest.backends import capture as capture_module
+
+        scale = capture_module.capture_scale((1080, 1920), (711, 1263))
+        self.assertIsNotNone(scale, "a uniformly scaled output was refused")
+        self.assertAlmostEqual(scale, 1.52, places=2)
+
+    def test_a_scale_between_the_two_axis_ratios_is_still_found(self):
+        """From the second review: neither axis ratio need be the factor.
+
+        A 2048x1536 image of a 661x495 envelope has no valid scale on either
+        ratio -- 2048/661 predicts a height of 1534 and 1536/495 predicts a
+        width of 2051, both outside the slack -- yet about 3.1003 explains
+        both. Picking by ratio refused a desktop that converts perfectly
+        well, so the scale is solved as the intersection of the ranges each
+        axis admits.
+        """
+        from pyguitest.backends import capture as capture_module
+
+        scale = capture_module.capture_scale((2048, 1536), (661, 495))
+        self.assertIsNotNone(scale, "a valid scale between the ratios was refused")
+        self.assertAlmostEqual(scale, 3.1003, places=3)
+
+    def test_the_rounding_overhang_is_clamped_rather_than_refused(self):
+        # The other half: a valid scale can still produce a full-envelope
+        # rectangle a pixel wider than the image, because the far edge is
+        # covered outward and the envelope was already rounded. Measured on
+        # a 1080x1920 image of a 711x1263 envelope.
+        from pyguitest.backends import capture as capture_module
+
+        scale = capture_module.capture_scale((1080, 1920), (711, 1263))
+        self.assertIsNotNone(scale)
+        scaled = capture_module._scale_region((0, 0, 711, 1263), scale)
+        self.assertGreater(scaled[2], 1080, "this case is meant to overhang")
+        clamped = capture_module._clamp_region(scaled, (1080, 1920))
+        self.assertEqual(clamped[:3], (0, 0, 1080))
+        self.assertLessEqual(clamped[3], 1920)
+
+    def test_the_clamp_moves_only_the_far_edge(self):
+        from pyguitest.backends import capture as capture_module
+
+        self.assertEqual(
+            capture_module._clamp_region((10, 20, 100, 200), (1000, 1000)),
+            (10, 20, 100, 200),
+        )
+        self.assertEqual(
+            capture_module._clamp_region((990, 20, 100, 200), (1000, 1000)),
+            (990, 20, 10, 200),
+        )
+
+    def test_a_layout_no_single_scale_explains_is_still_refused(self):
+        from pyguitest.backends import capture as capture_module
+
+        # The guard the fix must not relax: twice as wide and the same
+        # height has no conversion that is right for both axes.
+        self.assertIsNone(capture_module.capture_scale((400, 100), (200, 100)))
+
+    def test_an_unscaled_capture_still_answers_one(self):
+        from pyguitest.backends import capture as capture_module
+
+        self.assertEqual(capture_module.capture_scale((1920, 1080), (1920, 1080)), 1.0)
+
     def test_an_envelope_with_no_area_is_treated_as_no_answer(self):
         # A layout of no size is a reading that means nothing, and
         # refusing a capture over it would be refusing over an answer

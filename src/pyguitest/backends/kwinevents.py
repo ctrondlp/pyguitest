@@ -77,6 +77,24 @@ _IFACE_XML = f"""
   </interface>
 </node>"""
 
+_MARKER = "pyguitest-boundary"
+"""A change value this backend sends to its *own* service, never a window.
+
+The subscription boundary, and the only ordered one available. Dispatching
+the queued backlog and then clearing the list drops anything that arrived
+*during* the dispatch -- a window opening in that window of time lost its
+notification, under a stream that looked healthy. D-Bus delivers a message
+this connection sends to itself after everything already delivered to it, so
+a self-call queued behind the backlog marks where the backlog ends: what sits
+in `_events` when the marker is handled is the past, and what arrives after
+it is this subscription's.
+
+Chosen rather than asking the script for one because the script is the
+*client* here -- `callDBus` goes script-to-Python and there is no channel the
+other way -- and `_HELLO` already proves a non-window change travels this
+path cleanly.
+"""
+
 _HELLO = "hello"
 """The change `_kwin_window_events.js` reports once it has finished starting.
 
@@ -243,6 +261,22 @@ class KWinEventsBackend(GUIBackend):
         needs no lock: both it and window_events() only ever touch this
         from the same GLib main context's callbacks, never concurrently."""
         self._alive = False
+        self._boundary = None
+        """How many queued events the backlog marker arrived behind.
+
+        Set by `_handle_method_call` when it sees `_MARKER`, read by
+        `_discard_backlog`, and None whenever no boundary is pending.
+        """
+        self._sweep_token = 0
+        """Which sweep the next accepted marker must belong to.
+
+        A marker delayed past `_SWEEP_TIMEOUT` by a starved context arrives
+        after its own sweep has given up -- and with nothing to tell them
+        apart the *next* sweep accepted it as its boundary and sliced the
+        queue at a point that predates it, dropping events that had arrived
+        since. Bumped for every sweep and again when one ends, so a late one
+        is recognised as stale and ignored.
+        """
         """Whether the KWin script has reported that it started running.
 
         Set by `_handle_method_call` on the script's `_HELLO` Notify and
@@ -391,6 +425,16 @@ class KWinEventsBackend(GUIBackend):
             change, window_id, title = params.unpack()
             if change == _HELLO:
                 self._alive = True
+            elif change == _MARKER:
+                # Everything queued ahead of our own self-call is the
+                # backlog; everything after it belongs to this
+                # subscription. See `_MARKER`. The id carries the sweep it
+                # was sent for: one from a sweep that already gave up is not
+                # this sweep's boundary and must not slice its queue.
+                if window_id == str(self._sweep_token):
+                    self._boundary = len(self._events)
+                invocation.return_value(None)
+                return
             else:
                 self._events.append((change, window_id, title))
             invocation.return_value(None)
@@ -762,10 +806,65 @@ class KWinEventsBackend(GUIBackend):
         dropped from `self._events` without having been dispatched, which
         is the lesser of the two.
         """
+        self._boundary = None
+        self._sweep_token += 1
+        marked = self._mark_boundary()
         deadline = time.monotonic() + _SWEEP_TIMEOUT
-        while context.pending() and time.monotonic() < deadline:
-            context.iteration(False)
-        self._events.clear()
+        while time.monotonic() < deadline:
+            if self._boundary is not None:
+                break
+            if context.pending():
+                context.iteration(False)
+                continue
+            if not marked:
+                break
+            # Nothing to dispatch and the marker has not landed yet: it is
+            # in flight through the bus daemon, so wait rather than spin a
+            # non-blocking iteration until the deadline.
+            time.sleep(_LIVENESS_POLL)
+        if self._boundary is not None:
+            # Drop the past and keep what arrived behind the marker: a
+            # window that opened *during* the sweep used to be cleared away
+            # with the backlog it had nothing to do with.
+            del self._events[: self._boundary]
+        else:
+            # No marker came back -- an old Gio, a refused self-call, or a
+            # context too busy to turn over inside `_SWEEP_TIMEOUT`. The
+            # unconditional clear is what this did before, and a dropped
+            # backlog beats a replayed one.
+            self._events.clear()
+        self._boundary = None
+        # Whatever happened, this sweep is over: a marker still in flight
+        # belongs to it and not to whoever sweeps next.
+        self._sweep_token += 1
+
+    def _mark_boundary(self):
+        """Queue a `_MARKER` Notify to this backend's own service.
+
+        Fire-and-forget, and asynchronous on purpose: a synchronous call to
+        our own object would wait for a reply that only this thread's own
+        loop iteration can produce, which is a deadlock rather than a
+        handshake. False where the call could not be made at all, which puts
+        `_discard_backlog` back on its previous unconditional clear.
+        """
+        if self._connection is None:
+            return False
+        try:
+            self._connection.call(
+                _BUS_NAME,
+                _OBJECT_PATH,
+                _INTERFACE,
+                "Notify",
+                self._GLib.Variant("(sss)", (_MARKER, str(self._sweep_token), "")),
+                None,
+                self._Gio.DBusCallFlags.NONE,
+                int(_SWEEP_TIMEOUT * 1000),
+                None,
+                None,
+            )
+        except Exception:  # noqa: BLE001 - any failure falls back to the clear
+            return False
+        return True
 
     def window_events(self, timeout=None):
         """Yield the window changes the KWin script reports from here onward.

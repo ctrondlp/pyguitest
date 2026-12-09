@@ -7313,6 +7313,177 @@ already closed -- which is what keeps "File, Down, click New" working. The
 residual it names is real and is already documented in that method, in both
 directions.
 
+**A second review round, on the PR itself (2026-12-08).** Sixteen findings;
+fifteen acted on and one refuted. The three that mattered most were gaps in
+*this round's own* new code, which is the pattern worth keeping: when a value
+moves to a new source, every consumer of the old one has to move with it.
+
+- **The COSMIC crop and `screens()` were wrong on a turned output.**
+  `effective_scale` divided the mode width by the logical width, but
+  `wl_output.mode` is hardware orientation and `xdg_output.logical_size` is
+  transformed -- on a quarter turn those are different axes, so a 1920x1080
+  panel at 100% read as scale 1.78. The transform was not being parsed at
+  all; it is now, and `oriented_mode` swaps the axes using the same
+  `_quarter_turned` rule Hyprland's `screens()` already used. A *region*
+  crop on a turned output is refused by name rather than scaled: a correct
+  scale still cannot place a rectangle on a rotated buffer, which needs a
+  rotation, and a plausible crop of the wrong area is the failure this path
+  was rewritten to stop.
+- **Two holes in the abandoned-reply fix.** A body read that consumed
+  nothing left the connection unmarked although its header was already
+  gone; and `_events` drops non-event frames, so a stale reply swallowed
+  there never spent its credit -- which made the *next* request discard its
+  own good reply and wait for one that would never come.
+- **The envelope scale was derived from one axis and checked against the
+  other.** The envelope arrives already rounded, so a 1080x1920 panel at
+  150.2% (reported 711x1263) predicted a height two pixels out and was
+  refused -- and `fit_to_capture` then refused every region on that desktop.
+  A scale consistent with both axes is accepted; a layout no single scale
+  explains is still refused.
+
+Four more were real and are fixed: a GNOME `wait_for_window` could return a
+dialog that had already closed (sway guarded this and GNOME did not);
+`timeout=0` on niri returned None for an already-open window, where
+`Session._poll_until` calls its producer before testing the deadline and so
+owes one check; niri's event-stream *acknowledgement* ignored the caller's
+budget and could block for `DEFAULT_TIMEOUT`; and the KWin backlog sweep's
+unconditional `clear()` dropped notifications that arrived during the sweep
+-- now bounded by an ordered marker, a `Notify` this backend sends to its own
+service, since D-Bus delivers that behind everything already delivered.
+
+Three more in the sway transport: the SUBSCRIBE acknowledgement accepted any
+non-event frame, so a late reply to a timed-out request confirmed a handshake
+the compositor had not answered; the CLI reader mixed `select()` on the pipe
+with `readline()` on the file object's buffer, stranding an event that
+arrived with the startup tick; and a shared-socket subscription stayed
+subscribed forever, queueing events for a consumer that had gone and handing
+the backlog to the next subscription.
+
+Two X11 ones: `minimize_window` chose the bare `UnmapWindow` whenever the
+*EWMH* handshake was absent, which an ICCCM-only manager reads as a withdraw
+-- the screen's `WM_S<n>` selection owner is consulted now; and the focus
+climb returned the decoration frame where `windows()` reports the `WM_STATE`
+client inside it, so the two identities could never compare equal on a
+display with no `_NET_CLIENT_LIST_STACKING`.
+
+**The group pin is now bounded in time rather than per call.** Pinning for a
+whole call left a layout switched mid-string resolving the rest under the old
+group; reading per character doubled the cost of typing. A reading is reused
+for 50 ms, which covers about two hundred characters at the measured
+per-character cost, so the overhead is under one percent and the staleness is
+bounded by time instead of by string length. The read and the injection are
+two separate requests and cannot be made atomic, so a switch landing between
+them is a residual, stated as one.
+
+**And one refuted by measurement**, already recorded above: that fixed
+core-map indices misread a key whose groups have different level counts. With
+`us,de` configured German's AltGr levels really do land at indices 4 and 5,
+which this code calls group 1's AltGr -- and `type_text("@")` with us active
+still types `@`, because the code computes which modifiers make the server
+emit that keysym rather than which group the index belongs to.
+
+**The PR round's fixes, measured (2026-12-08).** Seven of them were live-run
+once the fleet came back, and the first is the one that needed it most.
+
+- **COSMIC's rotation assumption was a guess, and it was right.** The fix
+  assumes `wl_output.mode` stays in hardware orientation while
+  `xdg_output.logical_size` is transformed -- and this round had already
+  caught itself getting rotation backwards twice, Hyprland reporting the
+  unrotated panel mode where KScreen reports a pre-rotated size, so the
+  assumption had no business being trusted. Measured with `cosmic-randr
+  mode Virtual-1 1280 800 --transform rotate90`: the mode stays **1280x800**
+  while `logical_size` becomes **(800, 1280)**, so the swap is the right way
+  round. A/B on that same turned output: `effective_scale` is **1.0000** with
+  the swap and **1.6000** without, which is the `1280 / 800` the crop would
+  have multiplied by. `screens()` reports a correct portrait 800x1280, and a
+  region crop on the turned output is refused by name. The transform was
+  returned to normal.
+- **Restoring a minimized window takes focus -- measured, where the
+  docstring had said "not measured".** On Mint 22.3 under Muffin and on
+  GhostBSD under marco, with focus on window A, restoring minimized window B
+  left focus on **B**. And it corrected the fix's own wording: both of those
+  managers *advertise* `_NET_ACTIVE_WINDOW`, so neither takes the
+  `MapWindow` path the docstring had claimed for metacity-class managers.
+  The contract now says plainly that restore takes focus wherever the hint
+  is advertised, which is every manager measured.
+- **The KWin backlog marker round-trips.** It rests on D-Bus delivering a
+  self-call behind what is already delivered, which was plausible and
+  unproven. On a real Plasma 6 session `_discard_backlog` returned in
+  **19.6 ms** against its 2 s sweep bound -- so the marker came back rather
+  than timing out into the old unconditional clear -- and a window opened
+  afterwards still arrived as `new`.
+- **niri's two fixes.** `wait_for_window(..., timeout=0)` found an
+  already-open window in **0 ms** where it used to answer None, and a 0.4 s
+  budget returned in **0.49 s** where the unbounded acknowledgement read
+  could block for the full ten-second `DEFAULT_TIMEOUT`.
+- **The ICCCM question answers on a real server.** `get_selection_owner` on
+  `WM_S0` returns a live owner on GhostBSD's marco, so the bare-unmap path
+  is now chosen only where nothing owns the screen; minimize left the window
+  unviewable and still listed, and restore brought it back.
+- **The GNOME live-list guard costs the ordinary wait nothing**: an
+  already-open window answered in 0.0 s, one opened four seconds into the
+  call in 4.2 s, and an absent one timed out at its 5 s deadline.
+
+What stays unmeasured is the defect *cases* rather than the fixes: a sway
+frame lost mid-header, a dialog that closes between a GNOME subscription and
+its scan, and a KWin notification landing inside the sweep are all races that
+cannot be staged on a live desktop to order. Each is unit-tested with the
+measured numbers, and the sway halves were driven through a relay against
+live sway earlier in this entry.
+
+**A second CodeRabbit round over the same branch (2026-12-08), and it is the
+one that found the most.** Twelve findings, all of them in code written
+*that day*, and two of them showed a fix of mine was simply wrong:
+
+- **The capture scale cannot be read off either axis.** The first fix tried
+  the width ratio and then the height ratio. Both counterexamples hold: a
+  2048x1536 image of a 661x495 envelope has no valid scale on either ratio
+  -- 2048/661 predicts a height of 1534, 1536/495 a width of 2051 -- yet
+  3.1003 explains both, so a convertible desktop was refused; and for a
+  1080x1920 image of a 710x1261 envelope the height ratio passes the slack
+  check while the rectangle it produces runs past the image. Solved as an
+  interval now: each axis admits a range of scales, the answer is a point in
+  the intersection, and the rounding overhang is *clamped* rather than
+  refused -- which it had to be, because even the 711x1263 case measured
+  earlier in this entry needs a scale whose full-envelope rectangle is one
+  pixel wider than the image.
+- **Refusing only quarter turns was not enough.** Transforms 2, 4 and 6 --
+  the half turn and the flips -- leave the dimensions identical, so
+  `_quarter_turned` let them through, and a scale-only crop then returned a
+  plausible rectangle from the wrong part of the image. Any non-identity
+  transform is refused now.
+
+Five were in the sway transport, all in machinery added hours earlier:
+`request()` discarded another request's reply without spending its credit,
+so a timed-out SUBSCRIBE acknowledgement consumed by a `get_tree()` left the
+next `subscribe()` discarding its own; event frames read *before* a
+SUBSCRIBE acknowledgement are the previous subscription's and were being
+delivered as the new one's first events; `subscribe()` returned an unstarted
+generator whose `finally` never ran when `wait_for_window` closed it unread,
+leaving the subscription marked live; `os.read` splits a multi-byte
+character wherever the pipe flushes, so the new line buffer needed an
+incremental decoder rather than a per-chunk `decode`; and niri's
+acknowledgement deadline was applied to each `recv` rather than to the whole
+read, so a stream of fragments could keep a handshake alive past the budget.
+
+The rest: a KWin marker delayed past its own sweep could be accepted by the
+*next* sweep and slice its queue at a point that predates it (each sweep
+carries a token now); GNOME's new live-list check could start a 5-second
+`ListWindows` outside the caller's remaining budget; and two wordings of
+mine overstated what the code does -- `_NET_ACTIVE_WINDOW` is a *request* a
+manager may decline, and the restore branch turns on whether the hint is
+advertised rather than on how the manager iconifies.
+
+**And the lesson carried into the recorder**, which is what the round was
+worth beyond the fixes: the same two-identities shape appeared there. The
+recorder had been taught to *generate* a chord from `base_keysym` and left
+*recognising* one by the resolved keysym, so a `--check-key
+ctrl+shift+equal` -- named exactly as the generator writes it -- never
+fired, while the same press generated `^(+({equal}))`. Fixed in
+`chord_matches` and in the stop key, with the Num Lock mask already
+re-read on a modifier remap and the recorder's other candidates (a sysfs
+`readline`, the bounded evdev drains) checked and cleared.
+
 **And a box fact worth more than a fix.** Debian's uinput delivery is dead,
 re-measured here with an oracle rather than taken from the record: a
 `type_text` into a focused Qt line edit left the field empty, with only the

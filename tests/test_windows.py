@@ -949,6 +949,40 @@ class TestNiri(unittest.TestCase):
         self.assertEqual(gui.wait_for_window("Fire.*").title, "Firefox")
         self.assertEqual(calls, [])
 
+    def test_a_zero_timeout_still_gets_one_look_at_the_window_list(self):
+        """From PR #91 review: the snapshot route cannot answer a zero budget.
+
+        `Session._poll_until` calls its producer before it tests the
+        deadline, so every other backend answers `timeout=0` with exactly
+        one look -- sway's event-based version keeps that by scanning beside
+        its subscription. This one has no scan, and the snapshot it reads
+        instead arrives only after a socket is opened and acknowledged, so
+        an already-open window came back as None.
+        """
+        transport = FakeNiri()
+        gui = NiriBackend(transport)
+        found = gui.wait_for_window("Fire.*", timeout=0)
+        self.assertIsNotNone(found, "a zero budget missed an open window")
+        self.assertEqual(found.title, "Firefox")
+        self.assertEqual(transport.streams, [], "no stream for a zero budget")
+
+    def test_a_zero_timeout_with_no_match_answers_none_without_a_stream(self):
+        transport = FakeNiri()
+        gui = NiriBackend(transport)
+        self.assertIsNone(gui.wait_for_window("NoSuchWindow", timeout=0))
+        self.assertEqual(transport.streams, [])
+
+    def test_a_positive_wait_still_uses_the_snapshot_rather_than_a_scan(self):
+        # The exception must stay an exception: a positive wait keeps the
+        # one-source-one-instant property the snapshot route exists for.
+        transport = FakeNiri()
+        calls = []
+        original = transport.windows
+        transport.windows = lambda: (calls.append(1), original())[1]
+        gui = NiriBackend(transport)
+        self.assertEqual(gui.wait_for_window("Fire.*", timeout=5).title, "Firefox")
+        self.assertEqual(calls, [])
+
     def test_wait_for_window_releases_the_stream_on_its_early_return(self):
         # The match is usually in the very first item -- the opening
         # snapshot -- so this method returns out of the middle of the

@@ -621,6 +621,9 @@ class GnomeShellBackend(GUIBackend):
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
+        # The caller's own budget, so the live-list check below cannot outlast
+        # it: that check is another synchronous call with a timeout of its own.
+        deadline = None if timeout is None else time.monotonic() + timeout
         subscription = self._subscribe_window_events()
         with contextlib.closing(
             self._window_event_stream(subscription, timeout)
@@ -629,11 +632,37 @@ class GnomeShellBackend(GUIBackend):
             if existing:
                 return existing[-1]
             for event in events:
-                if event.change in ("new", "title") and pattern.search(
-                    event.window.title
+                if (
+                    event.change in ("new", "title")
+                    and pattern.search(event.window.title)
+                    and self._still_open(event.window, deadline)
                 ):
                     return event.window
         return None
+
+    def _still_open(self, window, deadline=None):
+        """Whether the shell still lists `window`, asked by handle.
+
+        The same check `SwayBackend.wait_for_window` applies, and for the
+        same reason: an event can describe a window that has already
+        gone. A dialog that takes a matching title and then closes before
+        the scan above still has its `title` signal queued ahead of its
+        `close`, so the scan correctly omits it and the stream then hands
+        it back -- and `geometry()` on what was returned raises
+        `WindowNotFound`. Asked by handle rather than by title, and
+        against the list the caller's own next call will be resolved
+        against, so a True here is a window that can be acted on.
+        """
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            # The caller's budget is already spent, so there is no time to
+            # ask: another synchronous `ListWindows` carries its own
+            # `_CALL_TIMEOUT_MS` and would overrun the timeout this wait
+            # documents. Unverified is not "gone" -- the event said the
+            # window was there -- so it is taken at its word rather than
+            # discarded on the way out.
+            return True
+        handle = self._handle(window)
+        return any(raw[0] == handle for raw in self._list_windows())
 
     def _find(self, window):
         """This window's full raw tuple, or raise WindowNotFound."""

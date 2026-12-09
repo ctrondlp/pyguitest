@@ -5399,8 +5399,29 @@ class Session:
 
         Minimizing usually unmaps the window, which can make its elements
         stop publishing extents (or publish empty ones) until it is
-        restored; restoring does not re-raise or re-focus it, so follow
-        with activate_window() where the next step is input.
+        restored.
+
+        **Restoring may take keyboard focus, and on every manager measured
+        it does.** `_NET_ACTIVE_WINDOW` is a *request* to activate: a manager
+        can advertise the hint and still decline, so this is not a guarantee
+        in either direction -- which is the honest shape of the promise, and
+        the reason to read `active_window()` rather than reason about it.
+        That message is EWMH's request to *activate* a window, and it is the
+        only lever that restores one where iconifying leaves it mapped --
+        Mutter and Muffin, measured, where the old unconditional `MapWindow`
+        is a protocol no-op on a window nothing unmapped and left it listed
+        but unrestorable. A manager that does not advertise the hint still
+        gets `MapWindow`, which transfers no focus.
+
+        Measured on Mint 22.3 under Muffin and on GhostBSD under marco
+        (2026-12-08), both of which advertise it: with focus on window A,
+        restoring minimized window B left focus on **B**. So a caller that
+        focuses A, restores B and then types is typing into B. Read
+        `active_window()` afterwards, or call `focus_window` on the window
+        you mean. The earlier wording here promised that restoring does not
+        re-raise or re-focus, which was true of the unconditional
+        `MapWindow` this replaced and is not true of the path that makes
+        restore work at all on the largest X11 desktops.
         """
         self.backend.minimize_window(window, minimized)
 

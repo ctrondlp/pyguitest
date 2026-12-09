@@ -404,12 +404,55 @@ def capture_scale(size, envelope):
     ):
         # The same size, give or take the pixel the division dropped.
         return 1.0
-    scale = width / logical_width
-    if scale <= 1.0:
+    # Solved as an interval rather than guessed from one axis, because the
+    # envelope arrives already *rounded* and neither axis ratio need be the
+    # true factor. Each axis admits a range of scales: `logical * s` has to
+    # land within `_SCALE_SLACK` of the measured pixel size, so
+    # `s` lies in `[(pixels - slack - 0.5) / logical,
+    # (pixels + slack + 0.5) / logical]`. A factor that explains the image is
+    # one in *both* ranges, and the intersection is the exact answer to that.
+    #
+    # Two measured cases say why neither axis alone will do. A 2048x1536
+    # image of a 661x495 envelope has no valid scale on either ratio --
+    # 2048/661 predicts a height of 1534 and 1536/495 predicts a width of
+    # 2051, both outside the slack -- yet 3.1003 explains both, and picking
+    # by ratio refused a desktop that converts perfectly well. The other
+    # direction: for a 1080x1920 image of a 710x1261 envelope the height
+    # ratio passes the slack check while the rectangle it produces runs past
+    # the image, which is what the clamp in `fit_to_capture` is for.
+    low = max(
+        (width - _SCALE_SLACK - 0.5) / logical_width,
+        (height - _SCALE_SLACK - 0.5) / logical_height,
+    )
+    high = min(
+        (width + _SCALE_SLACK + 0.5) / logical_width,
+        (height + _SCALE_SLACK + 0.5) / logical_height,
+    )
+    if low <= high:
+        scale = (low + high) / 2
+        if scale > 1.0:
+            return scale
+    if width <= logical_width and height <= logical_height:
+        # Not bigger on either axis: nothing to convert.
         return 1.0
-    if abs(round(logical_height * scale) - height) > _SCALE_SLACK:
-        return None
-    return scale
+    # Bigger, but no single scale accounts for both axes -- see the docstring.
+    return None
+
+
+def _clamp_region(region, size):
+    """`region` trimmed to fit inside `size`, if it overhangs by rounding.
+
+    Only the far edge moves, and only inwards: the origin was derived from a
+    rectangle already inside the logical desktop, so an overhang here is the
+    outward cover plus the envelope's own rounding, not a caller asking for
+    something off-screen. A zero or negative extent is left alone for
+    `fit_region` to refuse by name.
+    """
+    x, y, width, height = region
+    max_width, max_height = size
+    right = min(x + width, max_width)
+    bottom = min(y + height, max_height)
+    return (x, y, max(right - x, 0), max(bottom - y, 0))
 
 
 def _scale_region(region, scale):
@@ -487,6 +530,17 @@ def fit_to_capture(image, region, source):
         if scale != 1.0:
             region = fit_region(region, envelope, "logical desktop")
             region = _scale_region(region, scale)
+            # Clamped to the image, and only the rounding can need it: the
+            # region was just checked against the logical desktop, so the
+            # only way its scaled form reaches past the pixels is the outward
+            # cover (`_scale_region` ceils the far edge) plus the rounding
+            # already baked into the envelope. Refusing that overhang refused
+            # legitimate desktops -- measured: a 1080x1920 image of a 711x1263
+            # envelope needs a scale whose full-envelope rectangle is one
+            # pixel wider than the image. A pixel the buffer does not hold is
+            # not a rectangle worth failing over; a region genuinely outside
+            # was already refused above.
+            region = _clamp_region(region, size)
     return fit_region(region, size, source)
 
 
