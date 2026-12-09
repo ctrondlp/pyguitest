@@ -116,14 +116,19 @@ class FakeSway:
         self.events = list(events)
         self.commands = []
         self.calls = []
+        self.tree_deadlines = []
         # Every payload stream this fake handed out, kept -- for the reason
         # FakeNiri keeps its own: `subscriptions[-1].closed` is how a test
         # asks whether the backend released the subscription, and holding
         # the reference is what makes the question meaningful at all.
         self.subscriptions = []
 
-    def get_tree(self):
+    def get_tree(self, deadline=None):
         self.calls.append("get_tree")
+        # Kept so a test can ask whether the caller's budget reached the
+        # transport at all: the liveness check is documented as capped at
+        # the remaining wait, and only the value arriving here shows it.
+        self.tree_deadlines.append(deadline)
         if self._trees:
             self.tree = self._trees.pop(0)
         return self.tree
@@ -1808,6 +1813,45 @@ class TestTheWaitDoesNotReturnAWindowThatHasAlreadyClosed(unittest.TestCase):
             transport.calls.count("get_tree"),
             reads,
             "a spent budget still read the tree",
+        )
+
+    def test_the_liveness_check_is_capped_at_the_remaining_budget(self):
+        """The skip is not enough on its own, as it was not for GNOME.
+
+        With any budget left at all, however little, the `get_tree` used to
+        go out under `ipc.DEFAULT_TIMEOUT` -- so a sway slow to answer could
+        spend ten seconds inside a wait documented as lasting a hundred
+        milliseconds. CodeRabbit raised it twice on PR #91. The budget has
+        to reach the transport, and only the value arriving there shows it.
+        """
+        transport = FakeSway()
+        gui = SwayBackend(transport)
+        window = Window(handle=11, backend=gui, title="Untitled - Editor")
+        deadline = time.monotonic() + 0.1
+        gui._still_open(window, deadline=deadline)
+        self.assertEqual(
+            transport.tree_deadlines[-1],
+            deadline,
+            "the caller's budget never reached the transport",
+        )
+        # And an unbounded caller still gets the ambient default rather than
+        # a budget invented here.
+        gui._still_open(window)
+        self.assertIsNone(transport.tree_deadlines[-1])
+
+    def test_a_transport_that_times_out_takes_the_event_at_its_word(self):
+        # A bound that expires is a check that did not run, which is the
+        # reading every sibling backend gives an unverified scan: the match
+        # the event reported must not be dropped because sway was slow.
+        class Stalling(FakeSway):
+            def get_tree(self, deadline=None):
+                raise TimeoutError("sway did not answer inside the budget")
+
+        gui = SwayBackend(Stalling())
+        window = Window(handle=11, backend=gui, title="Untitled - Editor")
+        self.assertTrue(
+            gui._still_open(window, deadline=time.monotonic() + 0.1),
+            "a timed-out check discarded a live match",
         )
 
     def test_the_wait_goes_on_after_a_match_that_had_already_closed(self):

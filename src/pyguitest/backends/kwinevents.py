@@ -754,14 +754,23 @@ class KWinEventsBackend(GUIBackend):
     def _run_kdotool(self, argv):
         """Run a kdotool command, returning its stripped stdout, or None.
 
-        None for a command that did not run at all -- kdotool missing, or
-        still going at `_SUBPROCESS_TIMEOUT` -- and that is deliberately
-        not the `''` a command that ran and printed nothing returns. The
-        two were the same answer until PR #91's third round, which is how
-        `_still_open` came to read a timed-out scan as "no such window"
-        and discard a live match: see its docstring. Callers that are
-        matching on output treat the two the same way; the one that is
-        deciding whether a window exists does not.
+        None for a command whose output says nothing about the desktop --
+        kdotool missing, still going at `_SUBPROCESS_TIMEOUT`, or **exited
+        nonzero** -- and that is deliberately not the `''` a command that
+        ran and printed nothing returns. The two were the same answer
+        until PR #91's third round, which is how `_still_open` came to
+        read a timed-out scan as "no such window" and discard a live
+        match: see its docstring. Callers that are matching on output
+        treat the two the same way; the one that is deciding whether a
+        window exists does not.
+
+        The exit status is the half that round left out, caught in its
+        fourth: a kdotool that fails *after* starting -- no KWin script
+        registered, the D-Bus call refused, a handle that went away
+        between the scan and the question -- exits nonzero and commonly
+        prints its complaint on stderr and nothing on stdout. Reading
+        that as an empty desktop is the same defect in a second shape,
+        and the shape more likely to happen than a five-second timeout.
         """
         try:
             result = subprocess.run(
@@ -772,6 +781,8 @@ class KWinEventsBackend(GUIBackend):
                 timeout=_SUBPROCESS_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
             return None
         return (result.stdout or "").strip()
 

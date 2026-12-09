@@ -50,6 +50,27 @@ a compositor that stops answering fails loudly instead of hanging the
 process -- the "no timeouts anywhere" gap the request/subscribe paths had.
 """
 
+_MIN_TIMEOUT = 0.001
+"""The smallest read bound a spent budget is allowed to become.
+
+Not zero: `socket.settimeout(0)` puts the socket in *non-blocking* mode and
+leaves it there for every later request on the same connection, so a budget
+that had run out would stop being one call's problem and become the
+connection's. A millisecond fails fast and keeps the socket blocking."""
+
+
+def _bounded_timeout(deadline, default=DEFAULT_TIMEOUT):
+    """`default`, or what is left of `deadline`, whichever is nearer.
+
+    `deadline` is a `time.monotonic()` value, or None for "no budget but
+    the default". Clamped to `_MIN_TIMEOUT` so an expired budget never
+    reaches `settimeout` as zero or a negative.
+    """
+    if deadline is None:
+        return default
+    return max(_MIN_TIMEOUT, min(default, deadline - time.monotonic()))
+
+
 # -- sway / i3 -------------------------------------------------------------
 
 _MAGIC = b"i3-ipc"
@@ -259,7 +280,7 @@ class SwaySocket:
                 f"{self._desynced}. Open a new connection."
             )
 
-    def request(self, message_type, payload=b""):
+    def request(self, message_type, payload=b"", deadline=None):
         """Send a request and return the reply to *this* request.
 
         The frame type is checked rather than assumed, because one
@@ -283,6 +304,15 @@ class SwaySocket:
         acknowledgement `subscribe` abandons on its deadline, and reading
         past it is how this connection resynchronises.
 
+        `deadline` caps the wait: a caller working to a budget of its own
+        passes a `time.monotonic()` value and the reads are bounded by
+        whichever of it and DEFAULT_TIMEOUT is nearer, which is what stops
+        a 100 ms `wait_for_window` from spending ten seconds inside the
+        liveness check it makes once a title has matched. Never a
+        non-positive timeout: a spent budget becomes the smallest positive
+        one, so the read fails fast rather than `settimeout(0)` leaving the
+        socket non-blocking for every later request on it.
+
         DEFAULT_TIMEOUT is applied here rather than inherited, because a
         subscription on this same connection leaves its *own* read timeout
         in force: `_events` recomputes one from its deadline before every
@@ -295,7 +325,7 @@ class SwaySocket:
         other.
         """
         self._require_synced()
-        self._sock.settimeout(DEFAULT_TIMEOUT)
+        self._sock.settimeout(_bounded_timeout(deadline))
         self._send(message_type, payload)
         pending = True
         try:
@@ -323,9 +353,9 @@ class SwaySocket:
                 # We asked and did not read the answer; see `_abandon`.
                 self._abandon(message_type)
 
-    def get_tree(self):
-        """The full window tree."""
-        return self.request(GET_TREE)
+    def get_tree(self, deadline=None):
+        """The full window tree, optionally bounded by the caller's budget."""
+        return self.request(GET_TREE, deadline=deadline)
 
     def get_outputs(self):
         """Every output sway knows about."""
@@ -686,8 +716,27 @@ class SwayCLI:
         """Nothing to release; each call is its own process."""
         pass
 
-    def get_tree(self):
-        """The full window tree."""
+    def get_tree(self, deadline=None):
+        """The full window tree, refused outright once `deadline` has passed.
+
+        `deadline` cannot *cap* the call the way `SwaySocket.get_tree`
+        caps its reads: the runner is an injection seam taking an argv and
+        nothing else -- every fake in the suite, and `HyprlandCLI` and
+        `NiriCLI`, share it -- so threading a per-call timeout through it
+        would change that protocol for all of them, which is the cost
+        `SwayBackend._still_open` used to decline the whole bound over.
+        What it can do is not start a ten-second subprocess on behalf of a
+        caller that has no time left to wait for it, and say so in the
+        currency a bounded caller already handles.
+
+        So on this fallback path a budget that is spent is honoured
+        exactly and a budget that is merely *short* is not: a swaymsg
+        begun with a millisecond left still runs under DEFAULT_TIMEOUT.
+        The socket transport, which is what a real sway session uses,
+        honours both.
+        """
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            raise TimeoutError("the wait's budget was spent before swaymsg ran")
         return json.loads(self._runner(["swaymsg", "-t", "get_tree", "-r"]))
 
     def get_outputs(self):

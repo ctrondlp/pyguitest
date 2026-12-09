@@ -67,6 +67,52 @@ one; `docs/validation.md` has the round's own account, with the numbers.
 
 ### Fixed
 
+- **A fourth round on the same pull request, and the first of its findings
+  is in the fix from the round before.** Three places, one habit: a rule
+  inferred from a measurement that did not reach as far as the rule.
+
+  **X11 typing placed a third keyboard layout by a formula the server does
+  not use, and typed the wrong character silently.** The group read added
+  earlier in this release generalized the measured two-group flattening
+  into an interleaving — group `g` owning `2g`, `2g + 1`, `4 + 2g`, `5 + 2g`
+  — and the measurement recorded beside it already refuted that: on
+  `us(intl),ru,de` index 4 is **group 1's AltGr** `adiaeresis`, and group
+  3's own levels begin at 6. `XkbGetCoreMap` is where the real rule lives,
+  and it is not an interleaving: group 1's levels 3+ go to index 4 upward,
+  group 2's to `width(group 1) + 2` upward, and every later group is
+  appended whole after that — so an index above 3 means nothing without the
+  earlier groups' widths, which the flattened list does not carry. With a
+  German third layout active, asking for `adiaeresis` therefore found it at
+  index 4, called it group 3's unmodified level, pressed the bare keycode
+  and produced a German `q`. Only the positions the list fixes are claimed
+  now, and an index that cannot be placed is refused by name.
+  **Measured live on GhostBSD 26.1 / Xorg with `us(intl),ru,de` and the
+  German group active: the old build reports success and the application
+  receives `q`, the new one refuses naming group 1 (us) and types nothing.
+  Unchanged in the same session: a single-layout `adiaeresis`, the same
+  character with the us group active, and a Cyrillic one with ru active.**
+
+  **KWin read a `kdotool` that failed after starting as "no windows".**
+  The round before taught the runner to answer `None` for a command that
+  never ran, and left the exit status out: a `kdotool` that starts and then
+  fails — no script registered, the D-Bus call refused, a handle gone
+  between the scan and the question — exits nonzero with its complaint on
+  stderr and nothing on stdout, which arrived as the `''` of an empty
+  desktop. So the recheck discarded a window the event had just reported,
+  in the shape that happens far more often than a five-second timeout. A
+  nonzero exit is now a scan that did not run.
+
+  **sway's liveness recheck still carried its own ten-second ceiling.**
+  The round before skipped the recheck on a spent budget and declined to
+  cap it, on the grounds that no transport there took a per-call timeout;
+  the socket one does now, so a `wait_for_window(timeout=0.1)` can no
+  longer spend ten seconds inside the check it makes once a title has
+  matched. A bound that expires is treated as a scan that could not answer,
+  which returns the window rather than dropping it. The `swaymsg` fallback
+  refuses to start a subprocess for a caller whose budget is already gone,
+  but cannot cap one it does start: its runner is an injection seam that
+  takes an argv and nothing else.
+
 - **A third round on the same pull request, in the code the second round
   added.** Both findings are the same mistake in different places: a fix
   made one call site aware of something the gate above it still answered
@@ -237,14 +283,15 @@ one; `docs/validation.md` has the round's own account, with the numbers.
   Pinned per call it is 4.9 ms over the same string, inside the noise of a
   single round trip. Once per call is also the right unit: the group that
   matters is the one in force when the caller asked, and nothing resolved a
-  layout switch mid-string before this existed either. The measured core
-  flattening generalizes
-  with it: group `g` owns indices `2g`, `2g + 1`, `4 + 2g` and `5 + 2g`,
-  which at group 1 is exactly the table that was hard-coded, so every
-  single-layout desktop answers as before. **Two behaviours change where a
-  second layout is active**: a character belonging to an inactive group is
-  refused by name instead of typed wrongly, and a character in the *active*
-  second group now types correctly where it used to be refused outright.
+  layout switch mid-string before this existed either. Only what the
+  flattened map actually pins down is claimed: group 1's four measured
+  positions, and group 2's base pair at index 2 and 3. Where a level lands
+  above those depends on how wide the *earlier* groups are, and the core
+  list does not carry that — so a third or fourth group is refused by name
+  rather than placed by a formula. **Two behaviours change where a second
+  layout is active**: a character belonging to an inactive group is refused
+  by name instead of typed wrongly, and a character in the *active* second
+  group now types correctly where it used to be refused outright.
   Every way the question fails — no XKEYBOARD, no `rq`, a refused request —
   answers group 1, which is the previous behaviour rather than a new guess.
   Measured live on FreeBSD 15.1 / Xorg with `grp:alt_shift_toggle`: the

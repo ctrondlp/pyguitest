@@ -567,20 +567,35 @@ class SwayBackend(_WindowBackend):
 
         Skipped once the caller's budget is spent, as
         `GnomeShellBackend._still_open` and
-        `KWinEventsBackend._still_open` skip theirs: this is a `get_tree`
-        under `ipc.DEFAULT_TIMEOUT`, or a `swaymsg` process, and either
-        can run far longer than the timeout this wait documents.
-        Unverified is not "gone" -- the event said the window was there --
-        so it is taken at its word rather than discarded on the way out.
-        Not *capped* at the remaining time the way the GNOME call is: the
-        transports here take no per-call timeout, and one is not worth
-        threading through four of them for a check that only runs when a
-        title has already matched.
+        `KWinEventsBackend._still_open` skip theirs, and **capped at what
+        is left of it** otherwise. The skip alone was not enough, which is
+        the same thing that was true of the GNOME call and was fixed there
+        first: with any budget left at all, however little, the `get_tree`
+        went out under `ipc.DEFAULT_TIMEOUT`, so a sway slow to answer
+        could spend ten seconds inside a wait documented as lasting a
+        hundred milliseconds. CodeRabbit raised it twice on PR #91; an
+        earlier version of this docstring declined it on the grounds that
+        no transport here took a per-call timeout, and the socket one now
+        does.
+
+        A bound that expires is a check that did not run, and unverified
+        is not "gone" -- the event said the window was there -- so it is
+        taken at its word rather than discarded on the way out, which is
+        the answer every sibling backend gives for an unverified scan.
+        The `swaymsg` fallback keeps its own ceiling; see
+        `ipc.SwayCLI.get_tree` for why its bound cannot come from here.
         """
         if deadline is not None and deadline - time.monotonic() <= 0:
             return True
         handle = self._handle(window)
-        return any(w.handle == handle for w in self.windows())
+        try:
+            tree = self.transport.get_tree(deadline=deadline)
+        except (OSError, TimeoutError):
+            # The same reading as a spent budget: the compositor did not
+            # answer inside the caller's own timeout, so this check has no
+            # opinion and must not be the reason a live match is dropped.
+            return True
+        return any(self._window(n).handle == handle for n in self._views(tree))
 
     def screens(self):
         """Every output, with size and scale."""

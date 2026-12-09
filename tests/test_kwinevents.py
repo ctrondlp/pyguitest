@@ -1171,6 +1171,58 @@ class TestKWinEventsBackend(unittest.TestCase):
                 ):
                     self.assertEqual(gui._run_kdotool(["kdotool"]), expected)
 
+    def test_a_nonzero_exit_is_a_scan_that_did_not_run(self):
+        """PR #91's fourth round: the half the third round left out.
+
+        A kdotool that fails *after* starting -- no script registered, the
+        D-Bus call refused, a handle gone between the scan and the question
+        -- exits nonzero, puts its complaint on stderr and prints nothing on
+        stdout. That reached `_handles` as the `''` of a desktop with no
+        windows, so `_still_open` answered "gone" for a window the event had
+        just reported and `wait_for_window` waited out its whole timeout
+        instead of returning the match. The same defect the timeout fix
+        above closed, in the shape that happens far more often than a
+        five-second hang.
+        """
+        from pyguitest.backends import kwinevents
+
+        gui = self._backend()
+        failed = subprocess.CompletedProcess(
+            ["kdotool", "search", "."], 1, "", "kdotool: no script registered\n"
+        )
+        with mock.patch.object(kwinevents.subprocess, "run", return_value=failed):
+            self.assertIsNone(
+                gui._run_kdotool(["kdotool", "search", "."]),
+                "a nonzero exit answered like a command that ran",
+            )
+            self.assertIsNone(gui._handles(), "a failed scan is not an empty desktop")
+        # Stdout is refused with the status even when there is some, because
+        # a command that failed is not describing the desktop: a partial
+        # listing read as a whole one is the same wrong answer, less often.
+        partial = subprocess.CompletedProcess(["kdotool"], 1, "{uuid-9}\n", "")
+        with mock.patch.object(kwinevents.subprocess, "run", return_value=partial):
+            self.assertIsNone(gui._run_kdotool(["kdotool"]))
+
+    def test_a_nonzero_scan_keeps_the_event_match(self):
+        # The reason the status matters, end to end: the window the event
+        # reported is returned rather than waited out, which is what
+        # `_still_open` promises for any scan it could not verify.
+        from pyguitest.backends import kwinevents
+        from pyguitest.backends.base import Window
+
+        gui = self._backend()
+        failed = subprocess.CompletedProcess(["kdotool"], 1, "", "boom\n")
+        window = Window(handle="{uuid-9}", backend=gui, title="gedit")
+        with mock.patch.object(kwinevents.subprocess, "run", return_value=failed):
+            self.assertTrue(
+                gui._still_open(window, deadline=time.monotonic() + 30),
+                "a window the event reported was discarded on a failed scan",
+            )
+            self._deliver(gui, ("new", "{uuid-9}", "gedit"))
+            found = gui.wait_for_window("gedit", timeout=2)
+        self.assertIsNotNone(found, "the match was discarded")
+        self.assertEqual(found.handle, "{uuid-9}")
+
     def test_a_failed_scan_is_still_an_empty_existing_window_listing(self):
         # The title match has nothing to compare against either way, so this
         # caller keeps the answer it always gave rather than growing a None.

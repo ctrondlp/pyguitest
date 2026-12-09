@@ -1087,23 +1087,47 @@ class X11Backend(GUIBackend):
     def _group_levels(self, group):
         """Core keymap index -> (Shift, Level3) for one keyboard group.
 
-        `_CORE_GROUP1_LEVELS` generalized, because the measured flattening
-        it records is a pattern and not just a table: the groups' first two
-        levels interleave at the front (group 1 at 0 and 1, group 2 at 2
-        and 3) and their AltGr pairs follow in the same order (group 1 at 4
-        and 5, group 2 at 6 and 7). So group `g` owns `2g`, `2g + 1`,
-        `4 + 2g` and `5 + 2g`, and at `g == 0` this is `_CORE_GROUP1_LEVELS`
-        entry for entry -- which is what keeps every single-layout desktop,
-        and every test written against one, answering exactly as before.
+        Only what the flattened map actually pins down, which is less than
+        an earlier version of this method claimed. It read the measurement
+        in `_CORE_GROUP1_LEVELS` as an interleaving that continued -- group
+        `g` owning `2g`, `2g + 1`, `4 + 2g` and `5 + 2g` -- and the
+        measurement recorded right there refutes it: on `us(intl),ru,de`
+        index 4 is **group 1's AltGr** `adiaeresis`, not group 3's
+        unmodified level, and group 3's own levels begin at 6. CodeRabbit
+        caught the contradiction on PR #91; `_unreachable_level` had the
+        layout right all along, which is how one file came to answer two
+        different ways.
+
+        `XkbGetCoreMap` in the X server (`xkb/xkbUtils.c`, the code that
+        answers `GetKeyboardMapping`) is where the real rule lives, and it
+        is not an interleaving. Group 1's levels 1-2 go to index 0 and 1
+        and its levels 3+ to index 4 upward; group 2's levels 1-2 go to 2
+        and 3, and **its** levels 3+ to `width(group 1) + 2` upward; every
+        later group is then appended whole, base levels and all, after
+        that. So where anything past index 3 lands depends on how wide the
+        *earlier* groups are -- which the flattened list does not carry,
+        because a trailing `NoSymbol` and an absent level look the same.
+
+        Hence: group 1 keeps all four of its measured positions, group 2
+        keeps the base pair that is fixed at 2 and 3, and a third or
+        fourth group gets nothing, because nothing about where it starts
+        can be established from this list. An index that cannot be placed
+        is refused by name through `_unreachable_level`, which is the
+        answer this backend already gave for index 6 and up and the one
+        its doctrine demands: typing the wrong character silently is the
+        single outcome the resolver exists to prevent.
         """
-        first = 2 * group
-        altgr = 4 + 2 * group
-        return {
-            first: (False, False),
-            first + 1: (True, False),
-            altgr: (False, True),
-            altgr + 1: (True, True),
-        }
+        if group == 0:
+            return dict(self._CORE_GROUP1_LEVELS)
+        if group == 1:
+            # The base pair only. Group 2's AltGr levels sit at
+            # `width(group 1) + 2`, which is 6 on the measured
+            # `us(intl),ru` map and 4 where group 1 has no AltGr levels of
+            # its own -- the same two indices a third group's base levels
+            # can occupy. Claiming either way is the guess that typed a
+            # German `q` for an `adiaeresis`.
+            return {0 + 2: (False, False), 1 + 2: (True, False)}
+        return {}
 
     def _level_modifiers(self, index):
         """(Shift, Level3) for a core keymap index, or None if unaddressable.

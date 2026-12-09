@@ -2335,13 +2335,57 @@ class TestInput(X11TestCase):
         # than only where a second layout is active.
         self.assertEqual(self.gui._group_levels(0), dict(self.gui._CORE_GROUP1_LEVELS))
 
-    def test_group_levels_at_group_two_is_its_own_two_pairs(self):
-        # Group 2's base pair is at 2 and 3 and its AltGr pair at 6 and 7 --
-        # the same interleaving, one group along.
+    def test_group_levels_at_group_two_is_the_base_pair_alone(self):
+        """Group 2 owns 2 and 3, and nothing this list can place above them.
+
+        This asserted 6 and 7 as group 2's AltGr pair until PR #91's fourth
+        round, on the reading that the interleaving continued. `XkbGetCoreMap`
+        puts group 2's levels 3+ at `width(group 1) + 2`, so those two indices
+        are group 2's AltGr only where group 1 is four levels wide; where it
+        is two they are group 2's at **4 and 5**, and on a three-layout map 6
+        and 7 are group 3's base levels -- `us(intl),ru,de` measured as
+        `q Q shorti SHORTI adiaeresis Adiaeresis q Q at Greek_OMEGA`. One
+        index, three meanings, and the flattened list distinguishes none of
+        them, which is why only the fixed pair is claimed.
+        """
         self.assertEqual(
             self.gui._group_levels(1),
-            {2: (False, False), 3: (True, False), 6: (False, True), 7: (True, True)},
+            {2: (False, False), 3: (True, False)},
         )
+
+    def test_group_levels_past_group_two_claims_nothing(self):
+        """A third or fourth group cannot be placed at all, so it is refused.
+
+        Where the old interleaving put group 3's unmodified level at index 4,
+        the server puts group 1's AltGr -- so with a German third layout
+        active, asking for `adiaeresis` found it at index 4, called it group
+        3 level 1, pressed the bare keycode and typed a German `q`. A
+        silently wrong character is the one outcome this resolver exists to
+        prevent, so an index it cannot place is refused by name instead.
+        """
+        for group in (2, 3):
+            with self.subTest(group=group):
+                self.assertEqual(self.gui._group_levels(group), {})
+
+    def test_with_a_third_group_active_a_character_is_refused_not_mistyped(self):
+        """The bug CodeRabbit found on PR #91, end to end.
+
+        The measured `us(intl),ru,de` row for keycode 24, with the German
+        third layout active: `adiaeresis` is at index 4, which is group 1's
+        AltGr pair and not group 3's base level. Nothing may be typed.
+        """
+        display = self.gui._display
+        # q Q shorti SHORTI adiaeresis Adiaeresis | q Q at Greek_OMEGA
+        display.switch_layout(
+            {24: [0x71, 0x51, 0x6CA, 0x6EA, 0xE4, 0xC4, 0x71, 0x51, 0x40, 0x7D9]}
+        )
+        with mock.patch.object(self.gui, "_active_group", return_value=2):
+            with self.assertRaises(CapabilityUnsupported) as caught:
+                self.gui.type_text("ä")
+        message = str(caught.exception)
+        self.assertIn("keyboard group 1", message)
+        self.assertIn("not the active group", message)
+        self.assertEqual(display.events, [], "a wrong character was typed")
 
     def test_with_group_two_active_its_character_types_with_no_modifiers(self):
         # The fix, from the side that should now work. On `us(intl),ru` the
