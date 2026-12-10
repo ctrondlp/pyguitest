@@ -319,6 +319,64 @@ class TestKeysymForCodepoint(unittest.TestCase):
             self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0)
 
 
+class TestGroupLevelCounts(unittest.TestCase):
+    """Per-key group widths, the fact the flattened core map cannot carry.
+
+    The X11 backend uses these to tell a core index belonging to the active
+    group (type it) from one belonging to an inactive group (refuse it),
+    which `GetKeyboardMapping`'s flattening leaves ambiguous once the first
+    group is not four levels wide. Measured here against the real library;
+    the live end-to-end check is in docs/validation.md.
+    """
+
+    def test_a_single_four_level_layout_reports_width_four(self):
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        counts = xkb.group_level_counts(("evdev", "pc105", "us", "intl", ""))
+        if counts is None:
+            self.skipTest("could not compile a real us(intl) keymap")
+        # Keycode 24 is `q`, in the X server's own keycode space.
+        self.assertEqual(counts.get((24, 0)), 4)
+
+    def test_an_asymmetric_pairing_reports_each_groups_own_width(self):
+        """Each group's own width, the case the X11 bug needed.
+
+        `us,de` has a two-level first group and a four-level second, so index
+        4/5 are de's AltGr, not us's.
+        """
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        counts = xkb.group_level_counts(("evdev", "pc105", "us,de", ",", ""))
+        if counts is None:
+            self.skipTest("could not compile a real us,de keymap")
+        self.assertEqual(counts.get((24, 0)), 2)  # us: q, Q
+        self.assertEqual(counts.get((24, 1)), 4)  # de: q, Q, @, and more
+        # And the symmetric, four-level-first pairing keeps group 0 at 4.
+        wide = xkb.group_level_counts(("evdev", "pc105", "us,ru", "intl,", ""))
+        if wide is None:
+            self.skipTest("could not compile a real us,ru keymap")
+        self.assertEqual(wide.get((24, 0)), 4)
+
+    def test_none_where_the_library_will_not_load(self):
+        with unittest.mock.patch.object(xkb, "_library", return_value=None):
+            self.assertIsNone(xkb.group_level_counts(("evdev", "", "us", "", "")))
+
+    def test_none_where_the_symbol_is_missing(self):
+        # A library too old for xkb_keymap_new_from_names degrades, not raises.
+        fake = _FakeLib(missing_symbol="xkb_keymap_new_from_names")
+        with unittest.mock.patch.object(xkb, "_library", return_value=fake):
+            self.assertIsNone(xkb.group_level_counts(("evdev", "", "us", "", "")))
+
+    def test_none_where_the_names_do_not_compile(self):
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        # A layout that does not exist cannot compile, which is a None answer
+        # (fall back to the core map), not an exception out of the typing path.
+        self.assertIsNone(
+            xkb.group_level_counts(("evdev", "pc105", "nonesuch-layout-xyz", "", ""))
+        )
+
+
 class TestNeededMods(unittest.TestCase):
     """The modifier-mask decode, pinned where a real keymap cannot reach it.
 

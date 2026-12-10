@@ -67,6 +67,37 @@ one; `docs/validation.md` has the round's own account, with the numbers.
 
 ### Fixed
 
+- **A fifth round on the same pull request, from a CodeRabbit CLI pass, and
+  both findings are in the X11 typing path the rounds before it reworked.**
+
+  **A character typed the wrong letter where the active layout was narrower
+  than another configured one.** The group read added this release placed
+  group 1's AltGr levels at core indices 4 and 5 -- true when group 1 is four
+  levels wide, which every case validated so far was. `XkbGetCoreMap` instead
+  fills 4 and 5 with the *next* group's AltGr when group 1 is only two levels
+  wide, and the flattened map cannot tell the two apart. So on `us,de` with
+  `us` active, German's `€` flattened to index 4, which resolved as us's own
+  AltGr: `type_text("€")` pressed ISO_Level3_Shift and a key that, in `us`,
+  produces `e` -- a silently wrong character, the one outcome this path
+  exists to rule out. The per-key group widths the core map drops are read
+  from libxkbcommon now (`xkb.group_level_counts`, compiled once per layout
+  from the RMLVO in `_XKB_RULES_NAMES`), and a core index whose level the
+  active group does not have is refused by name rather than typed under the
+  active group. Where libxkbcommon is absent or cannot compile the names,
+  the core map's own layout stands -- correct wherever the active group is
+  four levels wide, which is every single-layout desktop. **Measured end to
+  end on GhostBSD 26.1 / Xorg: `us,de` with `us` active now refuses `€`
+  where it used to press AltGr for it, while `us(intl),ru` and a lone
+  `us(intl)` still type `ä` with AltGr, unchanged.**
+
+  **A character bound under its Unicode keysym rather than its legacy one was
+  refused.** Preferring the legacy keysym (0.35.0's own fix) is right for the
+  layouts whose symbol files name it, but offering *only* the legacy form
+  refused a character on a map that binds the Unicode form instead --
+  `0x0100015b` for `ś` where libxkbcommon answers the legacy `sacute` -- which
+  the earlier arithmetic lookup could type. Both spellings are tried now,
+  legacy first, and the one the map actually binds is the one pressed.
+
 - **A fourth round on the same pull request, and the first of its findings
   is in the fix from the round before.** Three places, one habit: a rule
   inferred from a measurement that did not reach as far as the rule.

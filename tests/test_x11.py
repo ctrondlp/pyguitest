@@ -747,6 +747,17 @@ class X11TestCase(unittest.TestCase):
 
         self.module = x11
         self.gui = x11.X11Backend()
+        # The per-key group widths come from libxkbcommon compiling a real
+        # keymap, which a fake display's synthetic keycodes cannot stand in
+        # for and which a unit run should not depend on being installed. So
+        # the width source is off by default -- the resolver then keeps the
+        # core map's own layout, exactly as before the width check -- and the
+        # tests that exercise the check set `_level_counts` themselves. The
+        # real function is covered against libxkbcommon in test_xkb.py and
+        # live on an X server in docs/validation.md.
+        counts = mock.patch("pyguitest.xkb.group_level_counts", return_value=None)
+        counts.start()
+        self.addCleanup(counts.stop)
 
 
 class TestTierSixOnX11(X11TestCase):
@@ -2217,6 +2228,71 @@ class TestInput(X11TestCase):
                 self.gui.type_text("ä")
         self.assertEqual(self.gui._display.events, [])
 
+    def test_a_character_at_an_inactive_groups_altgr_level_is_refused(self):
+        """Core index 4/5 is group 1's AltGr only when group 1 is four wide.
+
+        CodeRabbit, PR #91. On `us,de` with `us` active, de's `€`
+        flattens to index 4; without the width check the resolver read that
+        as us's own AltGr and pressed ISO_Level3_Shift for it, typing the
+        wrong character -- the one thing `_resolve_char` promises never to
+        do. libxkbcommon's width (group 0 = 2 levels here) refuses it
+        instead. Confirmed live on GhostBSD 26.1 / Xorg.
+        """
+        display = self.gui._display
+        display.switch_layout({24: [0x71, 0x51, 0x71, 0x51, 0x20AC]})  # q Q q Q €
+        with mock.patch.object(self.gui, "_level_counts", return_value={(24, 0): 2}):
+            with mock.patch("pyguitest.xkb.keysym_for_codepoint", return_value=0x20AC):
+                with self.assertRaises(CapabilityUnsupported) as caught:
+                    self.gui.type_text("€")
+        self.assertIn("another configured layout", str(caught.exception))
+        self.assertEqual(display.events, [], "a wrong character was typed")
+
+    def test_the_active_groups_own_altgr_still_types_when_the_group_is_wide(self):
+        # The guard must not over-refuse: with group 0 four levels wide, index
+        # 4 is genuinely its AltGr and `ä` types, exactly as without the check.
+        with mock.patch.object(self.gui, "_level_counts", return_value={(24, 0): 4}):
+            self.gui.type_text("ä")
+        key = self.gui._display.keysym_to_keycode(0xE4)
+        level3 = self.gui._group_switch_keycode()
+        self.assertEqual(
+            [detail for _etype, detail, _kw in self.gui._display.events],
+            [level3, key, key, level3],
+        )
+
+    def test_an_unknown_width_leaves_the_core_map_layout_in_force(self):
+        # No libxkbcommon, or names that will not compile: the width is
+        # unknown, so the core map's own layout stands and `ä` still types --
+        # the behavior wherever the active group is four levels wide, which is
+        # every single-layout desktop. The default `_level_counts` is already
+        # None here; this states the contract rather than leaning on setUp.
+        with mock.patch.object(self.gui, "_level_counts", return_value=None):
+            self.gui.type_text("ä")
+        self.assertTrue(self.gui._display.events, "the character was refused")
+
+    def test_the_group_widths_are_not_reread_per_character(self):
+        # The widths come from a root property; reading it per character would
+        # put two X round trips on every keystroke -- the per-character cost
+        # the group pin exists to avoid. Read once and cached until the keymap
+        # changes.
+        calls = []
+        real = self.gui._rule_names
+        self.gui._rule_names = lambda: (calls.append(1), real())[1]
+        self.gui.type_text("aaaa")
+        self.assertEqual(len(calls), 1, f"read the rules property {len(calls)} times")
+
+    def test_a_keymap_change_rereads_the_group_widths(self):
+        # A layout switch arrives as a MappingNotify, which bumps the keymap
+        # generation; the next resolve re-reads the property so the widths
+        # follow the new layout rather than staying on the old one.
+        calls = []
+        real = self.gui._rule_names
+        self.gui._rule_names = lambda: (calls.append(1), real())[1]
+        self.gui.type_text("q")
+        # Still carries q, so the char resolves; the point is the notify.
+        self.gui._display.switch_layout({24: [0x71, 0x51]})  # queues a MappingNotify
+        self.gui.type_text("q")
+        self.assertEqual(len(calls), 2, "a keymap change must re-read the widths")
+
     def test_a_character_in_another_keyboard_group_is_refused_by_name(self):
         # The other half of the same flattening. Index 2 and 3 are keyboard
         # *group 2* on an XKB server -- the second layout the user has
@@ -2841,6 +2917,45 @@ class TestInput(X11TestCase):
         with mock.patch("pyguitest.xkb.keysym_for_codepoint") as resolve:
             self.assertEqual(self.gui._char_keysym("ä"), 0xE4)
         resolve.assert_not_called()
+
+    def test_char_keysyms_offers_the_legacy_form_then_the_unicode_form(self):
+        # Both spellings a map might bind, legacy first. `_char_keysym` is
+        # the first of these; the list is what `_resolve_char` tries in turn.
+        with mock.patch("pyguitest.xkb.keysym_for_codepoint", return_value=0x1B6):
+            self.assertEqual(self.gui._char_keysyms("ś"), [0x1B6, 0x0100015B])
+
+    def test_char_keysyms_is_one_entry_when_the_two_forms_coincide(self):
+        # A codepoint with no distinct legacy keysym: libxkbcommon answers
+        # the arithmetic value itself, so the list must not carry it twice.
+        form = 0x01004E2D
+        with mock.patch("pyguitest.xkb.keysym_for_codepoint", return_value=form):
+            self.assertEqual(self.gui._char_keysyms("中"), [form])
+
+    def test_char_keysyms_is_the_unicode_form_alone_with_no_library(self):
+        with mock.patch("pyguitest.xkb.keysym_for_codepoint", return_value=0):
+            self.assertEqual(self.gui._char_keysyms("€"), [0x01000000 | ord("€")])
+
+    def test_a_map_binding_only_the_unicode_form_still_types_the_character(self):
+        """CodeRabbit, PR #91: preferring the legacy keysym must not refuse one.
+
+        libxkbcommon answers `ś` with the legacy `sacute` (0x1b6), which is
+        right for the layouts that bind it. A map that instead binds only the
+        Unicode form (0x0100015b) has no keycode for the legacy one, so
+        offering only the legacy keysym would refuse a character the old
+        arithmetic lookup could type. Both are tried; the Unicode form is the
+        one this map holds, and `type_text` presses its key.
+        """
+        display = self.gui._display
+        # Only the Unicode form is on the map, on keycode 24 at level 0.
+        display.switch_layout({24: [0x0100015B]})
+        with mock.patch("pyguitest.xkb.keysym_for_codepoint", return_value=0x1B6):
+            self.gui.type_text("ś")
+        self.assertEqual(display.keysym_to_keycode(0x1B6), 0, "legacy form unbound")
+        self.assertEqual(display.keysym_to_keycode(0x0100015B), 24)
+        self.assertEqual(
+            [detail for _etype, detail, _kw in display.events],
+            [24, 24],  # press then release, no modifiers
+        )
 
     def test_the_real_library_answers_the_measured_legacy_keysyms(self):
         # The one test here that is not a stand-in: the values above are

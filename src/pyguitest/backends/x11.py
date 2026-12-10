@@ -354,6 +354,19 @@ class X11Backend(GUIBackend):
         self._xkb_state_unavailable = False
         # Set by `_pin_group` for one public call; None means "read it fresh".
         self._pinned_group: tuple[int, float] | None = None
+        # `_level_counts`' cache. `_keymap_generation` is bumped by
+        # `_refresh_keymap` each time it feeds the library a keyboard
+        # `MappingNotify` -- the only event that changes the layout, and so
+        # `_XKB_RULES_NAMES` -- and `_level_counts` re-reads that property and
+        # recompiles only when the generation it last saw has moved. Between
+        # layout switches it answers from `_level_counts_value` without a
+        # single round trip, which is what keeps a width check off the
+        # per-character path. The RMLVO key guards against a notify that did
+        # not actually change the names.
+        self._keymap_generation = 0
+        self._level_counts_generation = -1
+        self._level_counts_key: tuple | None = None
+        self._level_counts_value: dict | None = None
         # `_atom`'s memo, for the names read per window inside a loop.
         self._atoms: dict[str, int] = {}
         self._held: dict[str, list[int]] = {}
@@ -737,6 +750,10 @@ class X11Backend(GUIBackend):
                 event = self._display.next_event()
                 if getattr(event, "type", None) == self._X.MappingNotify:
                     self._display.refresh_keyboard_mapping(event)
+                    # A keymap change is the one thing that moves the layout,
+                    # so the cached per-key group widths are recomputed after
+                    # it and not before; see `_level_counts`.
+                    self._keymap_generation += 1
         except Exception:
             return
 
@@ -828,18 +845,42 @@ class X11Backend(GUIBackend):
         of this backend -- it is the one `eiinput` needs -- so the second
         case is real, and on it this backend is no worse than it was.
         """
+        return self._char_keysyms(char)[0]
+
+    def _char_keysyms(self, char):
+        """Every keysym that could type `char`, best first.
+
+        Usually one, and `_char_keysym` is that one. The list exists for the
+        single case where a character has two keysym spellings and a keymap
+        may bind *either*: a codepoint above Latin-1 with a legacy keysym.
+        Polish s-acute is `sacute` (0x1b6) by most layouts' symbol files and
+        the Unicode form `0x0100015b` by some, and `keysym_to_keycode`
+        matches only the one the map actually binds. Preferring the legacy
+        form fixed the common case -- `setxkbmap pl` binds `sacute`, measured
+        -- but offering *only* it refuses the character on a map that binds
+        the Unicode form instead, which the old arithmetic-only lookup could
+        type. So both travel, legacy first; `_resolve_char` tries each and
+        keeps the first with a reachable position, which is the one the map
+        has. De-duplicated, because for a codepoint with no distinct legacy
+        keysym the two forms are equal (U+4E2D -> 0x1004e2d either way).
+        """
         name = _CONTROL_KEYSYMS.get(char)
         if name is not None:
-            return self._XK.string_to_keysym(name)
+            return [self._XK.string_to_keysym(name)]
         keysym = self._XK.string_to_keysym(char)
         if keysym:
-            return keysym
+            return [keysym]
         codepoint = ord(char)
         if codepoint <= 0xFF:
-            return codepoint
+            return [codepoint]
         from .. import xkb
 
-        return xkb.keysym_for_codepoint(codepoint) or 0x01000000 | codepoint
+        arithmetic = 0x01000000 | codepoint
+        legacy = xkb.keysym_for_codepoint(codepoint)
+        # Legacy first where the library found a distinct one; the arithmetic
+        # form is always a valid fallback and is all there is without the
+        # library. dict.fromkeys keeps order and drops the duplicate.
+        return list(dict.fromkeys(k for k in (legacy, arithmetic) if k))
 
     def _keysym_keycode(self, name):
         """keysym_to_keycode for a key name, or None if the server has no such key."""
@@ -921,29 +962,82 @@ class X11Backend(GUIBackend):
     reading is kept for a server that really is legacy, rather than being
     applied to the XKB-derived map it does not describe."""
 
-    def _group_layouts(self):
-        """The layout each keyboard group holds, from `_XKB_RULES_NAMES`.
+    def _rule_names(self):
+        """The RMLVO `_XKB_RULES_NAMES` records, as a 5-tuple, or None.
 
         The property the X server keeps on the root for whatever set the
-        keymap -- NUL-separated rules, model, layout, variant and options,
-        with one comma-separated layout per group. Read only to name a
-        group in a refusal, so an empty answer costs nothing but a less
-        specific sentence.
+        keymap: NUL-separated rules, model, layout, variant and options, each
+        a string (the layout and variant hold one comma-separated entry per
+        group). This is the whole of it, decoded; `_group_layouts` takes the
+        group names from it and `_level_counts` recompiles the keymap from it.
+        None where the property is absent or unreadable.
         """
         try:
             atom = self._display.intern_atom("_XKB_RULES_NAMES")
             root = self._display.screen().root
             prop = root.get_full_property(atom, self._X.AnyPropertyType)
             if prop is None or not prop.value:
-                return ()
+                return None
             fields = bytes(prop.value).split(b"\x00")
         except Exception:
+            return None
+        if len(fields) < 5:
+            return None
+        return tuple(fields[i].decode("utf-8", "replace") for i in range(5))
+
+    def _group_layouts(self):
+        """The layout each keyboard group holds, from `_XKB_RULES_NAMES`.
+
+        Read only to name a group in a refusal, so an empty answer costs
+        nothing but a less specific sentence.
+        """
+        names = self._rule_names()
+        if names is None:
             return ()
-        if len(fields) < 3:
-            return ()
-        return tuple(
-            name.decode("utf-8", "replace") for name in fields[2].split(b",") if name
-        )
+        return tuple(name for name in names[2].split(",") if name)
+
+    def _level_counts(self):
+        """`{(keycode, group): levels}` for the current layout, or None.
+
+        The authoritative per-key group widths, from libxkbcommon via
+        `xkb.group_level_counts`, which the flattened core map cannot supply
+        -- see there, and `_level_modifiers` for why a width decides whether a
+        core index belongs to the active group.
+
+        Computed from `_XKB_RULES_NAMES` and cached until the keymap changes:
+        `_refresh_keymap` bumps `_keymap_generation` on a keyboard
+        `MappingNotify`, and only a move there re-reads the property and
+        recompiles. So the common path -- character after character under one
+        layout -- spends no round trip here at all, which is the whole point
+        of not reading the rules property per character. The RMLVO is still
+        compared, so a notify that left the names unchanged reuses the dict.
+
+        None where the names cannot be read or libxkbcommon cannot compile
+        them; the caller falls back to the core map's own layout. The widths
+        come from the RMLVO the desktop recorded, not from the live keymap,
+        so a map loaded straight through `xkbcomp` -- which does not update
+        `_XKB_RULES_NAMES` -- can leave them describing the previous layout.
+        That can only make `_active_group_owns` refuse a character the live
+        map could type, never type a wrong one: the resolver acts only on a
+        keysym the live map actually carries at the index, and the width
+        merely gates refuse-versus-type. A visible refusal is the safe
+        failure, and the silent mistype this check exists to stop needs
+        `setxkbmap`, which keeps the names current.
+        """
+        if self._level_counts_generation != self._keymap_generation:
+            self._level_counts_generation = self._keymap_generation
+            names = self._rule_names()
+            if names != self._level_counts_key:
+                from .. import xkb
+
+                self._level_counts_key = names
+                try:
+                    self._level_counts_value = (
+                        None if names is None else xkb.group_level_counts(names)
+                    )
+                except Exception:
+                    self._level_counts_value = None
+        return self._level_counts_value
 
     def _unreachable_level(self, char, index):
         """Why `char`, found at core keymap `index`, cannot be typed.
@@ -1116,6 +1210,13 @@ class X11Backend(GUIBackend):
         answer this backend already gave for index 6 and up and the one
         its doctrine demands: typing the wrong character silently is the
         single outcome the resolver exists to prevent.
+
+        One assumption this map still makes is checked rather than trusted:
+        that group 1 *has* the AltGr levels it would own at index 4 and 5.
+        When the active group is two levels wide, `XkbGetCoreMap` fills 4
+        and 5 with the next group's AltGr instead, and `_active_group_owns`
+        -- libxkbcommon's per-key width -- is what refuses those rather than
+        pressing AltGr for a character the active group cannot produce.
         """
         if group == 0:
             return dict(self._CORE_GROUP1_LEVELS)
@@ -1129,18 +1230,55 @@ class X11Backend(GUIBackend):
             return {0 + 2: (False, False), 1 + 2: (True, False)}
         return {}
 
-    def _level_modifiers(self, index):
+    def _level_modifiers(self, index, group=None):
         """(Shift, Level3) for a core keymap index, or None if unaddressable.
 
         The *active* group's four levels -- read from the server rather than
         assumed to be group 1, see `_active_group` -- and the legacy group 2
         only on a server with no XKEYBOARD to have derived the map in the
-        first place; see `_CORE_LEGACY_GROUP2_LEVELS`.
+        first place; see `_CORE_LEGACY_GROUP2_LEVELS`. `group` is the active
+        group when the caller has already read it, so one resolve reads it
+        once; None reads it here.
         """
-        needed = self._group_levels(self._active_group()).get(index)
+        if group is None:
+            group = self._active_group()
+        needed = self._group_levels(group).get(index)
         if needed is None and not self._has_xkb:
             needed = self._CORE_LEGACY_GROUP2_LEVELS.get(index)
         return needed
+
+    def _active_group_owns(self, keycode, needs_shift, needs_level3, group=None):
+        """Whether the active group truly has the level a core index claims.
+
+        `_group_levels` maps a core index to (Shift, Level3) *on the
+        assumption the index belongs to the active group*, and for the active
+        group's AltGr pair (core index 4 and 5) that assumption fails when the
+        active group is only two levels wide. `XkbGetCoreMap` then fills 4 and
+        5 with the *next* group's AltGr levels, not this one's: on `us,de`
+        with `us` active, de's `€` flattens to index 4, which `_group_levels`
+        would read as us's own AltGr and press ISO_Level3_Shift for -- typing
+        a different character than `€`, the one thing `_resolve_char` promises
+        never to do. Confirmed live on GhostBSD 26.1 / Xorg.
+
+        libxkbcommon's per-key width is the authority the flattened map is
+        not: the level number is `2*level3 + shift`, and the active group owns
+        it only if the group has that many levels. True where the width is
+        unknown -- no libxkbcommon, or the names did not compile -- which
+        leaves the core map's own layout in force, correct wherever the active
+        group is four levels wide (every single-layout desktop, every
+        `us(intl)`-first pairing, measured). The cost is one cached keymap
+        compile per layout, not one per character; see `_level_counts`.
+        """
+        counts = self._level_counts()
+        if counts is None:
+            return True
+        if group is None:
+            group = self._active_group()
+        width = counts.get((keycode, group))
+        if width is None:
+            return True
+        level = (2 if needs_level3 else 0) + (1 if needs_shift else 0)
+        return level < width
 
     def _keysym_keycodes(self, keysym):
         """Every keycode the library's cache binds `keysym` to, best first.
@@ -1215,9 +1353,13 @@ class X11Backend(GUIBackend):
         one.
         """
         self._refresh_keymap()
-        keysym = self._char_keysym(char)
-        candidates = self._keysym_keycodes(keysym)
-        if not candidates:
+        # Each keysym spelling the character may be bound under, tried in
+        # turn: `keysym_to_keycode` matches the one the map actually holds,
+        # and a legacy and a Unicode form do not both appear on one map.
+        # See `_char_keysyms`.
+        keysyms = self._char_keysyms(char)
+        candidates_by_keysym = [(k, self._keysym_keycodes(k)) for k in keysyms]
+        if not any(candidates for _keysym, candidates in candidates_by_keysym):
             raise CapabilityUnsupported(
                 Capability.TEXT_ENTRY,
                 self.name,
@@ -1225,45 +1367,73 @@ class X11Backend(GUIBackend):
             )
         unreachable = None
         no_modifier = None
-        for keycode in candidates:
-            levels = list(self._display.get_keyboard_mapping(keycode, 1)[0])
-            for index, present in enumerate(levels):
-                if present != keysym:
-                    continue
-                needed = self._level_modifiers(index)
-                if needed is None:
-                    if unreachable is None:
-                        unreachable = self._unreachable_level(char, index)
-                    continue
-                needs_shift, needs_level3 = needed
-                modifiers = []
-                if needs_shift:
-                    modifiers.append(self._keycode("Shift_L"))
-                if needs_level3:
-                    group_switch = self._group_switch_keycode()
-                    if group_switch is None:
-                        # Addressable by index, unreachable on this keyboard.
-                        # Recorded rather than raised: another candidate may
-                        # carry the same character at a level needing no
-                        # modifier this server lacks.
-                        no_modifier = (
-                            f"{char!r} needs this keyboard's third shift "
-                            "level, and the server has no ISO_Level3_Shift "
-                            "or Mode_switch key to reach it"
-                        )
+        last_candidates = None
+        # Read once for the whole resolve, so `_level_modifiers` and
+        # `_active_group_owns` agree on it and spend a single round trip
+        # (one more than none only when the pin has aged out; see
+        # `_active_group`).
+        active_group = self._active_group()
+        for keysym, candidates in candidates_by_keysym:
+            if not candidates:
+                continue
+            last_candidates = candidates
+            for keycode in candidates:
+                levels = list(self._display.get_keyboard_mapping(keycode, 1)[0])
+                for index, present in enumerate(levels):
+                    if present != keysym:
                         continue
-                    modifiers.append(group_switch)
-                return keycode, tuple(modifiers)
+                    needed = self._level_modifiers(index, active_group)
+                    if needed is None:
+                        if unreachable is None:
+                            unreachable = self._unreachable_level(char, index)
+                        continue
+                    needs_shift, needs_level3 = needed
+                    if not self._active_group_owns(
+                        keycode, needs_shift, needs_level3, active_group
+                    ):
+                        # The core index maps to a level the active group does
+                        # not have on this key, so the keysym here belongs to
+                        # another layout -- pressing the active group's
+                        # modifiers for it would type a different character.
+                        if unreachable is None:
+                            unreachable = (
+                                f"{char!r} sits at a shift level the active "
+                                "keyboard group does not have on this key; its "
+                                "position on the key belongs to another "
+                                "configured layout. Make that layout active first"
+                            )
+                        continue
+                    modifiers = []
+                    if needs_shift:
+                        modifiers.append(self._keycode("Shift_L"))
+                    if needs_level3:
+                        group_switch = self._group_switch_keycode()
+                        if group_switch is None:
+                            # Addressable by index, unreachable on this
+                            # keyboard. Recorded rather than raised: another
+                            # candidate may carry the same character at a
+                            # level needing no modifier this server lacks.
+                            no_modifier = (
+                                f"{char!r} needs this keyboard's third shift "
+                                "level, and the server has no ISO_Level3_Shift "
+                                "or Mode_switch key to reach it"
+                            )
+                            continue
+                        modifiers.append(group_switch)
+                    return keycode, tuple(modifiers)
         if unreachable is None and no_modifier is None:
             # Every candidate came from python-xlib's cache and each read
             # above is a round trip, so the keymap changed in between. It
             # used to fall through to index 0 and type whatever the key
             # carries now, which is the same wrong character by another
-            # route.
+            # route. `last_candidates` is set because reaching here means a
+            # keysym had candidates -- an empty set for every one of them
+            # raised "no keycode" above.
+            assert last_candidates is not None
             raise CapabilityUnsupported(
                 Capability.TEXT_ENTRY,
                 self.name,
-                f"{char!r} is no longer on keycode {candidates[0]} in the "
+                f"{char!r} is no longer on keycode {last_candidates[0]} in the "
                 "server's keymap; it changed between resolving the keysym "
                 "and reading the key",
             )
