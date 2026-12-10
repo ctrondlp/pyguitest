@@ -2505,7 +2505,8 @@ class TestInput(X11TestCase):
 
         Reading the group per character doubled typing: on FreeBSD 15.1,
         220 characters took 50.6 ms with no read and 100.3 ms with one per
-        character, because a single `XkbGetState` round trip costs 186 us
+        character, because the group read is a server round trip (an
+        `XkbGetState` when measured at 186 us, a core `XQueryPointer` now)
         against the ~230 us a whole character otherwise takes. The first
         version of this change read per character and claimed in its own
         docstring that the cost was negligible; it was not.
@@ -2602,24 +2603,27 @@ class TestInput(X11TestCase):
                 self.gui.type_text("a")
         self.assertIsNone(self.gui._pinned_group)
 
-    def test_the_active_group_is_zero_where_xkb_cannot_be_asked(self):
-        # Every way the question fails answers group 1, which is what this
-        # backend assumed unconditionally before -- so a server without
-        # XKEYBOARD, or a python-xlib without the request machinery, keeps
-        # the previous behaviour rather than getting a new guess.
-        self.gui._display.extensions = set()
-        self.gui._xkb_present = None
-        self.gui._xkb_state = None
-        self.assertEqual(self.gui._active_group(), 0)
+    def test_the_active_group_is_read_from_the_pointer_mask(self):
+        # The group is bits 13-14 of the core state `XQueryPointer` reports,
+        # read with a core request so the connection never becomes XKB-aware
+        # (which would stop its MappingNotify -- see `_read_active_group`).
+        # mask 0x4000 is group 2.
+        root = self.gui._display.root
+        with mock.patch.object(
+            root, "query_pointer", return_value=types.SimpleNamespace(mask=0x4000)
+        ):
+            self.assertEqual(self.gui._read_active_group(), 2)
 
-    def test_a_refused_xkb_state_request_also_answers_group_one(self):
-        # The fake display's query_extension returns a bool, so reading
-        # `.major_opcode` off it raises -- which is the same shape as a
-        # server refusing the request, and must degrade rather than fail a
-        # whole type_text.
-        self.gui._xkb_state = None
-        self.assertEqual(self.gui._active_group(), 0)
-        self.assertTrue(self.gui._xkb_state_unavailable)  # and it stops retrying
+    def test_the_active_group_is_zero_where_the_pointer_cannot_be_queried(self):
+        # Every way the read fails answers group 0 -- the group-1-only
+        # behaviour this backend had before the group read existed, rather
+        # than a guess. A server with no XKB groups also answers 0 in these
+        # bits, so the fallback and the ordinary answer coincide.
+        root = self.gui._display.root
+        with mock.patch.object(
+            root, "query_pointer", side_effect=RuntimeError("no pointer")
+        ):
+            self.assertEqual(self.gui._read_active_group(), 0)
 
     def test_a_character_unreachable_on_every_keycode_is_still_refused(self):
         # The invariant the search must not cost: where no candidate sits at
@@ -2955,6 +2959,26 @@ class TestInput(X11TestCase):
         self.assertEqual(
             [detail for _etype, detail, _kw in display.events],
             [24, 24],  # press then release, no modifiers
+        )
+
+    def test_a_candidate_needing_an_absent_shift_falls_through_to_the_next(self):
+        """CodeRabbit, PR #91: a missing Shift_L must not abort the search.
+
+        A map binds `ś` as shifted `sacute` on one key and as the bare Unicode
+        form on another, and has no `Shift_L` at all. The shifted candidate is
+        tried first; pressing it needs a Shift the keyboard lacks, so the
+        resolver records that and continues to the bare binding rather than
+        raising `KEY_EVENT` -- which the bare binding could type. Symmetric
+        with the Level3 branch, which already records-and-continues.
+        """
+        display = self.gui._display
+        # switch_layout replaces the whole map, so no Shift_L is bound.
+        display.switch_layout({10: [0x71, 0x1B6], 11: [0x0100015B]})
+        with mock.patch("pyguitest.xkb.keysym_for_codepoint", return_value=0x1B6):
+            self.gui.type_text("ś")
+        self.assertEqual(
+            [detail for _etype, detail, _kw in display.events],
+            [11, 11],  # the bare Unicode key, no modifiers
         )
 
     def test_the_real_library_answers_the_measured_legacy_keysyms(self):

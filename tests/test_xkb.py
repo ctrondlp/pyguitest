@@ -329,12 +329,25 @@ class TestGroupLevelCounts(unittest.TestCase):
     the live end-to-end check is in docs/validation.md.
     """
 
-    def test_a_single_four_level_layout_reports_width_four(self):
+    def _require_native_widths(self):
+        """Skip only when the native prerequisites are genuinely missing.
+
+        Checked independently of `group_level_counts` itself -- via the same
+        direct `xkb_keymap_new_from_names` the other real-keymap tests use --
+        so that a regression making `group_level_counts` always return None
+        fails these tests rather than skipping them silently.
+        """
         if not xkb.available():
             self.skipTest("libxkbcommon.so.0 is not available")
+        if _real_keymap_text("us") is None:
+            self.skipTest("xkeyboard-config data is not available")
+
+    def test_a_single_four_level_layout_reports_width_four(self):
+        self._require_native_widths()
         counts = xkb.group_level_counts(("evdev", "pc105", "us", "intl", ""))
-        if counts is None:
-            self.skipTest("could not compile a real us(intl) keymap")
+        # Not skipped once the prerequisites are present: a None here is a
+        # regression in group_level_counts, not a missing dependency.
+        self.assertIsNotNone(counts)
         # Keycode 24 is `q`, in the X server's own keycode space.
         self.assertEqual(counts.get((24, 0)), 4)
 
@@ -344,17 +357,14 @@ class TestGroupLevelCounts(unittest.TestCase):
         `us,de` has a two-level first group and a four-level second, so index
         4/5 are de's AltGr, not us's.
         """
-        if not xkb.available():
-            self.skipTest("libxkbcommon.so.0 is not available")
+        self._require_native_widths()
         counts = xkb.group_level_counts(("evdev", "pc105", "us,de", ",", ""))
-        if counts is None:
-            self.skipTest("could not compile a real us,de keymap")
+        self.assertIsNotNone(counts)
         self.assertEqual(counts.get((24, 0)), 2)  # us: q, Q
         self.assertEqual(counts.get((24, 1)), 4)  # de: q, Q, @, and more
         # And the symmetric, four-level-first pairing keeps group 0 at 4.
         wide = xkb.group_level_counts(("evdev", "pc105", "us,ru", "intl,", ""))
-        if wide is None:
-            self.skipTest("could not compile a real us,ru keymap")
+        self.assertIsNotNone(wide)
         self.assertEqual(wide.get((24, 0)), 4)
 
     def test_none_where_the_library_will_not_load(self):

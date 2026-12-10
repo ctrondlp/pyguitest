@@ -85,18 +85,30 @@ one; `docs/validation.md` has the round's own account, with the numbers.
   active group does not have is refused by name rather than typed under the
   active group. Where libxkbcommon is absent or cannot compile the names,
   the core map's own layout stands -- correct wherever the active group is
-  four levels wide, which is every single-layout desktop. **Measured end to
-  end on GhostBSD 26.1 / Xorg: `us,de` with `us` active now refuses `€`
-  where it used to press AltGr for it, while `us(intl),ru` and a lone
-  `us(intl)` still type `ä` with AltGr, unchanged.**
+  four levels wide, but not a full fix without the library: a two-level
+  active group with a wider sibling (plain `us` beside `de`, say) can still
+  mistype the sibling's AltGr character, because the flattened map alone
+  cannot tell whose AltGr sits at the index. libxkbcommon is what closes
+  that; without it the backend is no worse than before this change.
+  **Measured end to end on GhostBSD
+  26.1 / Xorg: `us,de` with `us` active now refuses `€` where it used to
+  press AltGr for it, while `us(intl),ru` and a lone `us(intl)` still type
+  `ä` with AltGr, unchanged.** The group itself is now read from
+  `XQueryPointer`'s state bits rather than `XkbGetState`: the latter needs
+  `XkbUseExtension`, which marks the connection XKB-aware, and an XKB-aware
+  connection stops receiving the core `MappingNotify` that the keysym and
+  width caches rely on to follow a mid-session layout switch -- so reading
+  the group that way had silently frozen both caches after the first call.
 
   **A character bound under its Unicode keysym rather than its legacy one was
   refused.** Preferring the legacy keysym (0.35.0's own fix) is right for the
   layouts whose symbol files name it, but offering *only* the legacy form
   refused a character on a map that binds the Unicode form instead --
   `0x0100015b` for `ś` where libxkbcommon answers the legacy `sacute` -- which
-  the earlier arithmetic lookup could type. Both spellings are tried now,
-  legacy first, and the one the map actually binds is the one pressed.
+  the earlier arithmetic lookup could type. Both spellings are tried now when
+  libxkbcommon supplies the legacy one, legacy first, and the one the map
+  actually binds is the one pressed; without libxkbcommon only the Unicode
+  form is offered, as before.
 
 - **A fourth round on the same pull request, and the first of its findings
   is in the fix from the round before.** Three places, one habit: a rule

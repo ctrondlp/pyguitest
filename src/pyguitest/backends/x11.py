@@ -36,7 +36,7 @@ import contextlib
 import os
 import tempfile
 import time
-from typing import Any, Literal
+from typing import Literal
 
 from .. import png as _png
 from ..capabilities import Capability, CapabilitySet
@@ -138,9 +138,10 @@ _GROUP_PIN_SECONDS = 0.05
 
 The pin exists because reading the group per character doubled the
 cost of typing -- measured on FreeBSD 15.1, 220 characters in 50.6 ms
-with no read against 100.3 ms with one each, since a single
-`XkbGetState` round trip is 186 us where a whole character costs
-about 230 us. Pinning for the *whole* call is the other extreme: a
+with no read against 100.3 ms with one each, since the group read is a
+server round trip (186 us when it was an `XkbGetState`; a core
+`XQueryPointer` now, see `_read_active_group`) where a whole character
+costs about 230 us. Pinning for the *whole* call is the other extreme: a
 zero-delay string still spans many round trips, so a layout switched
 in the middle of a long one left the rest resolved under the group
 that was active when the call began -- the silently wrong character
@@ -159,83 +160,15 @@ switch landing between those two is a residual, not a bug this
 constant fixes. It narrows the exposure; nothing available closes it.
 """
 
-_XKB_USE_CORE_KBD = 0x0100
-"""XkbUseCoreKbd: the device spec meaning "the core keyboard"."""
+_GROUP_STATE_SHIFT = 13
+_GROUP_STATE_MASK = 0b11
+"""Where the active keyboard group lives in a core keyboard/button state.
 
-
-def _xkb_requests():
-    """The two XKEYBOARD requests this backend needs, built on demand.
-
-    python-xlib 0.33 ships no XKB extension module -- `Xlib.ext` has
-    `record`, `randr`, `xtest` and a dozen others, and nothing for
-    XKEYBOARD -- so the two requests are declared here against
-    `Xlib.protocol.rq`, which is the same machinery the shipped extensions
-    are written with. Only these two are wanted: the protocol requires
-    `XkbUseExtension` before any other XKB request, and `XkbGetState`
-    carries the one field this backend cannot get any other way.
-
-    Built lazily and cached by the caller rather than at import, because
-    `rq.Struct` construction needs Xlib imported and this module is
-    importable on a machine with no python-xlib at all.
-    """
-    xlib = _xlib()
-    if xlib is None:
-        return None
-    try:
-        from Xlib.protocol import rq
-    except Exception:
-        return None
-
-    class UseExtension(rq.ReplyRequest):
-        _request = rq.Struct(
-            rq.Card8("opcode"),
-            rq.Opcode(0),
-            rq.RequestLength(),
-            rq.Card16("wanted_major"),
-            rq.Card16("wanted_minor"),
-        )
-        _reply = rq.Struct(
-            rq.ReplyCode(),
-            rq.Card8("supported"),
-            rq.Card16("sequence_number"),
-            rq.ReplyLength(),
-            rq.Card16("server_major"),
-            rq.Card16("server_minor"),
-            rq.Pad(20),
-        )
-
-    class GetState(rq.ReplyRequest):
-        _request = rq.Struct(
-            rq.Card8("opcode"),
-            rq.Opcode(4),
-            rq.RequestLength(),
-            rq.Card16("device_spec"),
-            rq.Pad(2),
-        )
-        _reply = rq.Struct(
-            rq.ReplyCode(),
-            rq.Card8("device_id"),
-            rq.Card16("sequence_number"),
-            rq.ReplyLength(),
-            rq.Card8("mods"),
-            rq.Card8("base_mods"),
-            rq.Card8("latched_mods"),
-            rq.Card8("locked_mods"),
-            rq.Card8("group"),
-            rq.Card8("locked_group"),
-            rq.Int16("base_group"),
-            rq.Int16("latched_group"),
-            rq.Card8("compat_state"),
-            rq.Card8("grab_mods"),
-            rq.Card8("compat_grab_mods"),
-            rq.Card8("lookup_mods"),
-            rq.Card8("compat_lookup_mods"),
-            rq.Pad(1),
-            rq.Card16("ptr_btn_state"),
-            rq.Pad(6),
-        )
-
-    return UseExtension, GetState
+XKB reuses bits 13-14 of the 16-bit core state for the group index
+(`XkbGroupForCoreState(s)` is `(s >> 13) & 3`), and `XQueryPointer` reports
+that state in its `mask` field. So the active group is readable with a core
+request and no XKB one -- which is the whole point: see `_read_active_group`
+for why issuing `XkbUseExtension` here would break the keymap refresh."""
 
 
 # The operations carried out by a window manager rather than by the X server,
@@ -346,12 +279,6 @@ class X11Backend(GUIBackend):
         # `_has_xkb`'s cache: an extension cannot appear on an open
         # connection, so this is asked once. None is "not asked yet".
         self._xkb_present: bool | None = None
-        # (major opcode, GetState request class) once XkbUseExtension has
-        # been accepted, None until the first `_active_group` call tries.
-        # The "tried and cannot" case is a separate flag rather than a third
-        # value in this one, so that unpacking it needs no narrowing.
-        self._xkb_state: tuple[int, Any] | None = None
-        self._xkb_state_unavailable = False
         # Set by `_pin_group` for one public call; None means "read it fresh".
         self._pinned_group: tuple[int, float] | None = None
         # `_level_counts`' cache. `_keymap_generation` is bumped by
@@ -777,6 +704,19 @@ class X11Backend(GUIBackend):
             )
         return keycode
 
+    def _optional_keycode(self, key):
+        """`_keycode`, or None where the key has no keycode on this keyboard.
+
+        For a modifier the resolver can record-and-continue over rather than
+        fail on -- a candidate that needs a `Shift_L` this keyboard does not
+        bind is not fatal when another candidate needs no Shift. Mirrors
+        `_group_switch_keycode`'s None; see `_resolve_char`.
+        """
+        try:
+            return self._keycode(key)
+        except CapabilityUnsupported:
+            return None
+
     def press_key(self, key):
         """Press a key by name, remembering the keycode it went to."""
         self.require(Capability.KEY_EVENT)
@@ -1084,9 +1024,10 @@ class X11Backend(GUIBackend):
         Pinned for the duration of one public typing call by `_pin_group`,
         because reading it per character **doubled the cost of typing** --
         measured on FreeBSD 15.1, 220 characters: 50.6 ms with no read and
-        100.3 ms with one per character, since a single `XkbGetState` round
-        trip costs 186 us against the ~230 us a whole character otherwise
-        takes. An earlier version of this docstring asserted the read was
+        100.3 ms with one per character, since the group read is a server
+        round trip -- an `XkbGetState` when measured at 186 us, a core
+        `XQueryPointer` now -- against the ~230 us a whole character
+        otherwise takes. An earlier version of this docstring asserted the read was
         "far below" the cost of the XTEST events around it; that was wrong,
         and measuring it is what caught it. Once per call is both fast and
         correct: the group that matters is the one in force when the caller
@@ -1123,60 +1064,43 @@ class X11Backend(GUIBackend):
             self._pinned_group = None
 
     def _read_active_group(self):
-        """Ask the server which 0-based keyboard group is active; 0 if unasked.
+        """The active 0-based keyboard group, from the core pointer state.
 
         **This is the field a layout switch moves and `MappingNotify` does
         not mention**, which is what made the bug it closes silent: a group
-        switch emits `XkbStateNotify`, the keymap is unchanged, so a backend
-        that only refreshes on a mapping change goes on reading group 1's
-        levels while the server resolves in group 2. Measured on FreeBSD
-        15.1 / Xorg with `us,ru` configured and `grp:alt_shift_toggle`
-        engaged: the group read here goes 0 -> 1, and before this existed
-        `type_text("q")` put a Cyrillic **й** in a text field -- a silently
-        wrong character, which is the one thing the typing path promises not
-        to do.
+        switch leaves the keymap unchanged, so a backend that only refreshes
+        on a mapping change goes on reading group 1's levels while the server
+        resolves in group 2. Measured on GhostBSD 26.1 / Xorg with `us,ru,de`
+        and `grp:menu_toggle`: the group read here tracks 0 -> 1 -> 2, and
+        before this existed `type_text("q")` put a Cyrillic **й** in a text
+        field -- a silently wrong character, the one thing the typing path
+        promises not to do.
 
-        Read fresh on every resolution rather than cached: the whole point
-        is that it changes under us with no event this backend subscribes
-        to, and one round trip per character is far below the cost of the
-        XTEST events that follow it.
+        Read from `XQueryPointer`'s `mask`, whose bits 13-14 are the active
+        group (`XkbGroupForCoreState`), **not** from `XkbGetState`. The
+        distinction is the fix for a second, worse bug: `XkbGetState`
+        requires `XkbUseExtension`, which marks the connection XKB-aware, and
+        an XKB-aware connection stops receiving the core `MappingNotify`
+        that `_refresh_keymap` and `_level_counts` depend on to follow a
+        layout switch. Measured on the same box: once the extension was
+        initialized, `setxkbmap` delivered no core event at all and both the
+        keysym cache and the width cache silently froze. A core pointer query
+        reads the same group and leaves this connection core-only.
+        `XQueryPointer` and `XkbGetState` were checked to agree at groups 0,
+        1 and 2 before the switch was made.
 
-        **0 for every way the question can fail** -- no XKEYBOARD, no
-        python-xlib `rq`, a refused request -- because group 1 is what this
-        backend assumed unconditionally before, so that answer is the
-        previous behaviour rather than a new guess.
+        Read fresh on every resolution rather than cached (modulo
+        `_pin_group`): the whole point is that it changes under us with no
+        event this backend subscribes to, and one round trip is far below the
+        cost of the XTEST events that follow it. 0 for every way the question
+        can fail -- a server with no XKB groups answers 0 in these bits
+        anyway, which is the group-1-only behaviour this backend had before.
         """
-        if not self._has_xkb or self._xkb_state_unavailable:
-            return 0
-        if self._xkb_state is None:
-            built = _xkb_requests()
-            if built is None:
-                self._xkb_state_unavailable = True
-                return 0
-            use_extension, get_state = built
-            try:
-                info = self._display.query_extension("XKEYBOARD")
-                opcode = info.major_opcode
-                use_extension(
-                    display=self._display.display,
-                    opcode=opcode,
-                    wanted_major=1,
-                    wanted_minor=0,
-                )
-            except Exception:
-                self._xkb_state_unavailable = True
-                return 0
-            self._xkb_state = (opcode, get_state)
-        opcode, get_state = self._xkb_state
         try:
-            reply = get_state(
-                display=self._display.display,
-                opcode=opcode,
-                device_spec=_XKB_USE_CORE_KBD,
-            )
+            mask = self._display.screen().root.query_pointer().mask
         except Exception:
             return 0
-        return int(reply.group)
+        return (mask >> _GROUP_STATE_SHIFT) & _GROUP_STATE_MASK
 
     def _group_levels(self, group):
         """Core keymap index -> (Shift, Level3) for one keyboard group.
@@ -1264,10 +1188,22 @@ class X11Backend(GUIBackend):
         not: the level number is `2*level3 + shift`, and the active group owns
         it only if the group has that many levels. True where the width is
         unknown -- no libxkbcommon, or the names did not compile -- which
-        leaves the core map's own layout in force, correct wherever the active
-        group is four levels wide (every single-layout desktop, every
-        `us(intl)`-first pairing, measured). The cost is one cached keymap
-        compile per layout, not one per character; see `_level_counts`.
+        leaves the core map's own layout in force. That fallback is correct
+        wherever the active group is four levels wide (a `us(intl)` desktop,
+        any `us(intl)`-first pairing), because then index 4 and 5 really are
+        its own AltGr -- the common case for AltGr characters, whose primary
+        layout almost always has a third level. The limit, stated rather than
+        refused away: on a *two-level* active group with a *wider sibling*
+        (plain `us` beside `de`), index 4 and 5 can carry the sibling's AltGr,
+        and without a width this returns True and the resolver presses AltGr
+        for it -- so that narrow case can mistype without libxkbcommon. It is
+        not refused instead, because refusing an unknown AltGr would deny the
+        far more common four-level-primary multi-layout desktop its own AltGr
+        characters, which the flattened map cannot tell apart from the narrow
+        case; libxkbcommon is what distinguishes them, and is present on
+        essentially every modern X11 session. The cost when present is one
+        cached keymap compile per layout, not one per character; see
+        `_level_counts`.
         """
         counts = self._level_counts()
         if counts is None:
@@ -1403,23 +1339,16 @@ class X11Backend(GUIBackend):
                                 "configured layout. Make that layout active first"
                             )
                         continue
-                    modifiers = []
-                    if needs_shift:
-                        modifiers.append(self._keycode("Shift_L"))
-                    if needs_level3:
-                        group_switch = self._group_switch_keycode()
-                        if group_switch is None:
-                            # Addressable by index, unreachable on this
-                            # keyboard. Recorded rather than raised: another
-                            # candidate may carry the same character at a
-                            # level needing no modifier this server lacks.
-                            no_modifier = (
-                                f"{char!r} needs this keyboard's third shift "
-                                "level, and the server has no ISO_Level3_Shift "
-                                "or Mode_switch key to reach it"
-                            )
-                            continue
-                        modifiers.append(group_switch)
+                    modifiers, missing = self._press_modifiers(
+                        char, needs_shift, needs_level3
+                    )
+                    if modifiers is None:
+                        # A modifier key this keyboard does not bind.
+                        # Recorded rather than raised: another candidate may
+                        # carry the same character at a level needing it.
+                        if no_modifier is None:
+                            no_modifier = missing
+                        continue
                     return keycode, tuple(modifiers)
         if unreachable is None and no_modifier is None:
             # Every candidate came from python-xlib's cache and each read
@@ -1440,6 +1369,37 @@ class X11Backend(GUIBackend):
         raise CapabilityUnsupported(
             Capability.TEXT_ENTRY, self.name, no_modifier or unreachable
         )
+
+    def _press_modifiers(self, char, needs_shift, needs_level3):
+        """The keycodes to hold for a level, or (None, reason) if unreachable.
+
+        `(modifiers, None)` on success; `(None, message)` where the keyboard
+        binds no key for a modifier the level needs -- Shift for a shifted
+        level, ISO_Level3_Shift/Mode_switch for an AltGr one. The caller
+        records the message and tries the next candidate rather than raising,
+        because another position for the same character may need neither:
+        see `_resolve_char`. Split out so that loop stays within one
+        responsibility (and under the complexity limit).
+        """
+        modifiers = []
+        if needs_shift:
+            shift = self._optional_keycode("Shift_L")
+            if shift is None:
+                return None, (
+                    f"{char!r} needs Shift, and the server has no Shift_L "
+                    "key to reach it"
+                )
+            modifiers.append(shift)
+        if needs_level3:
+            group_switch = self._group_switch_keycode()
+            if group_switch is None:
+                return None, (
+                    f"{char!r} needs this keyboard's third shift level, and "
+                    "the server has no ISO_Level3_Shift or Mode_switch key "
+                    "to reach it"
+                )
+            modifiers.append(group_switch)
+        return modifiers, None
 
     def type_text(self, text, delay=0.0, allow_keymap_unsafe=True):
         """Type `text`, pausing `delay` seconds between characters.
@@ -1476,8 +1436,8 @@ class X11Backend(GUIBackend):
         # characters, and resolving the rest against the group that was
         # active when the call started would type the wrong ones silently --
         # the very defect the group read was added for. There the round trip
-        # is also irrelevant: 186 us against a sleep measured in
-        # milliseconds. So the fast path pins and the paced path re-reads.
+        # is also irrelevant: a sub-millisecond pointer query against a sleep
+        # measured in milliseconds. So the fast path pins, the paced re-reads.
         scope = contextlib.nullcontext() if delay else self._pin_group()
         with scope:
             self._type_resolved(text, delay)
