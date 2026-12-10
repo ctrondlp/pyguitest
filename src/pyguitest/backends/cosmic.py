@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import array
 import contextlib
+import math
 import mmap
 import os
 import re
@@ -137,6 +138,30 @@ _WOUT_MODE_CURRENT = 0x1
 
 _WOUT_VERSION = 4
 """The wl_output version this client binds (the highest, for name/description)."""
+
+# -- zxdg_output_manager_v1 / zxdg_output_v1 (xdg-output-unstable-v1) ------
+# The only unprivileged source of an output's *logical* size, which is what
+# `screens()` promises and what `wl_output` cannot express: wl_output.scale is
+# an integer by protocol, so a 150% output reports 2 and the mode divided by
+# it is wrong by the 1.333 ratio between them. xdg_output.logical_size is the
+# compositor's own answer in the space windows are laid out in, fractional
+# scales included, and needs no permission. Measured on cosmic-comp: at an
+# actual 150% on a 1280x800 mode, logical_size is 853x533 where
+# mode/wl_output.scale gives 640x400.
+
+_ZXDG_OM_GET_XDG_OUTPUT = 1
+
+_ZXDG_OUT_LOGICAL_POSITION = 0
+_ZXDG_OUT_LOGICAL_SIZE = 1
+
+_ZXDG_OUT_VERSION = 3
+"""The xdg_output version this client binds.
+
+v2 adds name/description and v3 deprecates `done` in favour of
+wl_output.done; neither matters here, since only logical_size is read and
+`_roundtrip` already waits for the whole burst. Bound at the highest so a
+compositor offering less is still served by `min(..., advertised)`.
+"""
 
 # -- ext-image-copy-capture-v1 / ext-image-capture-source-v1 ---------------
 # COSMIC's screen and window capture, verified live on Pop!_OS 24.04. The two
@@ -368,9 +393,19 @@ class _Toplevel:
 
 
 class _Output:
-    """One bound wl_output's properties: origin, size, scale and name."""
+    """One bound wl_output's properties: origin, size, scale and name.
 
-    __slots__ = ("x", "y", "width", "height", "scale", "name")
+    Two coordinate spaces meet here, and they only coincide at scale 1:
+    `x`/`y` come from `wl_output.geometry`, which positions outputs in the
+    compositor's *logical* global space -- the space toplevel geometry,
+    hit-testing and capture regions all live in -- while `width`/`height`
+    come from the current `wl_output.mode`, which is *physical* hardware
+    pixels. Any math that compares a region against this output's extent
+    must use `logical_width`/`logical_height`; the physical size is for
+    sizing buffers and crops.
+    """
+
+    __slots__ = ("x", "y", "width", "height", "scale", "name", "logical", "transform")
 
     def __init__(self) -> None:
         self.x = 0
@@ -379,6 +414,106 @@ class _Output:
         self.height = 0
         self.scale = 1
         self.name = ""
+        self.transform = 0
+        """`wl_output.geometry`'s transform: 0 normal, 1/2/3 the quarter and
+        half turns, 4-7 those flipped. The odd values exchange the axes, so
+        the mode and the logical size are not measured the same way round --
+        see `oriented_mode`."""
+        self.logical: tuple[int, int] | None = None
+        """`xdg_output.logical_size`, or None where that protocol is absent.
+
+        The compositor's own logical size, preferred over dividing the mode
+        by `wl_output.scale` because it is exact at a fractional scale where
+        that division cannot be. None rather than a guess: a compositor
+        without `zxdg_output_manager_v1` leaves this unanswerable, and the
+        integer division is then the best available answer rather than a
+        worse one than usual.
+        """
+
+    @property
+    def oriented_mode(self) -> tuple[int, int]:
+        """The mode's size in the orientation `logical_size` is measured in.
+
+        `wl_output.mode` reports the panel as the hardware scans it; a
+        transform is applied *after* that, and `xdg_output.logical_size`
+        is in the transformed space. On a quarter turn the two are on
+        different axes, so comparing them directly reads a 1920x1080 output
+        turned 90 degrees at 100% as scale 1.78 -- `1920 / 1080` -- and
+        every crop derived from it comes out that much too large, or
+        negative near the far edge. Swapped here once, so the scale and the
+        fallback division both ask the question the right way round.
+
+        `windows._quarter_turned` decides which transforms swap, and is the
+        same rule `displayconfig.logical_monitors` applies to Mutter's.
+        """
+        from .windows import _quarter_turned  # noqa: PLC0415 - avoids a cycle
+
+        if _quarter_turned(self.transform):
+            return self.height, self.width
+        return self.width, self.height
+
+    @property
+    def logical_width(self) -> int:
+        """The width in logical units, from xdg_output where it is offered.
+
+        **`xdg_output.logical_size` first, and it is the whole reason a
+        fractional scale works here now.** `wl_output.scale` is an integer
+        by protocol, so an output at an actual 150% reports **2** -- the
+        ceiling, not 1.5 -- and the mode divided by it answered 640x400
+        where the compositor's real logical space was 853x533, out by the
+        1.333 ratio between the two. The window list said so independently
+        in the same breath: a COSMIC Terminal window on that desktop
+        reported a geometry 852 units wide at x=1, which a 640-wide screen
+        cannot hold. `zxdg_output_manager_v1` publishes the logical size
+        directly, needs no permission, and is exact at any scale -- so it
+        is asked first, and every crop derived from this size is right at
+        150% as well as at 200%.
+
+        **The division is the fallback, not the answer**, for a compositor
+        that advertises no `zxdg_output_manager_v1`. Floored rather than
+        rounded, so every logical rectangle that passes a containment check
+        against this size scales to a physical crop the buffer can actually
+        serve. What floor drops is a sliver narrower than one logical unit
+        at the far edge -- an edge the buffer could not cover a whole
+        logical pixel of anyway. Deliberately not the `round()` that
+        `kscreen._logical` and `windows._logical` use: those answer "what
+        does the compositor lay windows out in", measured, and nothing crops
+        against them, where a size this one over-reports by a pixel would be
+        a crop running past the end of the buffer. The `max` guards a
+        nonsense scale from a broken compositor. On that path a fractional
+        scale is still described wrongly, for the protocol reason above.
+
+        At 200% the integer was exact either way, which is why the whole
+        scaled-capture path measured correct before this existed (live on
+        COSMIC, 1280x800 at scale 2: a 100x80 logical region crops to
+        200x160 with every sampled pixel matching the full buffer).
+        """
+        if self.logical is not None:
+            return self.logical[0]
+        return self.oriented_mode[0] // max(self.scale, 1)
+
+    @property
+    def logical_height(self) -> int:
+        """`logical_width`'s vertical twin, same source and same fallback."""
+        if self.logical is not None:
+            return self.logical[1]
+        return self.oriented_mode[1] // max(self.scale, 1)
+
+    @property
+    def effective_scale(self) -> float:
+        """The real scale factor, fractional where the output has one.
+
+        The ratio the mode and the logical size actually stand in, rather
+        than `wl_output.scale`'s integer: 1.5 for a 150% output that field
+        can only call 2. Falls back to the integer where xdg_output is
+        absent or either size is still unknown, so the invariant callers
+        rely on -- `logical_width * scale` recovers the physical width, up
+        to the pixel a floor dropped -- holds on both paths.
+        """
+        mode_width = self.oriented_mode[0]
+        if self.logical is not None and self.logical[0] > 0 and mode_width > 0:
+            return mode_width / self.logical[0]
+        return float(max(self.scale, 1))
 
 
 class _CosmicConnection:
@@ -397,6 +532,9 @@ class _CosmicConnection:
         self._toplevels: dict[int, _Toplevel] = {}
         self._cosmic_handle: dict[int, int] = {}
         self._outputs: dict[int, _Output] = {}
+        # zxdg_output_v1 id -> the wl_output id it describes, so a
+        # logical_size event reaches the right _Output.
+        self._xdg_outputs: dict[int, int] = {}
         self._registry = 0
         self._info = 0
         self._manager = 0
@@ -408,6 +546,13 @@ class _CosmicConnection:
         self._toplevel_capture_mgr = 0
         self._finished = False
         self._events: list[tuple[str, int]] = []
+        """Window changes queued for `window_events` consumers -- only while
+        `_subscribers` is nonzero. Every public read drives the dispatch loop,
+        so an ungated queue grew on every `_refresh()` round-trip for the life
+        of a session that never subscribed, and a later subscriber replayed
+        that whole stale backlog as if it had just happened."""
+        self._subscribers = 0
+        """How many `window_events`/`wait_for_window` consumers are active."""
         self._handshake()
 
     # -- wire primitives ---------------------------------------------------
@@ -526,6 +671,28 @@ class _CosmicConnection:
             )
             self._outputs[object_id] = _Output()
 
+    def _bind_xdg_outputs(self) -> None:
+        """Ask for each bound output's logical size, where the protocol exists.
+
+        Called after `_bind_outputs`, because `get_xdg_output` takes a
+        wl_output this client has already bound. A compositor advertising no
+        `zxdg_output_manager_v1` leaves `_Output.logical` at None and
+        `logical_width` falls back to dividing the mode -- which is what
+        every COSMIC release before this did, and is still correct at an
+        integer scale.
+        """
+        manager = self._bind("zxdg_output_manager_v1", _ZXDG_OUT_VERSION)
+        if not manager:
+            return
+        for output_id in list(self._outputs):
+            xdg_id = self._allocate("zxdg_output_v1")
+            self._send(
+                manager,
+                _ZXDG_OM_GET_XDG_OUTPUT,
+                [("n", xdg_id), ("o", output_id)],
+            )
+            self._xdg_outputs[xdg_id] = output_id
+
     def _handshake(self) -> None:
         self._registry = self._allocate("wl_registry")
         self._send(_DISPLAY, _GET_REGISTRY, [("n", self._registry)])
@@ -546,6 +713,7 @@ class _CosmicConnection:
             "ext_foreign_toplevel_image_capture_source_manager_v1", 1
         )
         self._bind_outputs()
+        self._bind_xdg_outputs()
 
         if not self._info or not self._manager or not self._list:
             raise OSError(
@@ -557,11 +725,12 @@ class _CosmicConnection:
                 "where geometry was added"
             )
         self._sync_toplevels()
-        # The initial listing's own `toplevel`/`title` events landed above as
-        # recorded events, but they describe windows that already existed when
-        # this connection opened -- not changes a window_events() subscriber
-        # should see. Discard them now that the listing is known complete.
-        self._events.clear()
+        # The initial listing's own `toplevel`/`title` events describe windows
+        # that already existed when this connection opened -- not changes a
+        # window_events() subscriber should see. No subscriber can exist yet,
+        # so `_record_event` has already dropped them; this used to be an
+        # explicit `_events.clear()` here, and the intent is now enforced for
+        # *every* unsubscribed round-trip, not just the handshake's.
 
     def _sync_toplevels(self) -> None:
         """Drain events and request COSMIC handles for any new toplevels.
@@ -643,6 +812,33 @@ class _CosmicConnection:
             self._handle(object_id, opcode, payload)
         return True
 
+    def _subscribe(self) -> None:
+        """Begin queueing window changes for one more consumer.
+
+        The first subscriber finds the queue empty -- cleared here and at the
+        last `_unsubscribe`, and never appended to in between -- so a
+        subscription only ever sees changes dispatched from its own start
+        onward: the fresh-stream contract sway and gnomeshell get from
+        opening their subscription at call time. Nested (`wait_for_window`
+        holds one around its inner `window_events`) the count just rises, and
+        changes collected under the outer subscription survive for the inner
+        consumer.
+        """
+        if self._subscribers == 0:
+            self._events.clear()
+        self._subscribers += 1
+
+    def _unsubscribe(self) -> None:
+        """One consumer is done; the last one out discards the leftovers.
+
+        A consumer that stops mid-backlog (a `wait_for_window` that matched
+        on the first of three queued changes) must not leave the rest behind
+        for an unrelated later subscription to replay.
+        """
+        self._subscribers = max(self._subscribers - 1, 0)
+        if self._subscribers == 0:
+            self._events.clear()
+
     # -- event dispatch ----------------------------------------------------
 
     def _handle(self, object_id: int, opcode: int, payload: bytes) -> None:
@@ -665,6 +861,9 @@ class _CosmicConnection:
             return
         if object_id in self._outputs:
             self._handle_output(object_id, opcode, payload)
+            return
+        if object_id in self._xdg_outputs:
+            self._handle_xdg_output(object_id, opcode, payload)
             return
         if object_id in self._cosmic_handle:
             self._handle_cosmic(object_id, opcode, payload)
@@ -697,11 +896,24 @@ class _CosmicConnection:
             f"(object {object_id}, code {code})"
         )
 
+    def _record_event(self, change: str, handle: int) -> None:
+        """Queue one window change -- but only for a live subscriber.
+
+        Every public read drives the dispatch loop, so recording
+        unconditionally meant each `_refresh()` round-trip grew `_events`
+        for the whole life of a session that never subscribed, and handed a
+        later subscriber the entire stale history as if it were news. With
+        nobody subscribed the change has already done its real work -- the
+        toplevel record is updated -- and the notification is dropped.
+        """
+        if self._subscribers:
+            self._events.append((change, handle))
+
     def _handle_list(self, opcode: int, payload: bytes) -> None:
         if opcode == _EFL_TOPLEVEL:
             handle = _Reader(payload).uint()
             self._toplevels[handle] = _Toplevel(self._outputs)
-            self._events.append(("new", handle))
+            self._record_event("new", handle)
         elif opcode == _EFL_FINISHED:
             self._finished = True
 
@@ -710,10 +922,10 @@ class _CosmicConnection:
         reader = _Reader(payload)
         if opcode == _EFH_CLOSED:
             toplevel.closed = True
-            self._events.append(("close", object_id))
+            self._record_event("close", object_id)
         elif opcode == _EFH_TITLE:
             toplevel.title = reader.string()
-            self._events.append(("title", object_id))
+            self._record_event("title", object_id)
         elif opcode == _EFH_APP_ID:
             toplevel.app_id = reader.string()
         elif opcode == _EFH_IDENTIFIER:
@@ -753,6 +965,14 @@ class _CosmicConnection:
         reader = _Reader(payload)
         if opcode == _WOUT_GEOMETRY:
             output.x, output.y = reader.int_(), reader.int_()
+            # The rest of wl_output.geometry, read rather than skipped so the
+            # transform at the end of it can be had: physical millimetres,
+            # subpixel order, make and model. The transform decides whether
+            # the mode and `xdg_output.logical_size` are even on the same
+            # axes -- see `_Output.oriented_mode`.
+            reader.int_(), reader.int_(), reader.int_()
+            reader.string(), reader.string()
+            output.transform = reader.int_()
         elif opcode == _WOUT_MODE:
             flags = reader.uint()
             width, height = reader.int_(), reader.int_()
@@ -762,6 +982,27 @@ class _CosmicConnection:
             output.scale = reader.int_()
         elif opcode == _WOUT_NAME:
             output.name = reader.string()
+
+    def _handle_xdg_output(self, object_id: int, opcode: int, payload: bytes) -> None:
+        """Record the compositor's own logical size for one output.
+
+        `logical_position` is read and discarded: `wl_output.geometry`
+        already supplies the origin this backend corrects toplevel
+        coordinates with, and the two agree -- taking it from here as well
+        would be a second source for a value nothing disputes. Only the
+        size is wanted, because only the size has no other honest source at
+        a fractional scale.
+        """
+        output = self._outputs.get(self._xdg_outputs[object_id])
+        if output is None:
+            return
+        reader = _Reader(payload)
+        if opcode == _ZXDG_OUT_LOGICAL_SIZE:
+            width, height = reader.int_(), reader.int_()
+            # A compositor still settling an output can send 0 before the
+            # real size; that would make every crop check fail closed.
+            if width > 0 and height > 0:
+                output.logical = (width, height)
 
     # -- capture -----------------------------------------------------------
 
@@ -964,14 +1205,39 @@ class CosmicBackend(_WindowBackend):
         self._conn.close()
 
     def screens(self) -> list[Screen]:
-        """Every output, in advertised order."""
+        """Every output, in advertised order, sized in logical units.
+
+        `Screen.width`/`height` promise the unit this backend's own
+        `geometry()` works in, and on COSMIC that is the compositor's
+        logical global space -- so the physical `wl_output.mode` size is
+        divided by the output's scale here, where it used to be reported
+        raw. At scale 1 the two are the same number, which is how the
+        mismatch survived every live validation; at scale 2 the raw mode
+        size described a screen twice as large as any window or region
+        coordinate could ever reach -- measured live, where right-aligning
+        a window by subtracting from `screens()[0].width` landed 640
+        logical units, a full screen width, past the output's real edge.
+        `scale` is the ratio the mode and the logical size actually stand
+        in, so the physical size stays recoverable as `width * scale`, up
+        to the pixel a floor dropped where the scale does not divide the
+        mode exactly.
+
+        **Fractional scales included**, which they were not before: the
+        logical size comes from `xdg_output.logical_size` where the
+        compositor offers `zxdg_output_manager_v1`, and `scale` is derived
+        from it rather than read from `wl_output.scale` -- an integer field
+        that reports 2 for a 150% output and made this answer 640x400 for
+        a logical space of 853x533. See `_Output.logical_width`. Without
+        that protocol both fall back to the integer, where a fractional
+        scale is still described wrongly.
+        """
         self.require(Capability.SCREEN_INFO)
         return [
             Screen(
                 index=index,
-                width=output.width,
-                height=output.height,
-                scale=output.scale,
+                width=output.logical_width,
+                height=output.logical_height,
+                scale=output.effective_scale,
                 name=output.name,
             )
             for index, output in enumerate(self._conn._outputs.values())
@@ -980,30 +1246,55 @@ class CosmicBackend(_WindowBackend):
     def window_events(self, timeout=None):
         """Yield WindowEvents as COSMIC pushes them.
 
+        A fresh subscription: only changes dispatched from this call onward
+        are delivered, never a backlog from before it -- the contract a
+        sway or gnomeshell subscription gives by opening its stream at call
+        time. (Generators run lazily, so "this call" means the first
+        `next()`; `wait_for_window` holds its own subscription around the
+        scan to close that gap.) A "new" or "title" whose window is already
+        closed by the time it is popped is skipped too: one `_refresh()`
+        can drain an open and a close in a single round-trip, and a caller
+        acting on the resurrected window would find nothing behind it. The
+        "close" itself still flows -- that event is *about* the closing.
+
         `timeout` bounds the whole subscription in seconds; the generator ends
         (rather than raising) once it expires. None waits indefinitely.
         """
         self.require(Capability.WINDOW_EVENTS)
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while True:
-            if self._conn._events:
-                change, handle = self._conn._events.pop(0)
-                toplevel = self._conn._toplevels.get(handle)
-                if toplevel is not None:
+        self._conn._subscribe()
+        try:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                if self._conn._events:
+                    change, handle = self._conn._events.pop(0)
+                    toplevel = self._conn._toplevels.get(handle)
+                    if toplevel is None:
+                        continue
+                    if change in ("new", "title") and toplevel.closed:
+                        continue
                     yield WindowEvent(
                         change=change, window=self._window(handle, toplevel)
                     )
-                continue
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return
-            if not self._conn._wait_for_event(remaining):
-                return
+                    continue
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return
+                if not self._conn._wait_for_event(remaining):
+                    return
+        finally:
+            self._conn._unsubscribe()
 
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` appears.
 
-        Checks existing windows first, so one already open is not missed.
+        Checks existing windows first, so one already open is not missed --
+        under a subscription established *before* that scan, so one that
+        appears during it is not missed either: the scan's own round-trip
+        drains the socket, and a "new" dispatched there lands after the
+        list the scan filters was effectively decided. Queued under this
+        outer subscription, it is waiting when the inner `window_events`
+        loop starts; subscribe-after-scan is the classic
+        appear-between-scan-and-subscribe race.
 
         The *last* match among those, not the first, because
         `Session.find_window` is `find_windows(...)[-1]` over this same
@@ -1014,13 +1305,25 @@ class CosmicBackend(_WindowBackend):
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
-        existing = [w for w in self.windows() if pattern.search(w.title)]
-        if existing:
-            return existing[-1]
-        for event in self.window_events(timeout=timeout):
-            if event.change in ("new", "title") and pattern.search(event.window.title):
-                return event.window
-        return None
+        self._conn._subscribe()
+        try:
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            if existing:
+                return existing[-1]
+            events = self.window_events(timeout=timeout)
+            try:
+                for event in events:
+                    if event.change in ("new", "title") and pattern.search(
+                        event.window.title
+                    ):
+                        return event.window
+                return None
+            finally:
+                # Deterministically run the generator's own unsubscribe
+                # rather than leaving it to garbage collection.
+                events.close()
+        finally:
+            self._conn._unsubscribe()
 
     def _refresh(self) -> None:
         self._conn._sync_toplevels()
@@ -1235,20 +1538,34 @@ class CosmicBackend(_WindowBackend):
         here against a neighbour that has content rather than a screen edge
         that does not. It is bounded to that one pixel, and is the same
         tradeoff the single-output edge case already makes.
+
+        All of this runs in *logical* units: the region and each output's
+        origin already are, and the output's extent is its logical size, not
+        the physical mode. Comparing against the physical size looked right
+        at scale 1 (every live validation ran there until this round) but at
+        scale 2 accepted regions a full logical screen width past the
+        output's real edge -- measured on a 1280x800 panel at 200%, where
+        the logical edge is 640 and a region out to 1280 was taken -- and a
+        seam-straddling region "fit" the left output alone, cropping the
+        wrong pixels under a success exit.
         """
         x, y, width, height = region
         for output_id, output in self._conn._outputs.items():
             if (
                 output.x <= x
                 and output.y <= y
-                and x + width <= output.x + output.width
-                and y + height <= output.y + output.height
+                and x + width <= output.x + output.logical_width
+                and y + height <= output.y + output.logical_height
             ):
                 return output_id, region
         for output_id, output in self._conn._outputs.items():
             relative = (x - output.x, y - output.y, width, height)
             try:
-                fitted = fit_region(relative, (output.width, output.height), "output")
+                fitted = fit_region(
+                    relative,
+                    (output.logical_width, output.logical_height),
+                    "output",
+                )
             except ValueError:
                 continue
             return output_id, (
@@ -1263,12 +1580,19 @@ class CosmicBackend(_WindowBackend):
         """Screenshot the desktop, one window, or one rectangle.
 
         A region is captured from whichever bound output actually contains
-        it, cropped out of that output's own buffer in memory. A whole-screen
-        capture (no `window`, no `region`) is the first bound output only --
-        on a multi-output desktop that is one monitor, not the whole desktop;
-        compositing every output into one image is not implemented. A window
-        is captured through its own toplevel source, which this connection
-        holds for exactly the Window handles it hands out.
+        it, cropped out of that output's own buffer in memory. The region is
+        *logical* coordinates -- the space `geometry()` and `window_at`
+        answer in -- while the buffer is physical pixels, so on a scaled
+        output the image comes back physically larger than the rectangle
+        asked for: a 100x80 region on a scale-2 output is a 200x160 image.
+        That is the honest answer -- every pixel the buffer holds for that
+        rectangle, not a lossy resample down to the logical size. A
+        whole-screen capture (no `window`, no `region`) is the first bound
+        output only -- on a multi-output desktop that is one monitor, not
+        the whole desktop; compositing every output into one image is not
+        implemented. A window is captured through its own toplevel source,
+        which this connection holds for exactly the Window handles it hands
+        out.
         """
         self.require(
             Capability.WINDOW_CAPTURE
@@ -1292,10 +1616,13 @@ class CosmicBackend(_WindowBackend):
                     # but lets a ValueError propagate).
                     x, y, w, h = region
                     outs = self._conn._outputs.values()
+                    # The desktop envelope, in the logical units the region
+                    # and the origins are in -- the physical mode size would
+                    # overstate a scaled output's extent.
                     left = min(o.x for o in outs)
                     top = min(o.y for o in outs)
-                    right = max(o.x + o.width for o in outs)
-                    bottom = max(o.y + o.height for o in outs)
+                    right = max(o.x + o.logical_width for o in outs)
+                    bottom = max(o.y + o.logical_height for o in outs)
                     if left <= x and top <= y and x + w <= right and y + h <= bottom:
                         # On-screen but straddling the seam between outputs
                         # (or in a non-uniform layout's dead zone): a valid
@@ -1325,10 +1652,61 @@ class CosmicBackend(_WindowBackend):
             source = self._conn._create_output_source(output_id)
             width, height, raw = self._conn._capture_frame(source)
             if region is not None:
+                # The region is logical, the buffer physical: scale both the
+                # offsets and the extent onto the buffer's grid, or a scaled
+                # output yields the wrong pixels at the wrong size. The image
+                # keeps the physical dimensions -- see the docstring above.
+                #
+                # `effective_scale`, NOT `wl_output.scale`. The containment
+                # check above now runs in true logical units, taken from
+                # `xdg_output.logical_size`, so cropping by the integer field
+                # mixes two scales: at an actual 150% on a 1280x800 mode a
+                # 100x80 region at (10, 10) passed the check and was then cut
+                # as 200x160 at (20, 20) where the right answer is ~151x121 at
+                # (15, 15), and a region reaching the logical right edge
+                # scaled to 1706 against a 1280 buffer and raised out of
+                # `_crop_bgra` instead. At an integer scale the two are the
+                # same number, which is why 200% measured correct either way.
+                #
+                # Covered outward and clamped, matching `capture._scale_region`
+                # so the two crop paths answer alike: the origin floors and the
+                # far edge ceils, so no pixel the caller named is shaved off,
+                # and the far edge cannot run past the buffer a rounding step
+                # pushed it over.
                 x, y, rw, rh = region
                 output = self._conn._outputs[output_id]
-                raw = _crop_bgra(raw, width, height, x - output.x, y - output.y, rw, rh)
-                width, height = rw, rh
+                if output.transform:
+                    # The scale is right for a turned output (see
+                    # `oriented_mode`) but a scale is not enough to place the
+                    # rectangle: the buffer is in hardware orientation, so a
+                    # logical origin maps into it through a *rotation*, and
+                    # scaling alone names a plausible rectangle in the wrong
+                    # part of the image. Refused by name rather than cropped,
+                    # which is the whole policy this backend's region path
+                    # was rewritten around.
+                    raise CaptureRegionUnsupported(
+                        f"output {output.name!r} is transformed "
+                        f"(wl_output transform {output.transform}), and this "
+                        "backend maps a logical region onto the capture "
+                        "buffer by scale alone -- which cannot place a "
+                        "rectangle under any transform but the identity. "
+                        "Every non-zero value needs one, not only the quarter "
+                        "turns: 180 and the flips leave the dimensions alone "
+                        "and still move where a logical point lands in the "
+                        "buffer, so a scale-only crop returns a plausible "
+                        "rectangle from the wrong part of the image. Capture "
+                        "the whole output and crop it yourself, or set the "
+                        "output upright"
+                    )
+                scale = output.effective_scale
+                left = math.floor((x - output.x) * scale)
+                top = math.floor((y - output.y) * scale)
+                right = min(math.ceil((x - output.x + rw) * scale), width)
+                bottom = min(math.ceil((y - output.y + rh) * scale), height)
+                raw = _crop_bgra(
+                    raw, width, height, left, top, right - left, bottom - top
+                )
+                width, height = right - left, bottom - top
         if path is None:
             descriptor, path = tempfile.mkstemp(suffix=".png")
             os.close(descriptor)

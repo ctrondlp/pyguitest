@@ -138,10 +138,6 @@ class TestPromotedAndToolkitSplitNames(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestAnAsymmetricRoleExplainsItself(unittest.TestCase):
     """A role that resolves on one platform but not its peers says so.
 
@@ -213,3 +209,7 @@ class TestAnAsymmetricRoleExplainsItself(unittest.TestCase):
                     f"but not {'Windows' if in_ax else 'macOS'}, and carries no "
                     "docstring saying so",
                 )
+
+
+if __name__ == "__main__":
+    unittest.main()

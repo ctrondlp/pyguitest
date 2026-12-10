@@ -740,11 +740,14 @@ class Element:
     def role(self):
         """The element's accessible role, such as 'push button'.
 
-        Reported as `entry` rather than the raw `text` on an at-spi2 that
-        has no role of its own for a single-line field (2.56, Debian 13,
-        confirmed live) -- see `_is_entry_reported_as_text` for why an
-        EDITABLE-and-not-MULTI_LINE state check, not a plain alias, is what
-        tells the two apart there.
+        Reported as `entry` rather than the raw `text` where at-spi2 has no
+        role of its own for a single-line field -- which is every version
+        measured on this fleet, 2.56 (Debian 13) through 2.62.2 (Fedora 45),
+        so this is the *only* thing that answers `entry` anywhere rather
+        than a bridge between two versions. See
+        `_is_entry_reported_as_text` for why an EDITABLE-and-not-MULTI_LINE
+        state check, not a plain alias, is what tells the two apart, and for
+        the version claim that was withdrawn.
 
         Otherwise normalized through `canonical_role`, so a push button
         reads back as `Role.PUSH_BUTTON` on every at-spi2 version, not
@@ -1511,14 +1514,39 @@ class Element:
     def choose(self, option):
         """Pick `option` from this dropdown by its visible text.
 
-        An editable combo box publishes its entry as a `text` child, and that
-        is the only reliable selection path for it: Qt's popup items expose no
-        `click` action and the box implements neither the Selection nor the
-        Value interface, so dogtail's `combovalue` -- which finds the item and
-        clicks it -- has nothing to click. Writing the entry's text is what a
-        person would do, and it lands the same way. Non-editable boxes have no
-        `text` child and fall back to `combovalue`, which works where the
-        toolkit publishes menu items with a `click` action (GTK).
+        An editable combo box publishes its entry as a child, and it is
+        found with the same matcher every other search in this module uses
+        -- the one carrying `_is_entry_reported_as_text` -- rather than a
+        raw `roleName` compare. The two disagree by construction: that shim
+        is what makes an editable single-line field answer `entry` from
+        `Element.role`, so a node this package itself calls an entry was
+        being matched against `Role.TEXT`, and `choose` was the one place
+        in the module comparing the raw spelling instead of asking the
+        matcher. Measured on at-spi2-core 2.62.2 (Fedora 45), the raw role
+        is `text` (ATSPI_ROLE_TEXT, 61) for Qt 6.12, GTK 3.24 and GTK 4.24
+        alike, and nothing on that desktop publishes raw `entry` at all.
+
+        **So this is not a no-op on the desktops measured; it narrows.** On
+        every one of them the match now runs through the shim's own test --
+        raw `text` *plus* the EDITABLE state and *not* MULTI_LINE -- where
+        the old compare accepted any `text`-roled child whatever its states.
+        That is deliberate and is the point of asking the matcher: the
+        narrowed set is exactly the set `Element.role` calls an entry, so
+        `choose` and `role` can no longer disagree about what the entry
+        child is. The cost is the other direction: a `text` child that does
+        not publish EDITABLE is no longer written to, and falls through to
+        the `combovalue` path below. A real QLineEdit and a real GtkEntry
+        both publish it, so no measured toolkit loses the path -- but a
+        toolkit that omits the state would, and would get `combovalue`'s
+        failure rather than this one. The entry is the only reliable
+        selection path for such a box:
+        Qt's popup items expose no `click` action and the box implements
+        neither the Selection nor the Value interface, so dogtail's
+        `combovalue` -- which finds the item and clicks it -- has nothing to
+        click. Writing the entry's text is what a person would do, and it
+        lands the same way. Non-editable boxes have no entry child and fall
+        back to `combovalue`, which works where the toolkit publishes menu
+        items with a `click` action (GTK).
 
         An option that is not there raises `ElementNotFound`, which is what
         the uia and macos backends already raise for it -- before, dogtail's
@@ -1531,8 +1559,20 @@ class Element:
         """
 
         def _pick():
+            # The matcher, not a raw `roleName == "text"` compare -- see the
+            # docstring for why those two disagree by construction, and for
+            # the narrowing this also brings. Where the matcher declines,
+            # the fall-through is the combovalue path below, which on Qt has
+            # nothing to click: driven into that path on a real editable Qt
+            # combo, it leaks dogtail's own `ActionNotSupported` -- not even
+            # a `PyGUITestError` -- because Qt publishes its list-item
+            # children with the popup shut, so `options()` finds the option
+            # and the "not there" branch is never reached. (No desktop
+            # measured publishes a raw `entry` role, so that path was
+            # reached by injection rather than found in the field.)
+            is_entry = _build_predicate(Role.ENTRY, None, None, None, None, None)
             for child in self.node.children:
-                if child.roleName == Role.TEXT:
+                if is_entry(child):
                     child.text = option
                     return True
             return False
@@ -1693,17 +1733,33 @@ def _is_entry_reported_as_text(node, wanted, role_name=None):
     Unlike the push-button/button case in roles.py's `_ALIASES`, this is not
     a renamed role with a stable integer underneath: at-spi2 2.56 (Debian 13,
     confirmed live) simply has no role for a single-line editable field --
-    QLineEdit and QTextEdit both report `ATSPI_ROLE_TEXT`, where 2.61.1
-    (Fedora 45) assigns QLineEdit its own `ATSPI_ROLE_ENTRY`. A context-free
-    alias would be wrong here: it would make every `role="text"` search also
-    match single-line fields, and vice versa. The one state at-spi2 keeps
-    accurate regardless -- confirmed live on the same 2.56 desktop -- is
-    MULTI_LINE, present on a QTextEdit and absent on a QLineEdit, which is
-    exactly the distinction `entry` vs `text` is meant to carry. So this
-    accepts a `text`-roled node for an `entry` search only when it lacks
-    MULTI_LINE, and never does the reverse: a `text` search is left matching
-    every editable field on this at-spi2 version, which is at least no
-    narrower than what the desktop can actually tell apart.
+    QLineEdit and QTextEdit both report `ATSPI_ROLE_TEXT`.
+
+    **The claim that 2.61.1 (Fedora 45) assigns QLineEdit its own
+    `ATSPI_ROLE_ENTRY` is withdrawn, pending measurement.** It is what this
+    docstring said, and it is what justified the shim as a version bridge.
+    Re-measured on at-spi2-core 2.62.2: the raw role is `text` (61) for Qt
+    6.12, GTK 3.24 and GTK 4.24 alike, and *nothing* on that desktop
+    publishes raw `entry` -- the `entry` that was taken for at-spi2's came
+    from this shim's own read-back through `Element.role`. Whether 2.61.1
+    specifically ever emitted it has not been re-checked (2.61.1 and 2.62.2
+    are different releases, so a regression between them is not impossible),
+    so treat the version story as unverified rather than as established in
+    either direction. What is measured is that no desktop on this fleet
+    reports raw `entry`, which makes the shim load-bearing on all of them
+    and makes it the only thing that answers `entry` anywhere.
+
+    The shim stands regardless, for a reason that needs no version drift: a
+    context-free alias would be wrong here: it would make every
+    `role="text"` search also match single-line fields, and vice versa.
+
+    The one state at-spi2 keeps accurate regardless -- confirmed live on the
+    same 2.56 desktop -- is MULTI_LINE, present on a QTextEdit and absent on
+    a QLineEdit, which is exactly the distinction `entry` vs `text` is meant
+    to carry. So this accepts a `text`-roled node for an `entry` search only
+    when it lacks MULTI_LINE, and never does the reverse: a `text` search is
+    left matching every editable field on this at-spi2 version, which is at
+    least no narrower than what the desktop can actually tell apart.
     """
     raw = node.roleName if role_name is None else role_name
     if Role.ENTRY not in wanted or raw != Role.TEXT:
@@ -1760,10 +1816,21 @@ def _build_predicate(role, name, enabled, visible, description, predicate):
     return matches
 
 
-def _atspi_role_ids(role):
+def _atspi_role_ids(role, partial=False):
     """Map requested role name(s) to `Atspi.Role` values for a Collection query.
 
-    Returns None if any cannot be mapped, so the caller falls back to the walk.
+    Returns None if any cannot be mapped, so the caller falls back to the
+    walk. That all-or-nothing default is deliberate, not caution: the walk
+    compares role-name *strings*, so it can match a role this typelib has no
+    enum member for (roles.py passes unknown roles through on purpose), and
+    a rule built from a partial mapping would silently lose that role's
+    matches with no fallback left to find them. `partial=True` flips the
+    tradeoff for a caller with no walk behind it -- `_open_overlay_at`,
+    where one unmappable role answering None would read as "no overlay" and
+    disable popup detection wholesale rather than just for that role: the
+    unmappable ones are skipped, the ids that do map are returned, and None
+    only when none map at all. A single-role request behaves identically
+    either way.
     Matching by the role's integer enum, not its string, is also more robust
     than the walk's string compare: at-spi2 renamed PUSH_BUTTON's *name* to
     "button" without changing the integer, so an enum query matches both
@@ -1784,16 +1851,20 @@ def _atspi_role_ids(role):
         canonical = canonical_role(raw)
         member = getattr(Atspi.Role, canonical.upper().replace(" ", "_"), None)
         if member is None:
-            return None
+            if not partial:
+                return None
+            continue
         ids.append(member)
         if canonical == Role.ENTRY:
             text = getattr(Atspi.Role, "TEXT", None)
             if text is not None:
                 ids.append(text)
-    return ids
+    return ids or None
 
 
-def _collection_candidates(node, role, call_timeout, propagate_timeout=False):
+def _collection_candidates(
+    node, role, call_timeout, propagate_timeout=False, partial_roles=False
+):
     """Role-matched descendants of `node` via the AT-SPI Collection interface.
 
     Returns the candidate nodes, or None to signal "not available here, use
@@ -1820,6 +1891,12 @@ def _collection_candidates(node, role, call_timeout, propagate_timeout=False):
     passes True so a wedge propagates rather than being read as "no overlay",
     the invariant the rest of this module keeps that a timeout never makes a
     wedged application look healthy.
+
+    `partial_roles` is handed straight to `_atspi_role_ids` and splits along
+    the same caller line: the walk-backed caller keeps the all-or-nothing
+    mapping (the walk still finds what a partial rule would lose), while
+    `_open_overlay_at` asks for whatever ids do map, one unmappable role
+    being cheaper there than no overlay query at all.
     """
     if role is None:
         # No role filter: a Collection rule needs roles, and a name-only or
@@ -1839,7 +1916,7 @@ def _collection_candidates(node, role, call_timeout, propagate_timeout=False):
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
 
-        ids = _atspi_role_ids(role)
+        ids = _atspi_role_ids(role, partial=partial_roles)
         if not ids:
             return None
         rule = Atspi.MatchRule.new(
@@ -3196,12 +3273,18 @@ class AtspiBackend(GUIBackend):
             return _UNRESOLVED
 
     def _app_pid(self, app):
-        """The process id of one AT-SPI application, or None if it will not say.
+        """The process id of one AT-SPI application.
+
+        None where it will not say -- except a read that *times out*, which
+        is re-raised; see below.
 
         Read the way `windows()` and `Element.pid` read it -- bounded, since
         nothing read off the bus goes unbounded in this module -- so an
-        application that cannot answer is simply not the one scoped for,
-        rather than an error. The bound is belt and braces here rather than
+        application that honestly cannot answer is simply not the one scoped
+        for, rather than an error. One that will not answer at all is an
+        error, which is the distinction the re-raise draws.
+
+        The bound is belt and braces here rather than
         the thing that keeps a scan moving: libatspi answers
         `get_process_id` by asking the *bus daemon*
         (`GetConnectionUnixProcessID` for the application's unique name) and
@@ -3211,6 +3294,13 @@ class AtspiBackend(GUIBackend):
         """
         try:
             return int(_run_bounded(self._call_timeout, app.get_process_id))
+        except BackendCallTimeout:
+            # Re-raised, the way `_frame_pid` and `Element.pid` already do.
+            # Folded into None instead, a wedged application was exactly the
+            # one a scoped `element_at` then silently skipped as "not the pid
+            # asked for", answering None as if nothing were at the point --
+            # and a timeout never makes a wedged application look healthy.
+            raise
         except Exception:  # noqa: BLE001 - an app that will not answer is not it
             return None
 
@@ -3368,7 +3458,11 @@ class AtspiBackend(GUIBackend):
         during that query must raise, not read as "no overlay" and let
         `element_at` answer the widget behind the popup -- `_hits_in`'s own
         `BackendCallTimeout` re-raise then carries it out, as for every
-        other bounded call here.
+        other bounded call here. `partial_roles=True` guards the same
+        answer from the other side: with no walk to fall back to, one
+        overlay role this typelib cannot map must cost only that role --
+        bailing to None for it would read as "no overlay" and switch popup
+        detection off wholesale.
 
         Only a *shown* match counts -- an unopened menu reports the same
         role with no SHOWING state and a zero-size rectangle, which
@@ -3378,7 +3472,11 @@ class AtspiBackend(GUIBackend):
         `element_at` uses everywhere else.
         """
         candidates = _collection_candidates(
-            frame, list(_OVERLAY_ROLES), self._call_timeout, propagate_timeout=True
+            frame,
+            list(_OVERLAY_ROLES),
+            self._call_timeout,
+            propagate_timeout=True,
+            partial_roles=True,
         )
         if not candidates:
             return None

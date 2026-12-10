@@ -36,8 +36,23 @@ class ComFailure(Exception):
 
     Deliberately not `comtypes.COMError`: constructing one needs the COM error
     machinery, and what the backend does with it does not depend on which
-    exception class it is -- every refusal from a provider is treated the same.
+    exception class it is. The one thing it *does* depend on is the signed
+    `hresult` a real `COMError` carries -- `ComElementGone` below models the
+    single value the backend reads; a bare `ComFailure` has none, which is
+    every other refusal.
     """
+
+
+class ComElementGone(ComFailure):
+    """`UIA_E_ELEMENTNOTAVAILABLE`, the one refusal whose identity matters.
+
+    Shaped like `comtypes.COMError` exactly as far as the backend reads it:
+    the signed `hresult` attribute. It means the element the call was about no
+    longer exists -- an answer, not a wedge -- which is why `_find` treats it
+    differently from every other failure.
+    """
+
+    hresult = uia.UIA_E_ELEMENTNOTAVAILABLE
 
 
 class _Interface:
@@ -677,6 +692,11 @@ class TestTheTranscribedIds(unittest.TestCase):
             (0, 1, 2),
         )
 
+    def test_the_element_gone_hresult_is_the_documented_one(self):
+        # 0x80040201 as the signed 32-bit value comtypes carries on a COMError.
+        self.assertEqual(uia.UIA_E_ELEMENTNOTAVAILABLE, -2147220991)
+        self.assertEqual(uia.UIA_E_ELEMENTNOTAVAILABLE & 0xFFFFFFFF, 0x80040201)
+
     def test_every_pattern_names_an_interface_the_client_module_has(self):
         client = FakeClient()
         for key, (_pattern_id, interface_name) in uia._PATTERN_INTERFACES.items():
@@ -740,6 +760,17 @@ class TestTheCapabilitySet(UiaTestCase):
         self.backend.close()
         with self.assertRaises(CapabilityUnsupported) as caught:
             self.backend.find_elements(role="push button")
+        self.assertIn("closed", str(caught.exception))
+        self.assertEqual(caught.exception.backend, "uia")
+
+    def test_a_hit_test_after_close_refuses_rather_than_answering_none(self):
+        # close() documents that every search *and hit test* goes back through
+        # the automation object and refuses through `_uia`, naming what
+        # happened. Swallowing that typed refusal into None said "nothing is
+        # at that point" about a backend that was not asked at all.
+        self.backend.close()
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            self.backend.element_at(10, 10)
         self.assertIn("closed", str(caught.exception))
         self.assertEqual(caught.exception.backend, "uia")
 
@@ -975,6 +1006,36 @@ class TestFindingElements(UiaTestCase):
             self.backend.find_elements(role="push button")
         self.assertIn("could not search", str(caught.exception))
 
+    def test_a_search_in_a_container_that_closed_is_empty_not_refused(self):
+        # UIA_E_ELEMENTNOTAVAILABLE from FindAll means the `within=` container
+        # itself is gone -- its window closed -- and a dead container contains
+        # nothing, which is an answer rather than a backend that cannot
+        # search. Reported as CapabilityUnsupported it *would* make "is it
+        # gone yet?" raise at exactly the moment it was waiting for.
+        #
+        # Latent rather than observed: measured on Windows 10 19045 a dead
+        # container answers S_OK with an empty or NULL array instead, across
+        # five dialog/window/frame combinations, so the HRESULT is what UIA
+        # documents rather than what that build produces. Hence the injected
+        # fault here -- which is the only way to reach the branch at all.
+        scope = self.node(name="Dialog")
+        scope.find_failure = ComElementGone("0x80040201: UIA_E_ELEMENTNOTAVAILABLE")
+        found = self.backend.find_elements(name="Save", within=self.element(scope))
+        self.assertEqual(found, [])
+
+    def test_a_wait_until_gone_shaped_poll_completes_when_the_dialog_closes(self):
+        # The flow Session._poll_until runs unguarded: poll a search scoped to
+        # the dialog until it answers empty. The dialog closing between polls
+        # is the event being waited for, so the poll after it has to answer
+        # "nothing there" rather than raise.
+        dialog = self.node(name="Dialog")
+        self.add(dialog, name="Save")
+        scope = self.element(dialog)
+        before = self.backend.find_elements(name="Save", within=scope)
+        self.assertEqual([found.name for found in before], ["Save"])
+        dialog.find_failure = ComElementGone("0x80040201: UIA_E_ELEMENTNOTAVAILABLE")
+        self.assertEqual(self.backend.find_elements(name="Save", within=scope), [])
+
     def test_an_element_that_vanishes_mid_walk_is_skipped(self):
         first, second = self.node(name="One"), self.node(name="Two")
         self.automation.root.FindAll = lambda _scope, _condition: FakeArray(
@@ -1019,6 +1080,21 @@ class TestElementState(UiaTestCase):
         node = FakeElement(self.automation, CurrentControlType=50000)
         node.getters["CurrentName"] = lambda: "Save"
         self.assertEqual(self.element(node).name, "Save")
+
+    def test_a_current_member_bound_as_a_method_that_refuses_is_the_default(self):
+        # The third shape a comtypes build can take: the Current* member bound
+        # as a bound METHOD, so `getattr` succeeds without calling COM and the
+        # trailing call is the cross-process one. A stale element refuses
+        # *that* call, and it raised raw out of `Element.alive` and a search's
+        # predicate -- exactly the instability `_current`'s hedge documents --
+        # where the get_ spelling's call was already guarded.
+        def stale():
+            raise ComFailure("0x80040201: this element's provider has gone")
+
+        node = FakeElement(self.automation, CurrentControlType=stale, CurrentName=stale)
+        element = self.element(node)
+        self.assertEqual(element.name, "")
+        self.assertFalse(element.alive)
 
     def test_the_role_is_translated_from_the_control_type(self):
         self.assertEqual(

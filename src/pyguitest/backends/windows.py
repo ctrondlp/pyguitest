@@ -13,6 +13,7 @@ kdotool is the exception: KWin has no simple socket protocol, and driving its
 scripting API over D-Bus is real work that kdotool already does.
 """
 
+import contextlib
 import re
 import subprocess
 import time
@@ -36,6 +37,48 @@ __all__ = [
 WindowEvent = namedtuple("WindowEvent", "change window")
 """A window lifecycle event. `change` is the compositor's own verb --
 "new", "close", "focus", "title" -- and `window` is the affected Window."""
+
+
+def _logical(size, scale):
+    """`size` in logical units: a physical pixel count over the scale.
+
+    The conversion `base.Screen` needs from a compositor that reports a
+    panel's pixel count while answering every coordinate in its own scaled
+    layout space -- Hyprland here, `kscreen` on KWin.
+
+    A scale of zero, None, or anything that is not a number is a
+    compositor saying nothing rather than a 1:1 output, so the size is
+    passed through instead of being divided by a guess. `kscreen._logical`
+    is the same function, non-numeric case included: the two are read side
+    by side and a reader should not have to check which of them is the
+    forgiving one.
+    """
+    try:
+        factor = float(scale)
+    except (TypeError, ValueError):
+        return int(size)
+    if factor <= 0:
+        return int(size)
+    return round(size / factor)
+
+
+def _quarter_turned(transform):
+    """Whether a Hyprland `transform` exchanges an output's axes.
+
+    Hyprland numbers them the way Wayland does -- 0 normal, 1/2/3 the
+    turns, 4-7 the same four flipped -- so the odd values are the quarter
+    turns and the only ones that swap, which is the split
+    `displayconfig.logical_monitors` applies to Mutter's transforms too.
+    Anything that is not an integer is a compositor saying nothing rather
+    than a turn, and leaves the axes alone: inventing a rotation would be
+    worse than reporting the mode.
+    """
+    return (
+        isinstance(transform, int)
+        and not isinstance(transform, bool)
+        and (transform % 2 == 1)
+    )
+
 
 _COMMON = {
     Capability.WINDOW_LIST,
@@ -188,23 +231,42 @@ class SwayBackend(_WindowBackend):
         `close_window` on a vanished window looked like a close, which is
         the one outcome a caller cannot afford to misread.
 
-        Only the socket transport needs this. The CLI transport runs
-        `swaymsg`, which exits non-zero on a refusal, and `SwayCLI._run`
-        already raises for that -- so its reply is text, not a list, and is
-        left alone here.
+        The CLI transport reports the same refusals a different way: it
+        runs `swaymsg`, which exits non-zero and prints the complaint, and
+        `SwayCLI._run` raises that as a plain `OSError` -- so its reply is
+        text rather than a list, and the refusal arrives as an exception
+        instead. Both paths are classified here, through the same
+        `_error_for`: a close on a vanished window was `WindowNotFound` on
+        the socket and an untyped `OSError` on the fallback, which is a
+        difference no caller should have to know about.
         """
-        reply = self.transport.run_command(f"[con_id={self._handle(window)}] {command}")
+        try:
+            reply = self.transport.run_command(
+                f"[con_id={self._handle(window)}] {command}"
+            )
+        except OSError as exc:
+            raise self._error_for(window, command, str(exc), ran=False) from exc
         refusal = self._refusal(reply)
         if refusal is not None:
-            # A stale handle is the common case and the one every other
-            # lookup in this module spells WindowNotFound; anything else is
-            # the compositor refusing a command it understood.
-            if "no matching node" in refusal.lower():
-                raise WindowNotFound(
-                    f"no window with id {self._handle(window)!r} to {command}"
-                )
-            raise PyGUITestError(f"sway refused {command!r}: {refusal}")
+            raise self._error_for(window, command, refusal, ran=True)
         return reply
+
+    def _error_for(self, window, command, detail, ran):
+        """The typed error for a command sway would not carry out.
+
+        A stale handle is the common case and the one every other lookup in
+        this module spells `WindowNotFound`; anything else is a refusal of a
+        command sway understood, or -- `ran=False` -- a transport that never
+        got the command to sway at all, which must not be reported as the
+        compositor's answer.
+        """
+        if "no matching node" in detail.lower():
+            return WindowNotFound(
+                f"no window with id {self._handle(window)!r} to {command}"
+            )
+        if ran:
+            return PyGUITestError(f"sway refused {command!r}: {detail}")
+        return PyGUITestError(f"sway could not run {command!r}: {detail}")
 
     @staticmethod
     def _refusal(reply):
@@ -271,13 +333,28 @@ class SwayBackend(_WindowBackend):
     def _subscription_transport(self):
         """A transport dedicated to this one subscription.
 
-        The socket transport supports either request/reply or an event
-        stream at a time, not both -- once subscribe() puts it in streaming
-        mode, the next windows() or geometry() call on the *same* connection
-        reads an event frame as its own reply. A CLI transport already
+        The socket transport carries both directions on one connection, so
+        a subscription's event frames arrive interleaved with replies: a
+        `windows()` or `geometry()` call made on the connection that is
+        streaming reads whatever frame is next. A CLI transport already
         spawns its own `swaymsg -t subscribe` process per call, so only the
-        socket needs a second connection; opening one fails safely back to
-        sharing the original rather than breaking the subscription outright.
+        socket needs a second connection; opening one fails back to sharing
+        the original rather than breaking the subscription outright.
+
+        **Sharing is safe, not merely survivable**, which is why there is a
+        fallback at all: `ipc.SwaySocket.request` matches the frame type
+        instead of trusting whatever arrives, and keeps any event it reads
+        on the way for the subscription to yield -- so a scan made under a
+        subscription on one socket gets the tree, and the events it
+        overtook are still delivered, in order. Measured live on headless
+        sway 1.12 (2026-12-07): subscribe, open a window, then `get_tree()`
+        on that same socket -- the reply has `nodes` and no `change`, the
+        scan listed the new window, three event frames were held, and the
+        first one out of the subscription afterwards was its `new`.
+        Scanning *before* subscribing on this path would be the worse
+        trade: it would reopen the gap -- a window opening between the scan
+        and the subscription is in neither answer -- to avoid a mixing
+        problem the transport already solves.
         """
         path = getattr(self.transport, "path", None)
         if path is not None:
@@ -300,26 +377,115 @@ class SwayBackend(_WindowBackend):
         `timeout`, in seconds, bounds the whole subscription; the generator
         simply ends (rather than raising) once it expires. None waits
         indefinitely.
+
+        A generator function, so the subscription opens on the first
+        `next()` -- the same point every other backend's `window_events`
+        opens its own, which is what lets `Session.window_events` document
+        one behaviour without naming a platform. Deliberately *not* eager:
+        the subscription is a real resource (a second IPC socket, see
+        `_subscription_transport`), so an iterator a caller took and
+        abandoned would hold one until it was collected, and the capability
+        refusal would move from the first read to the call.
+
+        The setup is split out all the same, into
+        `_subscribe_window_events` and `_window_event_stream`, because
+        `wait_for_window` needs the subscription to exist *before* it reads
+        `windows()` -- a window that opened between those two was in
+        neither answer. That ordering belongs to the one method that scans;
+        see `wait_for_window`. `win32.Win32Backend.window_events` is the
+        same shape for the same reasons.
+        """
+        subscriber, payloads = self._subscribe_window_events(timeout)
+        yield from self._window_event_stream(subscriber, payloads)
+
+    def _subscribe_window_events(self, timeout=None):
+        """A live subscription: its transport, and its event payloads.
+
+        Really subscribed by the time this returns, not merely arranged:
+        `ipc.SwaySocket.subscribe` sends SUBSCRIBE and reads its
+        acknowledgement before handing back the reader, and
+        `ipc.SwayCLI.subscribe` spawns `swaymsg -t subscribe` and then
+        waits for the `tick` the i3 IPC sends the moment a subscription is
+        registered -- a spawned child is not yet a registered subscription,
+        and that event is the only acknowledgement this transport has. The
+        one case it cannot be had is a server too old to carry `tick` at
+        all, which falls back to an unconfirmed spawn. That is what makes
+        "subscribe, then look" worth doing in `wait_for_window` -- sway
+        sends events only to a connection that has already subscribed, so
+        an arrangement that had not yet gone out on the wire would leave
+        the same gap it is meant to close.
+
+        The capability check lives here, which is where the public
+        `window_events` reaches it on its first `next()`.
         """
         self.require(Capability.WINDOW_EVENTS)
         subscriber = self._subscription_transport()
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
-            for payload in subscriber.subscribe(["window"], deadline=deadline):
-                container = payload.get("container") or {}
-                yield WindowEvent(
-                    change=payload.get("change", ""),
-                    window=Window(
-                        handle=container.get("id"),
-                        backend=self,
-                        title=container.get("name") or "",
-                        app_id=container.get("app_id") or "",
-                        pid=container.get("pid"),
-                    ),
-                )
-        finally:
-            if subscriber is not self.transport:
-                subscriber.close()
+            return subscriber, subscriber.subscribe(["window"], deadline=deadline)
+        except BaseException:
+            self._release(subscriber)
+            raise
+
+    def _release(self, subscriber):
+        """Close a transport opened for one subscription, if it is one.
+
+        A CLI transport spawns its own process per subscribe call and the
+        shared socket is still needed by every other call, so only the
+        second connection `_subscription_transport` may have opened is
+        ours to close.
+        """
+        if subscriber is not self.transport:
+            subscriber.close()
+
+    def _window_event_stream(self, subscriber, payloads):
+        """A started generator of WindowEvents over `payloads`.
+
+        Primed one step before it is returned, which is what arms its
+        cleanup: a generator that has never started runs no `finally` when
+        it is closed or collected, so the subscription would outlive a
+        caller that took the iterator and dropped it unread. The public
+        `window_events` never has that problem -- it opens nothing until it
+        is iterated -- but `wait_for_window` does, since it subscribes
+        before it knows whether it will read a single event.
+        """
+
+        def stream():
+            """Yield one WindowEvent per payload, releasing the subscriber."""
+            try:
+                yield None  # the priming sentinel, consumed below
+                for payload in payloads:
+                    container = payload.get("container") or {}
+                    yield WindowEvent(
+                        change=payload.get("change", ""),
+                        window=Window(
+                            handle=container.get("id"),
+                            backend=self,
+                            title=container.get("name") or "",
+                            app_id=container.get("app_id") or "",
+                            pid=container.get("pid"),
+                        ),
+                    )
+            finally:
+                # The payloads first, and explicitly: they own the
+                # subscription's real resource -- the `swaymsg -t
+                # subscribe` child on `ipc.SwayCLI`, the socket's
+                # streaming mode on `ipc.SwaySocket` -- and `ipc` primes
+                # that generator so this close runs the `finally` which
+                # releases them. Abandoning the frame instead left the
+                # child to reference-counting finalisation, which is the
+                # one thing `ipc.SwayCLI._payloads` says it is not relying
+                # on, and left a shared socket carrying the subscription's
+                # own read timeout. `NiriBackend._changes` closes its
+                # stream the same way and for the same reason.
+                close = getattr(payloads, "close", None)
+                if close is not None:
+                    close()
+                self._release(subscriber)
+
+        events = stream()
+        next(events)
+        return events
 
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` appears.
@@ -336,16 +502,100 @@ class SwayBackend(_WindowBackend):
         windows share mean the same window through both calls. See
         `win32.Win32Backend.wait_for_window`, where the convention is
         written out in full.
+
+        Subscribes *before* it reads `windows()`, which is the half the
+        "checks existing windows first" above left open: the scan and the
+        subscription are two answers about two instants, and asked in the
+        other order there was a gap between them that a window could open
+        in -- too late for the list, too early for the stream -- and the
+        call then waited out its whole timeout for an event that had
+        already been and gone. The eager pair
+        (`_subscribe_window_events`/`_window_event_stream`) is used rather
+        than the public `window_events`, which subscribes only once it is
+        iterated: the ordering this method needs is exactly the one that
+        method must not impose on everybody. `contextlib.closing` drops the
+        subscription on the early return, where a bare loop over the
+        generator would leave it to garbage collection.
+
+        **A queued match is checked against the window list before it is
+        returned.** The subscription's backlog can name a window that has
+        already closed: a window that opens and closes between the
+        subscribe and the scan is in neither answer, and its `new` is then
+        the first event read -- measured on live sway 1.12, where this
+        returned a `Window` whose very next `geometry()` raised
+        `WindowNotFound`. A handle that sway no longer lists is not an
+        answer to "wait until this window appears", so the wait goes on
+        within its original deadline instead. One extra `get_tree`, and
+        only for an event that actually matched the title: the same shape
+        `NiriBackend._live_handle` gives its own liveness check, and the
+        question `cosmic.window_events` answers from its local `closed`
+        flag. `window_events` is deliberately left alone -- there is no
+        local state there to consult, so the check would cost a round trip
+        per event, and the `close` that follows tells a subscriber the
+        truth anyway.
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
-        existing = [w for w in self.windows() if pattern.search(w.title)]
-        if existing:
-            return existing[-1]
-        for event in self.window_events(timeout=timeout):
-            if event.change in ("new", "title") and pattern.search(event.window.title):
-                return event.window
+        # The caller's own budget, so the liveness check below cannot
+        # outlast it: that check is another round trip, with a timeout of
+        # its own.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        subscriber, payloads = self._subscribe_window_events(timeout)
+        with contextlib.closing(
+            self._window_event_stream(subscriber, payloads)
+        ) as events:
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            if existing:
+                return existing[-1]
+            for event in events:
+                if (
+                    event.change in ("new", "title")
+                    and pattern.search(event.window.title)
+                    and self._still_open(event.window, deadline)
+                ):
+                    return event.window
         return None
+
+    def _still_open(self, window, deadline=None):
+        """Whether sway still lists `window`, asked by handle.
+
+        By handle rather than by title, and against `windows()` rather
+        than the raw tree: that is exactly the list the caller's next call
+        -- `geometry`, `activate_window`, `is_window_viewable` -- will be
+        resolved against, so a window this answers True for is one the
+        caller can act on.
+
+        Skipped once the caller's budget is spent, as
+        `GnomeShellBackend._still_open` and
+        `KWinEventsBackend._still_open` skip theirs, and **capped at what
+        is left of it** otherwise. The skip alone was not enough, which is
+        the same thing that was true of the GNOME call and was fixed there
+        first: with any budget left at all, however little, the `get_tree`
+        went out under `ipc.DEFAULT_TIMEOUT`, so a sway slow to answer
+        could spend ten seconds inside a wait documented as lasting a
+        hundred milliseconds. CodeRabbit raised it twice on PR #91; an
+        earlier version of this docstring declined it on the grounds that
+        no transport here took a per-call timeout, and the socket one now
+        does.
+
+        A bound that expires is a check that did not run, and unverified
+        is not "gone" -- the event said the window was there -- so it is
+        taken at its word rather than discarded on the way out, which is
+        the answer every sibling backend gives for an unverified scan.
+        The `swaymsg` fallback keeps its own ceiling; see
+        `ipc.SwayCLI.get_tree` for why its bound cannot come from here.
+        """
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return True
+        handle = self._handle(window)
+        try:
+            tree = self.transport.get_tree(deadline=deadline)
+        except (OSError, TimeoutError):
+            # The same reading as a spent budget: the compositor did not
+            # answer inside the caller's own timeout, so this check has no
+            # opinion and must not be the reason a live match is dropped.
+            return True
+        return any(self._window(n).handle == handle for n in self._views(tree))
 
     def screens(self):
         """Every output, with size and scale."""
@@ -700,18 +950,77 @@ class HyprlandBackend(_WindowBackend):
         )
 
     def screens(self):
-        """Every monitor, with size and scale."""
+        """Every monitor, with its logical size and scale.
+
+        The size is hyprctl's `width`/`height` divided by its scale.
+        Those two are a *physical pixel count* while every coordinate this
+        backend answers in -- `geometry`, `move_window`, `window_at` -- is
+        in Hyprland's logical layout space, so reporting them unchanged put
+        `screens()[0].width` and `geometry()` in different units on any
+        scaled output, against the same-unit promise `base.Screen` makes:
+        on a 2560x1440 panel at scale 2 a maximized window's rectangle is
+        1280x720 while `screens()` said 2560x1440, so a caller clamping a
+        click to the screen had twice the space it thought.
+
+        `scale` still carries the factor, so a caller that wants the
+        physical count back can multiply. Rounded rather than truncated: a
+        fractional scale rarely divides exactly, and `int()` on a value a
+        hair under the integer loses a pixel off the edge a caller is
+        aiming at. (Hyprland is also reported to adjust a fractional scale
+        until the logical size comes out integral, which would make the
+        rounding moot here; it is not relied on. `kscreen._logical` is the
+        same function, measured on KWin, and `cosmic` deliberately floors
+        instead -- see its `_Output.logical_width`.)
+
+        **A quarter turn swaps the axes, and that is measured.** hyprctl
+        publishes `width`/`height` as the *unrotated* panel mode with a
+        `transform` beside them, so a turned output needs the axes
+        exchanged before the division or a portrait display is reported as
+        landscape. Measured on Omarchy (Hyprland, VGA-1 1920x1080 at scale
+        1) by turning the output 90 degrees: `hyprctl monitors -j` still
+        answered `width=1920 height=1080` with `transform=1`, while a
+        maximized window on that same desktop measured 1056x1870 -- a
+        portrait layout -- and `screens()` reported the landscape mode,
+        which is the wrong way round.
+
+        This is the opposite of KScreen, whose top-level `size` arrives
+        with the rotation already applied, so swapping *there* was the
+        double-swap a 0.35.0 development build shipped until it was
+        measured (see `kscreen.KScreenBackend.screens`). Two compositor
+        APIs, two answers, neither inferable from the other -- which is
+        why both now rest on a reading rather than on a rule. The odd
+        transforms are the quarter turns, the same 1/3/5/7 split
+        `displayconfig.logical_monitors` applies to Mutter's.
+        """
         self.require(Capability.SCREEN_INFO)
-        return [
-            Screen(
-                index=i,
-                width=m["width"],
-                height=m["height"],
-                scale=m.get("scale", 1.0),
-                name=m.get("name", ""),
+        screens = []
+        for index, monitor in enumerate(self.transport.monitors()):
+            scale = monitor.get("scale", 1.0)
+            width, height = monitor["width"], monitor["height"]
+            if _quarter_turned(monitor.get("transform")):
+                width, height = height, width
+            screens.append(
+                Screen(
+                    index=index,
+                    width=_logical(width, scale),
+                    height=_logical(height, scale),
+                    scale=scale,
+                    name=monitor.get("name", ""),
+                )
             )
-            for i, m in enumerate(self.transport.monitors())
-        ]
+        return screens
+
+
+_NIRI_MISSING_WINDOW = ("no such window", "no window", "not found", "does not exist")
+"""Fragments of niri's `Err` text that mean the window is gone.
+
+Matched as substrings of the daemon's own message rather than against an
+error code, because niri's Reply carries prose on that arm -- the same
+way `_LUA_DISPATCH_REFUSALS` above reads Hyprland's reply and
+`SwayBackend._error_for` reads sway's. A refusal this does not recognise
+stays a typed `PyGUITestError`, so nothing is silently read as a stale
+handle.
+"""
 
 
 class NiriBackend(_WindowBackend):
@@ -772,6 +1081,18 @@ class NiriBackend(_WindowBackend):
         self.require(Capability.WINDOW_LIST)
         return [self._window(record) for record in self._ordered_records()]
 
+    @staticmethod
+    def _focus_last(records):
+        """`records` with the focused one moved to the end, stably.
+
+        The one copy of the ordering rule. niri's IPC publishes no stacking
+        order -- its window list comes back by id -- but it does publish
+        `is_focused`, and `windows()`' docstring explains at length why that
+        is the order this backend answers in. The sort is stable, so the
+        rest keep the order niri gave.
+        """
+        return sorted(records, key=lambda record: bool(record.get("is_focused")))
+
     def _ordered_records(self):
         """The window records niri reports, the focused one last.
 
@@ -779,11 +1100,12 @@ class NiriBackend(_WindowBackend):
         is part of the contract and two copies of it drift: `window_at()`
         resolves a tie by taking the *last* window covering the point, so a
         hit-test over an unordered list would answer with a different window
-        than `find_window()` for the same two overlapping windows.
+        than `find_window()` for the same two overlapping windows. The
+        stream's opening snapshot in `_changes` is the third caller, for the
+        same reason: a match taken from it has to be the one
+        `Session.find_window` would name.
         """
-        records = list(self.transport.windows())
-        records.sort(key=lambda record: bool(record.get("is_focused")))
-        return records
+        return self._focus_last(self.transport.windows())
 
     def _output_origins(self):
         """Workspace id -> the (x, y) origin of the output holding it.
@@ -876,6 +1198,37 @@ class NiriBackend(_WindowBackend):
         in use; where nothing on the workspace has one, the field is telling
         us nothing and the question becomes whether that workspace is the
         one being displayed.
+
+        **The in-use probe asks tiled windows only**, which is the
+        population the field is null for. Measured on niri 26.04: a
+        *floating* window always carries a `tile_pos_in_workspace_view`
+        while a tiled one never does, so counting floating windows as
+        evidence made a single floating dialog anywhere on the workspace
+        prove "the field is in use" and send every tiled window on it down
+        the scrolled-away branch. That is the default state of a fresh KaOS
+        login -- its wallet dialog floats on workspace 1 -- where
+        `is_window_viewable` answered False for the very window
+        `active_window()` named as focused, which a focused window can
+        never be.
+
+        **What True means here, stated exactly, because on niri 26.04 it is
+        weaker than it looks.** Measured with a pixel oracle -- five tiled
+        windows across a 1280x800 logical output, scrolled to each extreme,
+        judged by counting each window's own color in a compositor
+        screenshot -- *no* tiled window reported a position in any
+        arrangement, focused or not. So on this version the tiled-sibling
+        branch below cannot fire at all, every tiled window on an active
+        workspace falls through to `workspace.is_active`, and a window
+        genuinely scrolled out of the view reads True. Scored against the
+        oracle, this reads 6 of those 10 arrangements correctly where
+        counting floating windows read 4 -- and the 4 were right only as a
+        side effect of calling every on-screen tiled window hidden. So:
+        **True means "not known to be hidden"** on a compositor that
+        publishes nothing to decide it with, and False is only ever
+        returned on evidence. `geometry()` refuses outright for the same
+        null, which is why the pair "viewable True, geometry refused" is
+        the ordinary outcome for a tiled niri window rather than a
+        contradiction -- visible but unplaceable, with nothing invented.
         """
         self.require(Capability.WINDOW_STATE)
         handle = self._handle(window)
@@ -892,6 +1245,7 @@ class NiriBackend(_WindowBackend):
                 is not None
                 for other in records
                 if other.get("workspace_id") == workspace_id
+                and not other.get("is_floating")
             ):
                 # niri is populating the field on this workspace, so a null
                 # here means this window really is scrolled out of the view.
@@ -934,10 +1288,65 @@ class NiriBackend(_WindowBackend):
                 return self._window(record)
         return None
 
+    def _live_handle(self, window):
+        """This window's handle, refusing one niri no longer lists.
+
+        The parity every other backend here already keeps. niri answers an
+        action for a window that has gone in one of two ways, and neither
+        reached a caller as the typed failure the rest of this module
+        raises: a `Handled` that did nothing -- a close reported as a close
+        -- or the `Err` arm, which `_niri_reply` raises as a plain
+        `OSError` from inside the transport, where nothing above it knows
+        the handle was the problem. Checking the list first turns the
+        common case into `WindowNotFound` before anything is sent, which is
+        the same shape `SwayBackend._command` gives it and the reason its
+        own docstring calls a silent success "the one outcome a caller
+        cannot afford to misread".
+
+        One extra round trip per write, deliberately: niri's IPC is a
+        request per connection, so this is a socket open and one JSON line,
+        and the alternative is a write whose failure is invisible.
+        """
+        handle = self._handle(window)
+        records = self.transport.windows()
+        if records is None:
+            # A transport that answers nothing is not a window that has
+            # gone: the same split `_shown_workspaces` keeps above between
+            # "nothing is shown" and "nothing is known". An empty list is
+            # the other thing -- niri answering that no window is open --
+            # and that really does mean this handle is stale.
+            return handle
+        for record in records:
+            if record.get("id") == handle:
+                return handle
+        raise WindowNotFound(f"no window with id {handle!r}")
+
+    def _action(self, name, handle, **arguments):
+        """Perform one niri action on a window, with a typed failure.
+
+        The residual race the check above cannot close: the window is
+        listed, and is gone by the time the action lands a round trip
+        later. niri reports that on its `Err` arm, which the transport
+        raises as an `OSError` -- classified here the way
+        `SwayBackend._error_for` classifies sway's own refusal text, so a
+        handle that has gone stale is `WindowNotFound` either way and
+        anything else is still a typed `PyGUITestError` rather than a bare
+        transport error.
+        """
+        try:
+            return self.transport.action(name, id=handle, **arguments)
+        except OSError as exc:
+            detail = str(exc)
+            if any(marker in detail.lower() for marker in _NIRI_MISSING_WINDOW):
+                raise WindowNotFound(
+                    f"no window with id {handle!r} to {name}: {detail}"
+                ) from exc
+            raise PyGUITestError(f"niri refused {name}: {detail}") from exc
+
     def activate_window(self, window):
         """Raise and focus a window."""
         self.require(Capability.WINDOW_ACTIVATE)
-        return self.transport.action("FocusWindow", id=self._handle(window))
+        return self._action("FocusWindow", self._live_handle(window))
 
     def close_window(self, window):
         """Ask niri to close a window, via the `CloseWindow` action.
@@ -949,22 +1358,95 @@ class NiriBackend(_WindowBackend):
         minimize at all, but it does have close.
         """
         self.require(Capability.WINDOW_CLOSE)
-        return self.transport.action("CloseWindow", id=self._handle(window))
+        return self._action("CloseWindow", self._live_handle(window))
 
     def resize_window(self, window, width, height):
         """Resize a window to `width` by `height`.
 
         Two actions, because niri sizes the axes separately. SetFixed is
-        the absolute arm of its SizeChange enum; the others adjust.
+        the absolute arm of its SizeChange enum; the others adjust. One
+        liveness check covers both: the window cannot be more absent for
+        the second axis than it was for the first, and `_action` types
+        whatever niri says about either.
         """
         self.require(Capability.WINDOW_RESIZE)
-        handle = self._handle(window)
-        self.transport.action(
-            "SetWindowWidth", id=handle, change={"SetFixed": int(width)}
-        )
-        return self.transport.action(
-            "SetWindowHeight", id=handle, change={"SetFixed": int(height)}
-        )
+        handle = self._live_handle(window)
+        self._action("SetWindowWidth", handle, change={"SetFixed": int(width)})
+        return self._action("SetWindowHeight", handle, change={"SetFixed": int(height)})
+
+    def _changes(self, timeout):
+        """The stream as ("snapshot", windows) and ("event", event) pairs.
+
+        The shared half of `window_events` and `wait_for_window`, and it is
+        two kinds of item rather than one because niri's stream opens with
+        a `WindowsChanged` carrying every window that is already open. That
+        snapshot used to fall through this loop unmatched and be dropped --
+        the one answer saying what was there at the moment the subscription
+        began, thrown away -- which left `wait_for_window` reading
+        `windows()` separately, with a gap between the two that a window
+        could open in. Kept whole rather than flattened here, because the
+        two callers want different things from it: `wait_for_window` takes
+        the *last* match from the batch of existing windows, while
+        `window_events` drops the batch entirely -- a subscriber is told
+        about changes, not about what was already open.
+
+        The windows in the snapshot are put in `windows()`' own order --
+        focused last, through the same `_focus_last` that method uses, so
+        the two cannot drift -- and the match a caller takes from it is
+        therefore the one `Session.find_window` would name for the same
+        title.
+
+        Closes the transport's stream itself rather than letting the frame
+        go and the reference count do it. The stream holds a second niri
+        socket (`NiriSocket.event_stream`) or a `niri msg event-stream`
+        subprocess, each released by its own `finally`, and *this*
+        generator being closed does not reach those: it only drops the
+        reference. That is enough on CPython and nowhere else, and
+        `wait_for_window` abandons this stream on its very first item in
+        the ordinary case, so the release is made explicit at the one place
+        that knows the stream was opened here.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        known: set = set()
+        stream = self.transport.event_stream(deadline=deadline)
+        with contextlib.closing(stream):
+            for payload in stream:
+                if not isinstance(payload, dict) or len(payload) != 1:
+                    continue
+                name, body = next(iter(payload.items()))
+                body = body or {}
+                if name == "WindowsChanged":
+                    records = self._focus_last(body.get("windows") or [])
+                    known.update(record.get("id") for record in records)
+                    yield "snapshot", [self._window(record) for record in records]
+                elif name == "WindowOpenedOrChanged":
+                    record = body.get("window") or {}
+                    handle = record.get("id")
+                    change = "title" if handle in known else "new"
+                    known.add(handle)
+                    yield (
+                        "event",
+                        WindowEvent(change=change, window=self._window(record)),
+                    )
+                elif name == "WindowClosed":
+                    handle = body.get("id")
+                    known.discard(handle)
+                    yield (
+                        "event",
+                        WindowEvent(
+                            change="close", window=Window(handle=handle, backend=self)
+                        ),
+                    )
+                elif name == "WindowFocusChanged":
+                    handle = body.get("id")
+                    if handle is None:  # focus moved to a layer-shell surface
+                        continue
+                    yield (
+                        "event",
+                        WindowEvent(
+                            change="focus", window=Window(handle=handle, backend=self)
+                        ),
+                    )
 
     def window_events(self, timeout=None):
         """Yield WindowEvents as niri reports them.
@@ -977,34 +1459,31 @@ class NiriBackend(_WindowBackend):
         say which it was. It is reported as "new" the first time a given id
         is seen on this stream and "title" afterwards, which is what a
         caller waiting for a window or for a title change actually needs.
+
+        The stream's opening snapshot (`WindowsChanged`, see `_changes`) is
+        **not** reported: it says what was already open, and "already
+        open" is not a window event. Flattened into one "new" per window
+        it made this the only WINDOW_EVENTS backend that announces the
+        desktop a subscriber is already looking at -- `SwayBackend` has no
+        initial state to send, `kwinevents` discards the queue that built
+        up before iteration, `cosmic` delivers "only changes dispatched
+        from this call onward", `gnomeshell` is signal-driven, and
+        `win32` seeds its `known` set from `windows()` before reading its
+        first event for exactly this reason. `Session.window_events`
+        documents no initial state, so an ordinary "a window opened, do X"
+        consumer fired once per already-open window on niri and nowhere
+        else.
+
+        Nothing is lost by dropping it here: `_changes` keeps the snapshot
+        whole for `wait_for_window`, which reads it as the existing-window
+        source that removes its scan/subscribe gap, and the ids in it
+        still seed this stream's first-sighting rule -- so a change to one
+        of those windows is a "title", not a "new".
         """
         self.require(Capability.WINDOW_EVENTS)
-        deadline = None if timeout is None else time.monotonic() + timeout
-        known = set()
-        for payload in self.transport.event_stream(deadline=deadline):
-            if not isinstance(payload, dict) or len(payload) != 1:
-                continue
-            name, body = next(iter(payload.items()))
-            body = body or {}
-            if name == "WindowOpenedOrChanged":
-                record = body.get("window") or {}
-                handle = record.get("id")
-                change = "title" if handle in known else "new"
-                known.add(handle)
-                yield WindowEvent(change=change, window=self._window(record))
-            elif name == "WindowClosed":
-                handle = body.get("id")
-                known.discard(handle)
-                yield WindowEvent(
-                    change="close", window=Window(handle=handle, backend=self)
-                )
-            elif name == "WindowFocusChanged":
-                handle = body.get("id")
-                if handle is None:  # focus moved to a layer-shell surface
-                    continue
-                yield WindowEvent(
-                    change="focus", window=Window(handle=handle, backend=self)
-                )
+        for kind, payload in self._changes(timeout):
+            if kind != "snapshot":
+                yield payload
 
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` appears.
@@ -1013,15 +1492,54 @@ class NiriBackend(_WindowBackend):
         `SwayBackend.wait_for_window` above gives: it is what keeps this
         method and `Session.find_window` naming the same window when
         several share a title.
+
+        No separate `windows()` scan for a positive wait, unlike every other
+        backend's version of this method, and nothing is lost by it: niri's
+        event stream opens with the windows that are already open, so the
+        existing-match check reads that snapshot instead. One source, one
+        instant -- where a scan beside a subscription is two, with a gap
+        between them that a window can open in.
+
+        **A zero budget is the exception**, and takes the scan: the snapshot
+        route cannot deliver a check at all without first opening a socket
+        and reading its acknowledgement, so `timeout=0` answered None for a
+        window that was already open. Every other backend answers a zero
+        budget with exactly one look, because `Session._poll_until` calls
+        its producer before it tests the deadline.
+
+        `contextlib.closing` drops the stream on the early return, which is
+        the common case here: the match is usually in the very first item.
+        The stream is a real resource -- a second niri socket, or a
+        `niri msg event-stream` subprocess, released by `_changes`'s own
+        iteration ending -- and a bare loop returning out of the middle
+        would leave that to garbage collection, which is what
+        `SwayBackend`, `GnomeShellBackend` and `KWinEventsBackend` each say
+        here too.
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
-        existing = [w for w in self.windows() if pattern.search(w.title)]
-        if existing:
-            return existing[-1]
-        for event in self.window_events(timeout=timeout):
-            if event.change in ("new", "title") and pattern.search(event.window.title):
-                return event.window
+        if timeout is not None and timeout <= 0:
+            # One check, and `windows()` is the only way to get one here.
+            # `Session._poll_until` calls its producer *before* testing the
+            # deadline, so every other backend answers a zero budget with a
+            # single look at the window list -- sway's event-based version
+            # keeps that by scanning beside its subscription. This one has
+            # no scan: the snapshot it reads instead arrives only after a
+            # socket has been opened and its acknowledgement read, which a
+            # zero budget does not allow, so an already-open window came
+            # back as None.
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            return existing[-1] if existing else None
+        with contextlib.closing(self._changes(timeout)) as changes:
+            for kind, payload in changes:
+                if kind == "snapshot":
+                    existing = [w for w in payload if pattern.search(w.title)]
+                    if existing:
+                        return existing[-1]
+                elif payload.change in ("new", "title") and pattern.search(
+                    payload.window.title
+                ):
+                    return payload.window
         return None
 
     def screens(self):
@@ -1088,8 +1606,22 @@ class KdotoolBackend(_WindowBackend):
         return CapabilitySet(_COMMON - {Capability.WINDOW_PID, Capability.SCREEN_INFO})
 
     def _name_of(self, handle):
-        """Return the title of the window with this handle."""
-        return (self._runner(["kdotool", "getwindowname", handle]) or "").strip()
+        """Return the title of the window with this handle, or "".
+
+        Guarded like `_app_id_of` below, and for the reason that one is:
+        `windows()` runs one of these per handle, so a window that closes
+        between `kdotool search .` and its own name lookup makes kdotool
+        exit non-zero -- and an unguarded title lookup turned that into a
+        failed *listing*, with the other windows lost to a race involving
+        none of them. A window whose title cannot be read is still a
+        window, so it keeps its place with an empty title, the same
+        "unknown" every backend here reports for a window that has not set
+        one yet.
+        """
+        try:
+            return (self._runner(["kdotool", "getwindowname", handle]) or "").strip()
+        except Exception:
+            return ""
 
     def _lines(self, argv):
         """Run `argv` and return its non-empty output lines."""

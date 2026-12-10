@@ -506,6 +506,57 @@ class TestMacquartz(unittest.TestCase):
         )
         self.assertEqual(args, (self.quartz.kCGScrollEventUnitLine, 2, -3, 2))
 
+    def flags_on(self, prefix):
+        """The flags stamped on each event of one kind, in order.
+
+        The fake hands every created event a handle naming the call that made
+        it, so a stamp is attributed to the event it actually landed on rather
+        than counted off a flat list -- which is the whole claim here: the
+        mouse event itself carries the modifier, not merely some event posted
+        nearby.
+        """
+        return [
+            args[1]
+            for name, args in self.quartz.calls
+            if name == "CGEventSetFlags" and str(args[0]).startswith(prefix)
+        ]
+
+    def test_a_held_modifier_is_stamped_on_mouse_drag_and_scroll_events_too(self):
+        # The module's own invariant, from `_MODIFIER_FLAGS`: a held modifier
+        # is reflected in the flags of *every* event posted while it is down,
+        # because CGEvent carries modifier state per event rather than
+        # tracking it. Only the key events were stamped, so a shift-click, a
+        # command-drag and a modifier-scroll each went out with empty flags.
+        #
+        # Pinning the invariant, not a user-visible fix: measured on macOS
+        # 26.7 the window server merges the held state regardless, so those
+        # gestures arrived correctly even unstamped (see `_stamped`). What
+        # this test protects is the module relying on one model rather than
+        # stamping its key events and not its mouse events.
+        backend = self.build()
+        backend.press_key("shift")
+        backend.press_button(1)
+        backend.move_mouse(30, 40)  # a drag, with the button held
+        backend.release_button(1)
+        backend.scroll(dy=3)
+        shift = self.quartz.kCGEventFlagMaskShift
+        self.assertEqual(
+            self.flags_on("CGEventCreateMouseEvent"), [shift, shift, shift]
+        )
+        self.assertEqual(self.flags_on("CGEventCreateScrollWheelEvent"), [shift])
+
+    def test_an_unmodified_click_move_and_scroll_carry_no_flags(self):
+        # The other half of the invariant: nothing held means nothing stamped,
+        # so the stamp cannot leave a gesture claiming a modifier that is not
+        # down.
+        backend = self.build()
+        backend.press_button(1)
+        backend.move_mouse(30, 40)
+        backend.release_button(1)
+        backend.scroll(dx=2)
+        self.assertEqual(self.flags_on("CGEventCreateMouseEvent"), [0, 0, 0])
+        self.assertEqual(self.flags_on("CGEventCreateScrollWheelEvent"), [0])
+
     def test_a_modifier_is_recorded_and_stamped_on_what_follows(self):
         backend = self.build()
         backend.press_key("command")

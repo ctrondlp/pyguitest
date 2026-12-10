@@ -248,6 +248,13 @@ def request(
     finally:
         for subscription in subscriptions:
             connection.signal_unsubscribe(subscription)
-    if timed_out:
+    # `not result`, not `timed_out` alone: both sources can be ready in one
+    # main-context iteration -- the portal answers as the clock runs out,
+    # GLib dispatches the Response and the timeout without handing control
+    # back in between -- and the timeout then won an argument it had already
+    # lost. A recorded reply was discarded and the caller was told the
+    # portal never answered, which for Start() reads as an unanswered
+    # consent dialog the user had in fact just approved.
+    if timed_out and not result:
         raise PortalTimeout(method, timeout)
     return result["code"], result["results"]

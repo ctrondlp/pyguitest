@@ -736,6 +736,45 @@ class MacquartzBackend(GUIBackend):
             flags |= getattr(self._q, _MODIFIER_FLAGS[name])
         return flags
 
+    def _stamped(self, event):
+        """`event` with the modifiers held right now stamped onto it.
+
+        One helper for the three non-keyboard event families, because the
+        invariant is the module's rather than the keyboard's: `_MODIFIER_FLAGS`
+        exists so that a held modifier is reflected in the flags of *every*
+        event posted while it is down, and CGEvent carries that state per
+        event rather than tracking it. A mouse, drag or scroll event posted
+        with no flags is therefore an *unmodified* gesture however the key
+        physically stands -- which is what a shift-click, a command-drag and a
+        modifier-scroll each arrived as while only `_key_event` stamped.
+
+        **Measured, and it fixes nothing observable.** On macOS 26.7 a
+        shift-click range-select and a cmd-click multi-select in Finder's
+        list view select exactly the same rows with the stamp and without
+        it, read back through `AXSelectedRows`; a listening `CGEventTap`
+        sees byte-identical flags either way; and stamping the flag with no
+        modifier key posted at all range-selects on its own. The window
+        server merges the held state regardless, so either mechanism
+        suffices and the gesture arrived correctly before this existed.
+        docs/validation.md has the numbers.
+
+        Kept anyway, because the per-event model is what CGEvent documents
+        and what `_key_event` already relies on -- a module that stamps its
+        key events and not its mouse events is relying on two different
+        models at once -- not because anything was broken.
+
+        What the stamp cannot do is claim a modifier this backend is not
+        holding: it writes exactly `_flags()`, which is `_held`, which only
+        `press_key`/`release_key` maintain. It can say *less* than the
+        hardware -- a modifier a person is physically holding is not in
+        `_held`, and the stamp then writes 0 over state the window server
+        would otherwise have merged. That is the deterministic answer for a
+        driven session rather than a defect, and it is the only direction
+        this can differ in.
+        """
+        self._q.CGEventSetFlags(event, self._flags())
+        return event
+
     def _post(self, event) -> None:
         """Post `event` at the HID tap.
 
@@ -766,6 +805,9 @@ class MacquartzBackend(GUIBackend):
         one motion event between them, and the release landed where the press
         had -- nothing was dragged. The button the drag event names is the
         first one still held, which is the one a drag is conventionally about.
+
+        Either way the event carries whatever modifiers are held -- see
+        `_stamped`, which is where that invariant lives.
         """
         self.require(Capability.POINTER_MOVE)
         if screen:
@@ -782,11 +824,13 @@ class MacquartzBackend(GUIBackend):
         else:
             kind, button = "kCGEventMouseMoved", "kCGMouseButtonLeft"
         self._post(
-            self._q.CGEventCreateMouseEvent(
-                self._source,
-                getattr(self._q, kind),
-                (x, y),
-                getattr(self._q, button),
+            self._stamped(
+                self._q.CGEventCreateMouseEvent(
+                    self._source,
+                    getattr(self._q, kind),
+                    (x, y),
+                    getattr(self._q, button),
+                )
             )
         )
 
@@ -829,14 +873,14 @@ class MacquartzBackend(GUIBackend):
         self._post(self._button_event(up, (x, y), cg_button, count))
 
     def _button_event(self, kind, point, cg_button, count):
-        """One button event, stamped with its click count."""
+        """One button event, stamped with its click count and held modifiers."""
         event = self._q.CGEventCreateMouseEvent(
             self._source, getattr(self._q, kind), point, getattr(self._q, cg_button)
         )
         self._q.CGEventSetIntegerValueField(
             event, self._q.kCGMouseEventClickState, count
         )
-        return event
+        return self._stamped(event)
 
     def _click_count(self, button, x, y):
         """1 for a lone press, 2 for the second of a double-click, and so on.
@@ -880,13 +924,20 @@ class MacquartzBackend(GUIBackend):
         screenshot, and a hand-built `CGEventCreateScrollWheelEvent` carrying
         the same wheel value moves it the same way. No negation is needed, and
         docs/validation.md has the numbers.
+
+        The event carries whatever modifiers are held -- see `_stamped`,
+        which also records that the window server merges that state anyway,
+        so the stamp is the module's own invariant rather than what makes a
+        modifier-scroll work.
         """
         self.require(Capability.POINTER_SCROLL)
         if not dx and not dy:
             return
         self._post(
-            self._q.CGEventCreateScrollWheelEvent(
-                self._source, self._q.kCGScrollEventUnitLine, 2, int(dy), int(dx)
+            self._stamped(
+                self._q.CGEventCreateScrollWheelEvent(
+                    self._source, self._q.kCGScrollEventUnitLine, 2, int(dy), int(dx)
+                )
             )
         )
         return

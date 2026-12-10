@@ -128,6 +128,41 @@ a script discovers on the platform its author does not have.
   beside the entry, and a flagged CHANGELOG entry when a read-back
   changes.
 
+**Playback is the half that gets found by a user.** Roles are the part of
+this everyone remembers to check; every cross-platform defect the 2026-12-07
+review found was somewhere else. A script is written on one desktop and run
+on another, so *any* name, unit or timing that differs between backends is a
+bug the author cannot see:
+
+- **Every name a caller may pass has to resolve on every backend that
+  claims the capability** — key spellings as much as roles. Measured: a
+  chord over a shifted character named `plus`, which `x11` and `eiinput`
+  resolve while `uinput`, `win32` and `macquartz` refuse outright; keypad
+  keys named `KP7`/`NUMLOCK` only `uinput` accepted. A name one backend
+  takes and another rejects is the same defect as a role that maps one way,
+  and a `ValueError` partway through a replay is how it is discovered.
+- **Doing nothing silently is the worst available outcome.** `uinput`
+  resolved key codes its own device declaration never included, so
+  `press_key("F13")`, `"Break"`, `"Cancel"` and `"Help"` reached the kernel
+  as codes it ignores — nothing typed, nothing raised, no way for a script
+  to know. Refuse by name instead; a loud refusal is a feature, and
+  `Session.keymap_safe` exists for exactly this question.
+- **One field, one unit; one call, one moment.** `Screen.width` answered
+  physical pixels on COSMIC, Hyprland and kscreen while sway, niri and the
+  Shell extension answered logical ones, so right-aligning a window was off
+  by the scale factor on half the fleet. `window_events` opened its
+  subscription at call time on three backends and at first read on three
+  others, under one public pass-through documented without naming a
+  platform — and these subscriptions are real resources (a socket, a D-Bus
+  watch, system-wide hooks), so *when* they open is part of the contract.
+- **The fix for a divergence is a test that compares the backends to each
+  other**, not a correction in the one backend that was noticed. Four such
+  conformance tests arrived in 0.30.0 and two more in 0.35.0 — every
+  `window_events` is a generator function; every key name the recorder can
+  emit resolves against the X11, Windows and evdev tables. Each would have
+  caught its own finding with no desktop at all, which is the point: a
+  single-backend fix only moves the next drift to a user's machine.
+
 ## Backend conventions
 
 **A capture failure is one of three kinds, and the exception type is how

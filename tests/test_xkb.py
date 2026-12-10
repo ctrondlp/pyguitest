@@ -259,6 +259,134 @@ class TestAvailability(unittest.TestCase):
         self.assertEqual(recorder.touched, set(xkb._REQUIRED_SYMBOLS))
 
 
+class TestKeysymForCodepoint(unittest.TestCase):
+    """`xkb_utf32_to_keysym` on its own, with no keymap to compile.
+
+    Which of the keysyms that denote a character a keyboard layout actually
+    binds is a question with one authoritative answer, and the X11 backend
+    needs it without having a compositor keymap to hand: `keysym_to_keycode`
+    matches exactly, so asking for Unicode's arithmetic
+    `0x01000000 | codepoint` where the layout's symbol files name the legacy
+    keysym finds no keycode and refuses the character.
+    """
+
+    EXPECTED = {
+        "ś": 0x1B6,  # sacute -- what a Polish layout binds
+        "ф": 0x6C6,  # Cyrillic_ef
+        "ä": 0xE4,  # adiaeresis, where keysym == codepoint anyway
+        "€": 0x20AC,  # EuroSign
+        "a": 0x61,
+        "中": 0x01004E2D,  # no legacy keysym: the arithmetic form
+    }
+
+    def test_the_measured_keysyms(self):
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        for char, keysym in self.EXPECTED.items():
+            with self.subTest(char=char):
+                self.assertEqual(xkb.keysym_for_codepoint(ord(char)), keysym)
+
+    def test_the_library_is_loaded_once_and_reused(self):
+        # `x11._char_keysym` calls this per character typed above U+00FF,
+        # and a fresh `ctypes.CDLL` each time cost 3.6 us of the 4.5 us this
+        # call took -- against the 33 us `type_text` spends on a whole
+        # character. CDLL never dlcloses either, so the uncached version
+        # added a dlopen reference per character for the life of the
+        # process.
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        xkb._LIBRARY.clear()
+        self.addCleanup(xkb._LIBRARY.clear)
+        with unittest.mock.patch.object(
+            xkb.ctypes, "CDLL", wraps=xkb.ctypes.CDLL
+        ) as load:
+            for _ in range(5):
+                self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0x1B6)
+        self.assertEqual(load.call_count, 1)
+
+    def test_zero_where_the_library_will_not_load(self):
+        # The same "ask something else" answer `available()` gives: every
+        # caller has an arithmetic fallback, and a wrong keysym is worse
+        # than no keysym.
+        with unittest.mock.patch.object(xkb, "_library", return_value=None):
+            self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0)
+
+    def test_zero_where_the_library_is_too_old_for_the_symbol(self):
+        # The Fedora-19 shape again: a library that dlopens but is missing
+        # a name must not raise AttributeError out of a lookup.
+        fake = _FakeLib(missing_symbol="xkb_utf32_to_keysym")
+        with unittest.mock.patch.object(xkb, "_library", return_value=fake):
+            self.assertEqual(xkb.keysym_for_codepoint(ord("ś")), 0)
+
+
+class TestGroupLevelCounts(unittest.TestCase):
+    """Per-key group widths, the fact the flattened core map cannot carry.
+
+    The X11 backend uses these to tell a core index belonging to the active
+    group (type it) from one belonging to an inactive group (refuse it),
+    which `GetKeyboardMapping`'s flattening leaves ambiguous once the first
+    group is not four levels wide. Measured here against the real library;
+    the live end-to-end check is in docs/validation.md.
+    """
+
+    def _require_native_widths(self):
+        """Skip only when the native prerequisites are genuinely missing.
+
+        Checked independently of `group_level_counts` itself -- via the same
+        direct `xkb_keymap_new_from_names` the other real-keymap tests use --
+        so that a regression making `group_level_counts` always return None
+        fails these tests rather than skipping them silently.
+        """
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        if _real_keymap_text("us") is None:
+            self.skipTest("xkeyboard-config data is not available")
+
+    def test_a_single_four_level_layout_reports_width_four(self):
+        self._require_native_widths()
+        counts = xkb.group_level_counts(("evdev", "pc105", "us", "intl", ""))
+        # Not skipped once the prerequisites are present: a None here is a
+        # regression in group_level_counts, not a missing dependency.
+        self.assertIsNotNone(counts)
+        # Keycode 24 is `q`, in the X server's own keycode space.
+        self.assertEqual(counts.get((24, 0)), 4)
+
+    def test_an_asymmetric_pairing_reports_each_groups_own_width(self):
+        """Each group's own width, the case the X11 bug needed.
+
+        `us,de` has a two-level first group and a four-level second, so index
+        4/5 are de's AltGr, not us's.
+        """
+        self._require_native_widths()
+        counts = xkb.group_level_counts(("evdev", "pc105", "us,de", ",", ""))
+        self.assertIsNotNone(counts)
+        self.assertEqual(counts.get((24, 0)), 2)  # us: q, Q
+        self.assertEqual(counts.get((24, 1)), 4)  # de: q, Q, @, and more
+        # And the symmetric, four-level-first pairing keeps group 0 at 4.
+        wide = xkb.group_level_counts(("evdev", "pc105", "us,ru", "intl,", ""))
+        self.assertIsNotNone(wide)
+        self.assertEqual(wide.get((24, 0)), 4)
+
+    def test_none_where_the_library_will_not_load(self):
+        with unittest.mock.patch.object(xkb, "_library", return_value=None):
+            self.assertIsNone(xkb.group_level_counts(("evdev", "", "us", "", "")))
+
+    def test_none_where_the_symbol_is_missing(self):
+        # A library too old for xkb_keymap_new_from_names degrades, not raises.
+        fake = _FakeLib(missing_symbol="xkb_keymap_new_from_names")
+        with unittest.mock.patch.object(xkb, "_library", return_value=fake):
+            self.assertIsNone(xkb.group_level_counts(("evdev", "", "us", "", "")))
+
+    def test_none_where_the_names_do_not_compile(self):
+        if not xkb.available():
+            self.skipTest("libxkbcommon.so.0 is not available")
+        # A layout that does not exist cannot compile, which is a None answer
+        # (fall back to the core map), not an exception out of the typing path.
+        self.assertIsNone(
+            xkb.group_level_counts(("evdev", "pc105", "nonesuch-layout-xyz", "", ""))
+        )
+
+
 class TestNeededMods(unittest.TestCase):
     """The modifier-mask decode, pinned where a real keymap cannot reach it.
 

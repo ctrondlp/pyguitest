@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from pyguitest.capabilities import Capability
-from pyguitest.errors import BackendUnavailable, PyGUITestError
+from pyguitest.errors import BackendUnavailable, CapabilityUnsupported, PyGUITestError
 
 
 class FakeDevice:
@@ -44,6 +44,15 @@ def fake_evdev():
         KEY_ESC=1,
         KEY_MAX=249,
         keys={},
+        # The two ends of the range this device declares, and two codes
+        # outside it. The range is KEY_ESC..KEY_COMPOSE minus KEY_POWER --
+        # see `_create_device` -- so KEY_POWER, KEY_MENU and KEY_F13 are all
+        # names `_keycode` can resolve against codes the device never
+        # carries, which is what the kernel used to drop in silence.
+        KEY_COMPOSE=127,
+        KEY_POWER=116,
+        KEY_MENU=139,
+        KEY_F13=183,
         KEY_LEFTSHIFT=42,
         KEY_A=30,
         KEY_B=48,
@@ -359,6 +368,41 @@ class TestKeyboard(UinputTestCase):
                 self.device.events.clear()
                 self.gui.press_key(name)
                 self.assertEqual(self.device.events[-1][1], code)
+
+    def test_the_menu_keysym_reaches_the_context_menu_key(self):
+        # The same two-spellings-of-one-key split `PRT` had, the other way
+        # round: `KEY_ALIASES` already mapped `MNU` to COMPOSE (127), the
+        # physical context-menu key, while `_KEYSYM_NAMES` had no `menu`
+        # entry -- so `press_key("Menu")` derived KEY_MENU (139) instead, a
+        # code outside what this device declares, which the kernel drops
+        # without a word. `send_keys("{MNU}")` worked and `press_key("Menu")`
+        # silently did nothing.
+        from pyguitest.backends import uinput
+
+        self.assertEqual(uinput._KEYSYM_NAMES["menu"], "COMPOSE")
+        self.gui.press_key("Menu")
+        self.assertEqual(self.device.events[-1][1], 127)  # KEY_COMPOSE
+
+    def test_a_code_this_device_never_declared_is_refused_not_dropped(self):
+        # `_keycode` resolves any KEY_* name evdev knows, but the device
+        # declares only KEY_ESC..KEY_COMPOSE minus KEY_POWER -- so KEY_F13
+        # (183), KEY_MENU (139) and KEY_POWER (116) each resolved to a real
+        # code this device cannot emit, and the kernel discarded the write
+        # with no error anywhere. A key the mechanism cannot serve is
+        # `CapabilityUnsupported`, the same half of `send_keys`'s two-type
+        # contract eiinput and macquartz use for a key their keymap or
+        # hardware lacks -- not a ValueError, which means the *name* is
+        # wrong.
+        for name in ("KEY_F13", "KEY_MENU", "KEY_POWER"):
+            with self.subTest(name=name):
+                with self.assertRaises(CapabilityUnsupported) as caught:
+                    self.gui.press_key(name)
+                self.assertIn(name, str(caught.exception))
+        self.assertEqual(self.device.events, [])
+
+    def test_an_undeclared_code_is_refused_on_release_too(self):
+        with self.assertRaises(CapabilityUnsupported):
+            self.gui.release_key("KEY_F13")
 
     def test_sys_req_is_print_screen_like_print(self):
         self.gui.press_key("Sys_Req")

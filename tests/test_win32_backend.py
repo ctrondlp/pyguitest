@@ -35,7 +35,7 @@ from pyguitest.backends.win32 import (
     Win32Backend,
     _absolute_input,
 )
-from pyguitest.capabilities import Capability
+from pyguitest.capabilities import Capability, CapabilitySet
 from pyguitest.errors import (
     BackendUnavailable,
     CapabilityUnsupported,
@@ -776,6 +776,18 @@ class TestWindows(Win32TestCase):
     here.
     """
 
+    def test_a_failed_enumeration_is_an_error_not_an_empty_desktop(self):
+        # The same conflation screens() refuses: a failed EnumWindows (secure
+        # desktop, logoff) and an empty desktop are the same empty list, and
+        # they mean opposite things -- "no windows" sends a caller looking at
+        # their application for a fault that is in the call, and it also
+        # silently emptied window_events' seed and wait_for_window's scan.
+        self.add_window(1)
+        self.user32._behaviour["EnumWindows"] = lambda callback, param: 0
+        with self.assertRaises(PyGUITestError) as raised:
+            self.gui.windows()
+        self.assertIn("EnumWindows", str(raised.exception))
+
     def test_windows_are_reported_bottommost_first(self):
         # EnumWindows yields the stack top down; this package's order is bottom
         # up, because Session.find_window takes found[-1] as "the topmost".
@@ -1472,13 +1484,150 @@ class TestWindowEvents(Win32TestCase):
         self.assertTrue(self.quit_posted.is_set())
         self.assertEqual(len(self.unhooked), len(self.event_hooks))
 
-    def test_wait_for_window_finds_an_already_open_window_without_a_hook(self):
+    def test_wait_for_window_finds_an_already_open_window_and_tears_down(self):
+        # The subscription exists BEFORE the existing-windows scan -- that
+        # ordering is the whole fix for the created-in-the-gap race below --
+        # so an already-open window now costs one hook install, torn down on
+        # the way out even though the event generator never started (a
+        # generator that never ran has no `finally` of its own to run). This
+        # test used to assert the opposite: no hook at all, which was the
+        # scan-first ordering the race lived in.
         self.add_window(1, title="Preferences")
         found = self.gui.wait_for_window("Prefer")
         self.assertEqual(found.handle, 1)
-        # No SetWinEventHook at all: the existing-windows check short-circuits
-        # before window_events() is ever called.
+        self.assertEqual(len(self.event_hooks), len(_WINDOW_EVENT_RANGES))
+        self.assertTrue(self.quit_posted.is_set())
+        self.assertEqual(len(self.unhooked), len(self.event_hooks))
+
+    def test_an_already_open_window_is_still_found_when_the_hooks_fail(self):
+        """Subscribing first must not make the scan's answer unreachable.
+
+        The two fixtures above, combined: a window that is already open,
+        and a `SetWinEventHook` that fails partway through the ranges. The
+        scan needs no hook at all -- `EnumWindows` is a separate call that
+        is working fine -- and the pre-restructure ordering returned the
+        match before any hook was attempted. Subscribing first put the
+        refusal in front of the scan, so `wait_for_window("Prefer")` raised
+        for a window that was on screen the whole time: a hook install can
+        fail for reasons that say nothing about enumeration (no
+        interactive window station, which is the ordinary state of a
+        service, a scheduled task and an ssh session on this platform).
+
+        A subscription that could not be established still ends the *wait*
+        -- there is no stream to wait on -- so the error is raised when the
+        scan finds nothing. What must not happen is losing an answer the
+        caller could already have had. The partial install is unhooked
+        either way.
+        """
+        self.failing_hook_ranges = {_WINDOW_EVENT_RANGES[1]}
+        self.add_window(1, title="Preferences")
+        found = self.gui.wait_for_window("Prefer")
+        self.assertEqual(found.handle, 1)
+        # Stopped at the failing range, and the one hook that did install
+        # is not left behind on the way out.
+        self.assertEqual(len(self.event_hooks), 2)
+        self.assertEqual(self.unhooked, [1])
+
+    def test_a_failed_hook_install_still_raises_when_nothing_is_open(self):
+        # The other half: with no existing match there is no stream to wait
+        # on either, so the refusal is what the caller gets -- not a silent
+        # None that reads as "the window never appeared".
+        self.failing_hook_ranges = {_WINDOW_EVENT_RANGES[1]}
+        with self.assertRaises(PyGUITestError) as raised:
+            self.gui.wait_for_window("Prefer")
+        self.assertIn("SetWinEventHook", str(raised.exception))
+        self.assertEqual(self.unhooked, [1])
+
+    def test_window_events_installs_nothing_until_it_is_iterated(self):
+        # `wait_for_window` needs its subscription open before it scans, but
+        # the public `window_events` must stay lazy: these hooks are
+        # system-wide, so an iterator a caller takes and abandons would hold
+        # them until collection, and the capability refusal would move from
+        # the first read to the call -- where no other backend's does. The
+        # eager half belongs to `_subscribe_window_events`, which only
+        # `wait_for_window` calls directly.
+        generator = self.open_window_events()
         self.assertEqual(self.event_hooks, [])
+        self.assertFalse(self.hooks_installed.is_set())
+        self.run_generator(
+            generator,
+            after_start=self.fire_once_hooked(
+                _winapi.EVENT_OBJECT_CREATE, self.add_window(1, title="Later")
+            ),
+        )
+        self.assertEqual(len(self.event_hooks), len(_WINDOW_EVENT_RANGES))
+
+    def test_a_window_created_between_scan_and_seed_is_not_missed(self):
+        """The gap `wait_for_window` used to leave between its two halves.
+
+        The existing-windows scan ran before `window_events()`'s first
+        `next()` installed the hooks, so a window created in that gap fired
+        its CREATE with no hook listening -- lost -- and was then seeded into
+        `known`, never yielding "new": the wait burned its whole timeout with
+        the window on screen. Modeled by creating the window right after the
+        FIRST enumeration completes and firing its CREATE only if a hook is
+        installed to receive it, which is exactly what a real desktop does.
+        """
+        enumerations = []
+        original = self._enum_windows
+
+        def enum_with_a_gap(callback, param):
+            answer = original(callback, param)
+            enumerations.append(1)
+            if len(enumerations) == 1:
+                handle = self.add_window(1, title="Save changes?")
+                if self.hooks_installed.is_set():
+                    self.fire_window_event(_winapi.EVENT_OBJECT_CREATE, handle)
+                # else: the CREATE fired before any hook existed, and is gone.
+            return answer
+
+        self.user32._behaviour["EnumWindows"] = enum_with_a_gap
+        found = self.gui.wait_for_window("Save changes", timeout=0.5)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.title, "Save changes?")
+        # And nothing leaked on the way out.
+        self.assertTrue(self.quit_posted.is_set())
+        self.assertEqual(len(self.unhooked), len(self.event_hooks))
+
+    def test_both_entry_points_refuse_without_the_capability(self):
+        # `wait_for_window` used to call `require` itself *and* reach
+        # `_subscribe_window_events`, which calls it too. The outer one is
+        # gone as redundant, so this pins that the single remaining guard
+        # still covers both entry points -- and covers them before any hook
+        # is installed, which is what makes the refusal cheap to recover
+        # from. Without this nothing asserted the refusal at all, and a
+        # later change to the private half could drop it unnoticed.
+        with mock.patch.object(
+            type(self.gui),
+            "capabilities",
+            property(lambda _self: CapabilitySet(set())),
+        ):
+            with self.assertRaises(CapabilityUnsupported) as raised:
+                self.gui.wait_for_window("Anything", timeout=0.01)
+            self.assertIs(raised.exception.capability, Capability.WINDOW_EVENTS)
+            # Both bounded, so that a future change dropping the guard fails
+            # this test rather than hanging it: unbounded, the subscription
+            # would really open and block on an event that never comes.
+            with self.assertRaises(CapabilityUnsupported):
+                next(self.gui.window_events(timeout=0.01))
+        self.assertEqual(self.event_hooks, [])
+
+    def test_wait_for_window_that_times_out_answers_none_and_tears_down(self):
+        # The path where both halves of the split run: the scan answers
+        # nothing, the stream exhausts its deadline, and the subscription is
+        # closed by the stream's `finally` and again by this method's --
+        # which is why that close has to be idempotent rather than posting a
+        # second WM_QUIT at a thread id the pump may already have released.
+        self.add_window(1, title="Something else")
+        self.assertIsNone(self.gui.wait_for_window("Nowhere", timeout=0.1))
+        self.assertTrue(self.quit_posted.is_set())
+        self.assertEqual(len(self.unhooked), len(self.event_hooks))
+        quits = [
+            args
+            for args in self.user32.args_for("PostThreadMessageW")
+            if args[1] == _winapi.WM_QUIT
+        ]
+        self.assertEqual(len(quits), 1)
 
     def test_wait_for_window_matches_a_live_new_event(self):
         matched: list = []
@@ -2306,3 +2455,7 @@ class TestClipboard(Win32TestCase):
     def test_a_successful_set_leaves_the_block_to_the_system(self):
         self.gui.set_clipboard("text")
         self.assertEqual(len(self.memory.blocks), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

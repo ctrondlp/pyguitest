@@ -135,10 +135,6 @@ class TestReferenceQuality(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestProviderTableAgreesWithRuntime(unittest.TestCase):
     """The reference's "Provided by" column against each backend's real set.
 
@@ -182,3 +178,7 @@ class TestProviderTableAgreesWithRuntime(unittest.TestCase):
                         f"{listed}, the backend says {capability in declared}",
                     )
         self.assertGreater(checked, 0, "no window backend could be constructed")
+
+
+if __name__ == "__main__":
+    unittest.main()

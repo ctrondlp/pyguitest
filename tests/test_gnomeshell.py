@@ -43,6 +43,7 @@ from pyguitest.errors import (
 # (id, pid, title, x, y, width, height, minimized, focused)
 _EDITOR = (1, 100, "Editor", 0, 0, 800, 600, False, True)
 _BROWSER = (2, 200, "Browser", 800, 0, 400, 600, False, False)
+_TERMINAL = (3, 300, "Terminal", 0, 0, 640, 480, False, False)
 
 
 class FakeVariant:
@@ -99,6 +100,28 @@ class FakeConnection:
             callback(None, None, None, None, None, params, None)
 
 
+class FakeSource:
+    """A GLib timeout source, from `set_callback` to `destroy`."""
+
+    def __init__(self, driver, interval):
+        self._driver = driver
+        self.interval = interval
+        self.callback = None
+        self.context = None
+        self.destroyed = False
+
+    def set_callback(self, callback):
+        self.callback = callback
+
+    def attach(self, context):
+        self.context = context
+        self._driver.attach(self)
+
+    def destroy(self):
+        self.destroyed = True
+        self._driver.destroy(self)
+
+
 class FakeLoopDriver:
     """What FakeMainLoop.run() actually does, scripted by each test.
 
@@ -108,19 +131,46 @@ class FakeLoopDriver:
     before calling into window_events()/wait_for_window(). A run() with
     nothing scripted and no pending timeout raises rather than hanging --
     the fake equivalent of what would otherwise be an indefinite block.
+
+    Two contexts are modelled rather than mocked away, because which one
+    the loop runs on decides whether anything is dispatched at all: Gio
+    delivers a signal on whatever context was thread-default when
+    `signal_subscribe` was called, so a loop (or a deadline) on the global
+    default one sees nothing where a caller has pushed its own -- and this
+    package pushes one around every asynchronous AT-SPI action. `contexts`
+    records every context a loop or a source was put on, so a test can say
+    which. `pushed=False` is the ordinary case, nothing pushed, where
+    `get_thread_default` answers None.
     """
 
-    def __init__(self, connection):
+    def __init__(self, connection, pushed=True):
         self.connection = connection
         self.scripted = []
+        self.thread_default = types.SimpleNamespace(name="pushed") if pushed else None
+        self.global_default = types.SimpleNamespace(name="global")
+        self.contexts = []
+        self.sources = []
         self._timeout_callback = None
 
-    def timeout_add(self, _milliseconds, callback):
-        self._timeout_callback = callback
-        return 1
+    def main_loop(self, context, _running=False):
+        """GLib.MainLoop.new, which takes the context to run on."""
+        self.contexts.append(context)
+        return FakeMainLoop(self)
 
-    def source_remove(self, _source_id):
-        self._timeout_callback = None
+    def timeout_source_new(self, milliseconds):
+        """GLib.timeout_source_new: a source nothing fires until attached."""
+        self.sources.append(FakeSource(self, milliseconds))
+        return self.sources[-1]
+
+    def attach(self, source):
+        """Where a source becomes the thing a blocked run() waits on."""
+        self.contexts.append(source.context)
+        self._timeout_callback = source.callback
+
+    def destroy(self, source):
+        """A destroyed source can no longer wake anything."""
+        if source.callback is self._timeout_callback:
+            self._timeout_callback = None
 
     def pump(self):
         if self.scripted:
@@ -161,7 +211,12 @@ class FakeProxy:
 
     def __init__(self, windows=None, connection=None):
         self.windows = list(windows) if windows is not None else [_EDITOR, _BROWSER]
+        self._appears_after = None
+        self._list_fails = False
+        self._list_calls = 0
         self.calls = []
+        self.timeouts = []
+        """(method, timeout_ms) per call, so a cap can be asserted on."""
         self._connection = connection or FakeConnection()
 
     def get_connection(self):
@@ -170,11 +225,42 @@ class FakeProxy:
     def call_sync(self, method, parameters, flags, timeout, cancellable):
         args = parameters.value if parameters is not None else None
         self.calls.append((method, args))
+        self.timeouts.append((method, timeout))
         handler = getattr(self, f"_{method}")
         return handler(*(args or ()))
 
+    def arm_after_the_next_scan(self, appears=None, list_fails=False):
+        """Arm behaviour that starts one `ListWindows` call from now.
+
+        The sequence `wait_for_window` has to survive: its scan misses a
+        window that opens behind it, and the live recheck that follows an
+        event then confirms it. `appears` is a window reported from the
+        call *after* the next one, so the next -- the wait's own scan --
+        still misses it. A test that appends to `windows` instead hands
+        the window to the scan, which answers from it and leaves the whole
+        event path untested: those tests all passed with event reading
+        removed entirely.
+
+        `list_fails` makes those later calls raise instead, standing in
+        for a recheck that does not answer in time.
+
+        Counted from here rather than from the fake's birth, because the
+        harness has already called `ListWindows` once by the time a test
+        body runs.
+        """
+        self._appears_after = appears
+        self._list_fails = list_fails
+        self._list_calls = 0
+
     def _ListWindows(self):
-        return FakeReply((list(self.windows),))
+        self._list_calls += 1
+        later = self._list_calls > 1
+        if later and self._list_fails:
+            raise RuntimeError("ListWindows timed out")
+        windows = list(self.windows)
+        if later and self._appears_after is not None:
+            windows.append(self._appears_after)
+        return FakeReply((windows,))
 
     def _index(self, wid):
         for i, window in enumerate(self.windows):
@@ -337,9 +423,17 @@ def install_fake_gi(driver=None, display=None):
     GLib = types.ModuleType("gi.repository.GLib")
     GLib.Variant = FakeVariant
     if driver is not None:
-        GLib.MainLoop = lambda: FakeMainLoop(driver)
-        GLib.timeout_add = driver.timeout_add
-        GLib.source_remove = driver.source_remove
+        # The context-taking spellings only: a loop or a timeout put on the
+        # global default context dispatches nothing where a caller has
+        # pushed its own, so the plain `GLib.MainLoop()`/`timeout_add` pair
+        # is deliberately absent from this fake rather than aliased to
+        # something that works.
+        GLib.MainLoop = types.SimpleNamespace(new=driver.main_loop)
+        GLib.MainContext = types.SimpleNamespace(
+            get_thread_default=lambda: driver.thread_default,
+            default=lambda: driver.global_default,
+        )
+        GLib.timeout_source_new = driver.timeout_source_new
 
     repository.Gio = Gio
     repository.GLib = GLib
@@ -754,10 +848,6 @@ class TestScreens(unittest.TestCase):
         self.assertIs(ctx.exception.capability, Capability.SCREEN_INFO)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CapturingProxy(FakeProxy):
     """A FakeProxy whose extension implements CaptureWindow.
 
@@ -1010,10 +1100,83 @@ class TestWindowEvents(GnomeShellTestCase):
             with self.assertRaises(CapabilityUnsupported):
                 list(gui.window_events(timeout=0.001))
 
-    def test_wait_for_window_returns_an_existing_match_without_subscribing(self):
+    def test_wait_for_window_returns_an_existing_match_and_drops_the_watch(self):
+        # Updated with the subscribe-then-scan fix: there *is* a
+        # subscription now, established before the scan so a window opening
+        # between the two is in one answer or the other -- and dropped
+        # again on the early return, which is what leaves nothing behind.
         found = self.gui.wait_for_window("Edit")
         self.assertEqual(found.title, "Editor")
         self.assertEqual(self.connection.subscriptions, {})
+        self.assertEqual(len(self.connection.unsubscribed), 1)
+
+    def test_wait_for_window_subscribes_before_it_scans(self):
+        # The gap: the scan came first and the subscription second, so a
+        # window that opened in between was in neither -- not in the list
+        # already read, and not in a subscription that did not yet exist --
+        # and the call then waited out its whole timeout for a signal that
+        # had been and gone.
+        order = []
+        subscribe = self.connection.signal_subscribe
+        call_sync = self.proxy.call_sync
+
+        def watch(*args, **kwargs):
+            order.append("subscribe")
+            return subscribe(*args, **kwargs)
+
+        def call(method, *args, **kwargs):
+            if method == "ListWindows":
+                order.append("ListWindows")
+            return call_sync(method, *args, **kwargs)
+
+        self.connection.signal_subscribe = watch
+        self.proxy.call_sync = call
+        self.gui.wait_for_window("Nope", timeout=0.001)
+        self.assertEqual(order[:2], ["subscribe", "ListWindows"])
+
+    def test_the_public_call_subscribes_nothing_until_it_is_iterated(self):
+        # The policy the public `window_events` keeps on every backend: a
+        # generator function, so an iterator a caller takes and never reads
+        # from holds no D-Bus match at all -- nothing to leak, and nothing
+        # to release. `wait_for_window` is the only caller that needs the
+        # match up front, and it uses the private pair.
+        events = self.gui.window_events(timeout=1)
+        events.close()
+        self.assertEqual(self.connection.subscriptions, {})
+        self.assertEqual(self.connection.unsubscribed, [])
+
+    def test_a_started_generator_that_is_abandoned_unsubscribes(self):
+        # Once it *has* been started the match exists, and closing or
+        # dropping the iterator has to drop it. The stream is primed one
+        # step before it is handed over, which is what arms its `finally`.
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        events = self.gui.window_events(timeout=1)
+        next(events)
+        self.assertEqual(len(self.connection.subscriptions), 1)
+        events.close()
+        self.assertEqual(self.connection.subscriptions, {})
+        self.assertEqual(len(self.connection.unsubscribed), 1)
+
+    def test_the_loop_and_its_deadline_run_on_the_context_signals_arrive_on(self):
+        # Gio dispatches a subscribed signal on whatever context was
+        # thread-default when signal_subscribe was called. The loop ran on
+        # the *global default* one and the deadline was added to it too, so
+        # under a pushed context -- this package pushes one around every
+        # asynchronous AT-SPI action -- nothing dispatched the signals at
+        # all: a bounded wait returned no events and an unbounded one never
+        # returned. Same fix KWinEventsBackend.window_events already has.
+        self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+        self.assertTrue(self.driver.contexts)
+        for context in self.driver.contexts:
+            self.assertIs(context, self.driver.thread_default)
+
+    def test_the_deadline_source_is_destroyed_once_the_wait_is_over(self):
+        self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+        self.assertTrue(self.driver.sources)
+        for source in self.driver.sources:
+            self.assertTrue(
+                source.destroyed, "the deadline outlived the wait it was bounding"
+            )
 
     def test_wait_for_window_takes_the_last_of_several_same_titled_windows(self):
         # Session.find_window is find_windows(...)[-1] over this same
@@ -1029,21 +1192,141 @@ class TestWindowEvents(GnomeShellTestCase):
         self.assertEqual(self.connection.subscriptions, {})
 
     def test_wait_for_window_picks_up_a_new_matching_window(self):
+        # The window is added to ListWindows as well as announced: a match is
+        # now checked against the live list before it is returned, because an
+        # event can describe a window that has already closed. See
+        # `_still_open`.
+        # Listed only from the second call on, so the initial scan misses it
+        # and the match has to come from the event stream.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
         self.driver.scripted.append(("new", 3, "Terminal"))
         found = self.gui.wait_for_window("Term", timeout=1)
         self.assertEqual(found.title, "Terminal")
 
     def test_wait_for_window_ignores_a_close_event(self):
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
         self.driver.scripted.extend([("close", 1, "Editor"), ("new", 3, "Terminal")])
         found = self.gui.wait_for_window("Terminal", timeout=1)
+        self.assertEqual(found.title, "Terminal")
+
+    def test_wait_for_window_keeps_waiting_past_an_already_closed_match(self):
+        """From PR #91 review: an event can name a window that has gone.
+
+        A dialog that takes a matching title and then closes before the scan
+        still has its `title` signal queued ahead of its `close`, so the
+        scan correctly omits it and the stream then handed it back --
+        `geometry()` on the result raised `WindowNotFound`. The match is
+        checked against the live list now, and a stale one is waited past
+        rather than returned.
+        """
+        # Announced but never listed: the window closed before the scan.
+        self.driver.scripted.append(("title", 3, "Terminal"))
+        self.assertIsNone(self.gui.wait_for_window("Terminal", timeout=0.2))
+
+    def test_a_later_live_match_is_still_returned_after_a_stale_one(self):
+        # Waiting past the stale event must not cost the real one behind it.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
+        self.driver.scripted.extend([("title", 9, "Terminal"), ("new", 3, "Terminal")])
+        found = self.gui.wait_for_window("Terminal", timeout=1)
+        self.assertEqual(found.handle, 3)
+
+    def test_the_live_recheck_is_capped_at_the_remaining_wait(self):
+        """From PR #91 review: the recheck must fit the caller's budget.
+
+        It is a second synchronous call, and it used to go out carrying the
+        module-wide `_CALL_TIMEOUT_MS`. Skipping it once the budget was
+        spent was not enough: with any budget left at all, a shell slow to
+        answer could overrun the documented timeout by most of five
+        seconds.
+        """
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        found = self.gui.wait_for_window("Term", timeout=0.4)
+        self.assertEqual(found.title, "Terminal")
+        # The scan goes out uncapped -- it runs before any of the budget is
+        # spent -- and the recheck behind it is the capped one.
+        recheck = [t for method, t in self.proxy.timeouts if method == "ListWindows"][
+            -1
+        ]
+        self.assertLessEqual(recheck, 400)
+        self.assertGreater(recheck, 0, "zero means `no timeout` to GDBus")
+
+    def test_an_uncapped_wait_leaves_the_module_timeout_alone(self):
+        # timeout=None is "wait as long as it takes", so there is no budget
+        # to cap against and the call keeps the module-wide ceiling.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        self.gui.wait_for_window("Term")
+        recheck = [t for method, t in self.proxy.timeouts if method == "ListWindows"][
+            -1
+        ]
+        from pyguitest.backends import gnomeshell
+
+        self.assertEqual(recheck, gnomeshell._CALL_TIMEOUT_MS)
+
+    def test_a_per_call_cap_can_only_shorten_the_module_timeout(self):
+        # A caller working to a longer deadline than the module ceiling
+        # does not get to raise it.
+        from pyguitest.backends import gnomeshell
+
+        self.gui._list_windows(timeout_ms=99999)
+        self.assertEqual(
+            self.proxy.timeouts[-1], ("ListWindows", gnomeshell._CALL_TIMEOUT_MS)
+        )
+
+    def test_a_recheck_that_cannot_answer_returns_the_window(self):
+        """An unverifiable recheck must not raise out of the wait.
+
+        A capped call that does not answer leaves the question open. That
+        is where this stood before the recheck existed -- the event was
+        taken at its word -- and the caller's own next call still reports a
+        shell that is genuinely gone. Raising from a wait documented to
+        answer within its timeout would be the worse of the two.
+        """
+        # The scan still answers; only the recheck behind it fails.
+        self.proxy.arm_after_the_next_scan(list_fails=True)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        found = self.gui.wait_for_window("Term", timeout=0.4)
         self.assertEqual(found.title, "Terminal")
 
     def test_wait_for_window_times_out_to_none(self):
         self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestWindowEventsWithNoContextPushed(unittest.TestCase):
+    """The ordinary case: nothing has pushed a thread-default context.
+
+    `get_thread_default` answers None there, and Gio delivers on the
+    global default one -- which is then what the loop and its deadline
+    have to use. The pushed case is TestWindowEvents' own subject.
+    """
+
+    def setUp(self):
+        self.connection = FakeConnection()
+        self.driver = FakeLoopDriver(self.connection, pushed=False)
+        patcher = install_fake_gi(driver=self.driver)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from pyguitest.backends import gnomeshell
+
+        self.proxy = FakeProxy(connection=self.connection)
+        self.gui = gnomeshell.GnomeShellBackend(proxy=self.proxy)
+
+    def test_the_global_default_context_is_used(self):
+        self.assertIsNone(self.gui.wait_for_window("Nope", timeout=0.001))
+        self.assertTrue(self.driver.contexts)
+        for context in self.driver.contexts:
+            self.assertIs(context, self.driver.global_default)
+
+    def test_events_still_arrive(self):
+        # Listed as well as announced: a match is checked against the live
+        # window list before being returned -- see `_still_open`.
+        # Listed only from the second call on, so the initial scan misses it
+        # and the match has to come from the event stream.
+        self.proxy.arm_after_the_next_scan(appears=_TERMINAL)
+        self.driver.scripted.append(("new", 3, "Terminal"))
+        found = self.gui.wait_for_window("Term", timeout=1)
+        self.assertEqual(found.title, "Terminal")
 
 
 class TestSafeWrite(unittest.TestCase):
@@ -1120,3 +1403,7 @@ class TestSafeWrite(unittest.TestCase):
         extension_dir = self.SCRIPT.parent / "pyguitest-window-control@pyguitest.local"
         shipped = sorted(p.name for p in extension_dir.glob("*.js"))
         self.assertEqual(shipped, ["extension.js", "safewrite.js"])
+
+
+if __name__ == "__main__":
+    unittest.main()

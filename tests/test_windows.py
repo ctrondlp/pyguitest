@@ -7,9 +7,11 @@ workspace view rather than the screen.
 """
 
 import json
+import time
 import unittest
 from unittest import mock
 
+from pyguitest.backends.base import Window
 from pyguitest.backends.windows import (
     HyprlandBackend,
     NiriBackend,
@@ -92,18 +94,47 @@ HYPR_CLIENTS = [
 
 
 class FakeSway:
-    """Stands in for a sway IPC transport."""
+    """Stands in for a sway IPC transport.
 
-    def __init__(self, tree=None, outputs=None, events=()):
+    `calls` records what was asked of it, in order. That matters for one
+    question in particular: a subscription has to be established *before*
+    the existing-window scan a `wait_for_window` does, or a window opening
+    between the two is in neither answer -- so `subscribe` is a plain
+    method that returns a generator, exactly as `ipc.SwaySocket.subscribe`
+    is, rather than a generator itself whose body would not run until the
+    first `next()`.
+    """
+
+    def __init__(self, tree=None, outputs=None, events=(), trees=None):
         self.tree = tree if tree is not None else SWAY_TREE
+        # `trees` is the one thing a single tree cannot express: two reads
+        # of the window list answering differently, because a window opened
+        # or closed between them. Each get_tree() takes the next; the last
+        # one stays, so a test only lists the reads that differ.
+        self._trees = list(trees) if trees is not None else []
         self.outputs = outputs if outputs is not None else SWAY_OUTPUTS
         self.events = list(events)
         self.commands = []
+        self.calls = []
+        self.tree_deadlines = []
+        # Every payload stream this fake handed out, kept -- for the reason
+        # FakeNiri keeps its own: `subscriptions[-1].closed` is how a test
+        # asks whether the backend released the subscription, and holding
+        # the reference is what makes the question meaningful at all.
+        self.subscriptions = []
 
-    def get_tree(self):
+    def get_tree(self, deadline=None):
+        self.calls.append("get_tree")
+        # Kept so a test can ask whether the caller's budget reached the
+        # transport at all: the liveness check is documented as capped at
+        # the remaining wait, and only the value arriving here shows it.
+        self.tree_deadlines.append(deadline)
+        if self._trees:
+            self.tree = self._trees.pop(0)
         return self.tree
 
     def get_outputs(self):
+        self.calls.append("get_outputs")
         return self.outputs
 
     def run_command(self, command):
@@ -113,10 +144,39 @@ class FakeSway:
         return getattr(self, "reply", [])
 
     def subscribe(self, events=("window",), deadline=None):
-        yield from self.events
+        self.calls.append("subscribe")
+        stream = _EventStream(self.events)
+        self.subscriptions.append(stream)
+        return stream
 
     def close(self):
         pass
+
+
+def _sway_event(change, handle, name):
+    """One sway window event payload, framed the way sway frames them."""
+    return {
+        "change": change,
+        "container": {"id": handle, "name": name, "app_id": "gedit", "pid": 900},
+    }
+
+
+def _sway_view(handle, name):
+    """One sway tree node for a window, enough for windows() and geometry()."""
+    return {
+        "id": handle,
+        "name": name,
+        "app_id": "gedit",
+        "pid": 900,
+        "focused": False,
+        "rect": {"x": 0, "y": 0, "width": 640, "height": 480},
+    }
+
+
+def _sway_tree_plus(*views):
+    """SWAY_TREE with `views` floating on its output."""
+    output = {**SWAY_TREE["nodes"][0], "floating_nodes": list(views)}
+    return {**SWAY_TREE, "nodes": [output]}
 
 
 class FakeHyprland:
@@ -240,6 +300,32 @@ NIRI_WORKSPACES = [
 ]
 
 
+class _EventStream:
+    """One event stream a fake transport handed out, and whether it closed.
+
+    An object rather than a generator, for one reason: a generator cannot
+    carry the flag (no attribute assignment), and the flag is the whole
+    point. Offers exactly what `NiriBackend._changes` and
+    `SwayBackend._window_event_stream` ask of a stream -- iteration and
+    `close()` -- which is what both real transports provide, each
+    releasing a socket or a subprocess from the `finally` that `close()`
+    reaches.
+    """
+
+    def __init__(self, items):
+        self.closed = False
+        self._items = iter(items)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._items)
+
+    def close(self):
+        self.closed = True
+
+
 class FakeNiri:
     """Stands in for a niri IPC transport."""
 
@@ -249,6 +335,15 @@ class FakeNiri:
         self._workspaces = workspaces if workspaces is not None else NIRI_WORKSPACES
         self.events = list(events)
         self.actions = []
+        # Every stream this fake has handed out, kept. Two things need
+        # that: `streams[-1].closed` says whether the backend released the
+        # subscription, and holding the reference is what makes the
+        # question meaningful -- with nothing keeping it alive, CPython's
+        # reference counting runs the generator's `finally` the moment the
+        # backend drops it, so a test could not tell a deliberate close
+        # from a collection. A real niri socket is held by the daemon at
+        # the other end just as stubbornly.
+        self.streams = []
 
     def windows(self):
         return self._windows
@@ -264,7 +359,17 @@ class FakeNiri:
         return "Handled"
 
     def event_stream(self, deadline=None):
-        yield from self.events
+        # Every niri event stream opens with a WindowsChanged carrying the
+        # windows that are already open -- documented in niri's IPC and
+        # printed by `niri msg --json event-stream` on its first line -- so
+        # the fake opens with one too. The backend reads that snapshot as
+        # its existing-windows source, which is what lets a subscription be
+        # established before anything is listed.
+        stream = _EventStream(
+            [{"WindowsChanged": {"windows": list(self._windows)}}, *self.events]
+        )
+        self.streams.append(stream)
+        return stream
 
     def close(self):
         pass
@@ -432,6 +537,80 @@ class TestSway(unittest.TestCase):
         ]
         gui = NiriBackend(FakeNiri(windows=windows, workspaces=workspaces))
         self.assertFalse(gui.is_window_viewable(4))
+
+    def test_a_floating_window_is_not_evidence_the_field_is_in_use(self):
+        # Measured on niri 26.04: a FLOATING window always carries a
+        # tile_pos_in_workspace_view and a TILED one never does. Counting
+        # the floating one as proof that niri populates the field sent
+        # every tiled window on the workspace down the scrolled-away
+        # branch -- and this is the default state of a fresh KaOS login,
+        # whose wallet dialog floats on workspace 1, where
+        # is_window_viewable answered False for the very window
+        # active_window() named as focused. A focused window cannot be
+        # scrolled out of the view.
+        windows = [
+            {
+                "id": 2,
+                "title": "KDE Wallet Service",
+                "app_id": "org.kde.ksecretd",
+                "pid": 1034,
+                "workspace_id": 1,
+                "is_focused": False,
+                "is_floating": True,
+                "layout": {"tile_pos_in_workspace_view": [403.0, 308.0]},
+            },
+            {
+                "id": 17,
+                "title": "PGT",
+                "app_id": "GTK Application",
+                "pid": 1644,
+                "workspace_id": 1,
+                "is_focused": True,
+                "is_floating": False,
+                "layout": {"tile_pos_in_workspace_view": None},
+            },
+        ]
+        workspaces = [{"id": 1, "idx": 1, "output": "Virtual-1", "is_active": True}]
+        gui = NiriBackend(FakeNiri(windows=windows, workspaces=workspaces))
+        self.assertTrue(gui.is_window_viewable(17))
+        # And the two answers agree, which is the contradiction that found it.
+        self.assertEqual(gui.active_window().handle, 17)
+        # The floating window itself still reads from its own position.
+        self.assertTrue(gui.is_window_viewable(2))
+
+    def test_a_tiled_window_with_a_position_still_proves_the_field_is_in_use(self):
+        # The branch the probe exists for, kept: where a TILED sibling has
+        # a position, a null really does mean scrolled out of the view.
+        #
+        # This fixture is NOT live-backed, and a future reader should not
+        # assume it is: measured on niri 26.04 with a pixel oracle, no
+        # tiled window reports a position in any arrangement, so this
+        # branch is unreachable on that version and nothing on the KaOS box
+        # exercises it. It is kept because the field is niri's to populate
+        # and other versions may; `is_window_viewable`'s docstring states
+        # what True therefore means in the meantime.
+        windows = [
+            {
+                "id": 5,
+                "title": "shown",
+                "workspace_id": 1,
+                "is_focused": False,
+                "is_floating": False,
+                "layout": {"tile_pos_in_workspace_view": [0.0, 0.0]},
+            },
+            {
+                "id": 6,
+                "title": "scrolled away",
+                "workspace_id": 1,
+                "is_focused": False,
+                "is_floating": False,
+                "layout": {"tile_pos_in_workspace_view": None},
+            },
+        ]
+        workspaces = [{"id": 1, "idx": 1, "output": "Virtual-1", "is_active": True}]
+        gui = NiriBackend(FakeNiri(windows=windows, workspaces=workspaces))
+        self.assertTrue(gui.is_window_viewable(5))
+        self.assertFalse(gui.is_window_viewable(6))
 
     def test_viewable_for_unknown_handle(self):
         with self.assertRaises(WindowNotFound):
@@ -664,8 +843,11 @@ class TestNiri(unittest.TestCase):
         calls = []
         gui = NiriBackend(ipc.NiriCLI(runner=lambda argv: calls.append(argv)))
         gui.resize_window(7, 800, 600)
+        # The liveness check `_live_handle` makes before any write is a
+        # `windows` query on the same transport, so the actions are what
+        # follows it; this test is about their spelling, not the count.
         self.assertEqual(
-            calls,
+            [argv for argv in calls if "action" in argv],
             [
                 ["niri", "msg", "action", "set-window-width", "--id", "7", "800"],
                 ["niri", "msg", "action", "set-window-height", "--id", "7", "600"],
@@ -695,7 +877,10 @@ class TestNiri(unittest.TestCase):
         self.assertEqual([s.index for s in screens], [0, 1])
 
     def test_events_map_niri_names_onto_the_shared_verbs(self):
-        gui = NiriBackend(FakeNiri(events=NIRI_EVENTS))
+        # windows=[] so the stream's opening snapshot is empty and this
+        # test sees only the events it scripted; the snapshot's own
+        # behaviour is TestNiriEventStreamSnapshot's subject.
+        gui = NiriBackend(FakeNiri(windows=[], events=NIRI_EVENTS))
         events = list(gui.window_events())
         # The unfocus event carries a null id -- focus moved to a
         # layer-shell surface, which is not a window -- and is dropped.
@@ -706,7 +891,7 @@ class TestNiri(unittest.TestCase):
     def test_first_sighting_of_an_id_is_new_and_later_ones_are_title(self):
         # WindowOpenedOrChanged is one event for both cases and niri does
         # not say which; the id is the only thing that distinguishes them.
-        gui = NiriBackend(FakeNiri(events=NIRI_EVENTS[:2]))
+        gui = NiriBackend(FakeNiri(windows=[], events=NIRI_EVENTS[:2]))
         self.assertEqual([e.change for e in gui.window_events()], ["new", "title"])
 
     def test_wait_for_window_returns_an_already_open_window(self):
@@ -715,6 +900,132 @@ class TestNiri(unittest.TestCase):
     def test_wait_for_window_waits_for_one_that_appears(self):
         gui = NiriBackend(FakeNiri(windows=[], events=NIRI_EVENTS))
         self.assertEqual(gui.wait_for_window("README").title, "README.md - Editor")
+
+    def test_the_opening_snapshot_is_not_reported_as_windows_opening(self):
+        # niri opens every event stream with a WindowsChanged carrying the
+        # windows that are already open, and reporting it as one "new"
+        # each made this the only WINDOW_EVENTS backend that announces the
+        # desktop a subscriber is already looking at: sway has no initial
+        # state to send, `kwinevents` discards the queue that built up
+        # before iteration, `cosmic` delivers "only changes dispatched
+        # from this call onward", `gnomeshell` is signal-driven, and
+        # `win32` seeds `known` from windows() before reading its first
+        # event precisely so an existing window is not a "new". Nothing in
+        # `Session.window_events` promises an initial state, so a
+        # consumer acting on "new" -- the ordinary "a window opened, do
+        # X" handler -- fired once per already-open window on niri alone.
+        # The snapshot is not wasted: `_changes` keeps it whole, and
+        # `wait_for_window` reads it as its existing-window source.
+        gui = NiriBackend(FakeNiri(events=[]))
+        self.assertEqual(list(gui.window_events()), [])
+
+    def test_a_window_that_opens_after_the_subscription_is_still_new(self):
+        # The other half of the rule above: suppressing the snapshot must
+        # not suppress a real open.
+        opened = {"WindowOpenedOrChanged": {"window": dict(NIRI_WINDOWS[0], id=99)}}
+        gui = NiriBackend(FakeNiri(windows=NIRI_WINDOWS, events=[opened]))
+        events = list(gui.window_events())
+        self.assertEqual([e.change for e in events], ["new"])
+        self.assertEqual(events[0].window.handle, 99)
+
+    def test_a_window_in_the_snapshot_changing_later_is_a_title_not_a_new(self):
+        # The snapshot still counts as the first sighting even though it is
+        # not reported, so a WindowOpenedOrChanged for one of those ids is
+        # a change to a window the subscriber already knew about -- the
+        # same seeding `win32.Win32Backend.window_events` does with
+        # `known`.
+        renamed = dict(NIRI_WINDOWS[0], title="v")
+        changed = {"WindowOpenedOrChanged": {"window": renamed}}
+        gui = NiriBackend(FakeNiri(windows=NIRI_WINDOWS[:1], events=[changed]))
+        self.assertEqual([e.change for e in gui.window_events()], ["title"])
+
+    def test_wait_for_window_finds_an_existing_window_through_the_snapshot(self):
+        # No separate windows() scan at all now: the stream's own opening
+        # snapshot is the existing-windows source, which removes the gap
+        # between scanning and subscribing rather than narrowing it.
+        transport = FakeNiri()
+        calls = []
+        original = transport.windows
+
+        def counting_windows():
+            calls.append(1)
+            return original()
+
+        transport.windows = counting_windows
+        gui = NiriBackend(transport)
+        self.assertEqual(gui.wait_for_window("Fire.*").title, "Firefox")
+        self.assertEqual(calls, [])
+
+    def test_a_zero_timeout_still_gets_one_look_at_the_window_list(self):
+        """From PR #91 review: the snapshot route cannot answer a zero budget.
+
+        `Session._poll_until` calls its producer before it tests the
+        deadline, so every other backend answers `timeout=0` with exactly
+        one look -- sway's event-based version keeps that by scanning beside
+        its subscription. This one has no scan, and the snapshot it reads
+        instead arrives only after a socket is opened and acknowledged, so
+        an already-open window came back as None.
+        """
+        transport = FakeNiri()
+        gui = NiriBackend(transport)
+        found = gui.wait_for_window("Fire.*", timeout=0)
+        self.assertIsNotNone(found, "a zero budget missed an open window")
+        self.assertEqual(found.title, "Firefox")
+        self.assertEqual(transport.streams, [], "no stream for a zero budget")
+
+    def test_a_zero_timeout_with_no_match_answers_none_without_a_stream(self):
+        transport = FakeNiri()
+        gui = NiriBackend(transport)
+        self.assertIsNone(gui.wait_for_window("NoSuchWindow", timeout=0))
+        self.assertEqual(transport.streams, [])
+
+    def test_a_positive_wait_still_uses_the_snapshot_rather_than_a_scan(self):
+        # The exception must stay an exception: a positive wait keeps the
+        # one-source-one-instant property the snapshot route exists for.
+        transport = FakeNiri()
+        calls = []
+        original = transport.windows
+        transport.windows = lambda: (calls.append(1), original())[1]
+        gui = NiriBackend(transport)
+        self.assertEqual(gui.wait_for_window("Fire.*", timeout=5).title, "Firefox")
+        self.assertEqual(calls, [])
+
+    def test_wait_for_window_releases_the_stream_on_its_early_return(self):
+        # The match is usually in the very first item -- the opening
+        # snapshot -- so this method returns out of the middle of the
+        # stream almost every time, and what it abandons there holds a
+        # second niri socket or a `niri msg event-stream` subprocess. Left
+        # to garbage collection it is released on CPython and nowhere else,
+        # which is the reason the sway, GNOME Shell and KWin versions of
+        # this method each got a `contextlib.closing` of their own.
+        transport = FakeNiri()
+        gui = NiriBackend(transport)
+        self.assertEqual(gui.wait_for_window("Fire.*").title, "Firefox")
+        self.assertEqual(len(transport.streams), 1)
+        self.assertTrue(
+            transport.streams[0].closed,
+            "the subscription outlived the call that opened it",
+        )
+
+    def test_window_events_releases_the_stream_when_it_ends(self):
+        # The other door to the same stream: run to exhaustion rather than
+        # returning early, and the release still has to happen.
+        transport = FakeNiri(windows=[], events=NIRI_EVENTS)
+        gui = NiriBackend(transport)
+        self.assertTrue(list(gui.window_events()))
+        self.assertTrue(transport.streams[0].closed)
+
+    def test_the_snapshot_keeps_the_last_of_several_same_titled_windows(self):
+        # Same convention as everywhere else -- Session.find_window is
+        # find_windows(...)[-1] over windows() -- so the snapshot is read
+        # in windows()' own order, focused last, and the last match wins.
+        duplicates = [
+            {**NIRI_WINDOWS[0], "id": 7, "title": "Untitled Document"},
+            {**NIRI_WINDOWS[1], "id": 8, "title": "Calculator"},
+            {**NIRI_WINDOWS[0], "id": 9, "title": "Untitled Document"},
+        ]
+        gui = NiriBackend(FakeNiri(windows=duplicates))
+        self.assertEqual(gui.wait_for_window("Untitled Document").handle, 9)
 
     def test_wait_for_window_takes_the_last_of_several_same_titled_windows(self):
         # Session.find_window is find_windows(...)[-1] over this same
@@ -727,6 +1038,122 @@ class TestNiri(unittest.TestCase):
         ]
         gui = NiriBackend(FakeNiri(windows=duplicates))
         self.assertEqual(gui.wait_for_window("Untitled Document").handle, 9)
+
+
+class TestNiriWritesRefuseAStaleHandle(unittest.TestCase):
+    """A write aimed at a window niri no longer has must say so.
+
+    Every other backend here spells a stale handle `WindowNotFound` --
+    sway's `_command` calls a silent success "the one outcome a caller
+    cannot afford to misread" -- while niri's activate/close/resize handed
+    the action straight to the transport: a window that had closed came
+    back as a normal return, or, where niri answered its `Err` arm, as a
+    bare `OSError` from inside `_niri_reply` that nothing above typed.
+    """
+
+    def test_activate_on_a_window_niri_no_longer_lists_is_window_not_found(self):
+        transport = FakeNiri(windows=[])
+        gui = NiriBackend(transport)
+        with self.assertRaises(WindowNotFound):
+            gui.activate_window(7)
+        # And nothing was sent: a request for a window that is gone is not
+        # a request worth making.
+        self.assertEqual(transport.actions, [])
+
+    def test_close_on_a_window_niri_no_longer_lists_is_window_not_found(self):
+        transport = FakeNiri(windows=[])
+        gui = NiriBackend(transport)
+        with self.assertRaises(WindowNotFound):
+            gui.close_window(7)
+        self.assertEqual(transport.actions, [])
+
+    def test_resize_on_a_window_niri_no_longer_lists_is_window_not_found(self):
+        transport = FakeNiri(windows=[])
+        gui = NiriBackend(transport)
+        with self.assertRaises(WindowNotFound):
+            gui.resize_window(7, 800, 600)
+        self.assertEqual(transport.actions, [])
+
+    def test_a_live_window_is_still_acted_on(self):
+        transport = FakeNiri()
+        gui = NiriBackend(transport)
+        gui.activate_window(7)
+        self.assertEqual(transport.actions, [("FocusWindow", {"id": 7})])
+
+    def _refusing(self, message):
+        """A niri transport whose action raises the transport's own OSError."""
+        transport = FakeNiri()
+
+        def refuse(name, **arguments):
+            raise OSError(message)
+
+        transport.action = refuse
+        return NiriBackend(transport)
+
+    def test_a_refusal_naming_a_missing_window_is_window_not_found(self):
+        # The window was listed a round trip ago and is gone by the time the
+        # action lands -- the race the pre-check cannot close, which is why
+        # the reply is classified too.
+        gui = self._refusing("niri refused the request: no such window id 7")
+        with self.assertRaises(WindowNotFound):
+            gui.close_window(7)
+
+    def test_any_other_refusal_is_a_typed_error_not_a_bare_oserror(self):
+        gui = self._refusing("niri refused the request: something else entirely")
+        with self.assertRaises(PyGUITestError) as caught:
+            gui.activate_window(7)
+        self.assertNotIsInstance(caught.exception, WindowNotFound)
+        self.assertIn("something else entirely", str(caught.exception))
+
+    def test_the_second_axis_of_a_resize_is_typed_too(self):
+        # resize_window sends two actions, and only the first used to be
+        # reached by anything resembling error handling.
+        transport = FakeNiri()
+        original = transport.action
+
+        def refuse_height(name, **arguments):
+            if name == "SetWindowHeight":
+                raise OSError("niri refused the request: no such window")
+            return original(name, **arguments)
+
+        transport.action = refuse_height
+        gui = NiriBackend(transport)
+        with self.assertRaises(WindowNotFound):
+            gui.resize_window(7, 800, 600)
+
+
+class TestSwayCLIRefusalsAreTyped(unittest.TestCase):
+    """`swaymsg` exits non-zero on a refusal; the exit must not be the answer.
+
+    The socket transport hands back a per-command success flag, which
+    `_command` classifies -- "No matching node." is `WindowNotFound`,
+    anything else `PyGUITestError`. The CLI fallback reports the same
+    refusals by exiting non-zero, which `SwayCLI._run` raises as a bare
+    `OSError`, so the same close on the same vanished window came back
+    untyped on this transport alone.
+    """
+
+    def _gui(self, detail):
+        """A CLI-transport sway backend whose swaymsg fails with `detail`."""
+
+        def runner(argv):
+            if argv[:3] == ["swaymsg", "-t", "get_tree"]:
+                return json.dumps(SWAY_TREE)
+            raise OSError(f"{' '.join(argv)} failed: {detail}")
+
+        return for_tool("swaymsg", runner=runner)
+
+    def test_no_matching_node_is_window_not_found(self):
+        gui = self._gui("No matching node.")
+        with self.assertRaises(WindowNotFound):
+            gui.close_window(gui.windows()[0])
+
+    def test_any_other_failure_is_a_typed_error(self):
+        gui = self._gui("Invalid command")
+        with self.assertRaises(PyGUITestError) as caught:
+            gui.activate_window(gui.windows()[0])
+        self.assertNotIsInstance(caught.exception, WindowNotFound)
+        self.assertIn("Invalid command", str(caught.exception))
 
 
 class TestHyprland(unittest.TestCase):
@@ -833,6 +1260,138 @@ class TestHyprland(unittest.TestCase):
         gui = self._on_workspaces(first=1, second=1)
         self.assertEqual(gui.window_at(1000, 100).title, "Firefox")
 
+    def test_a_quarter_turned_output_reports_the_axes_it_occupies(self):
+        # Measured on Omarchy, VGA-1 1920x1080 at scale 1, turned 90
+        # degrees: hyprctl still answered width=1920 height=1080 with
+        # transform=1 -- the UNROTATED panel mode -- while a maximized
+        # window on that desktop measured 1056x1870, a portrait layout.
+        # So screens() reported landscape for a portrait display. This is
+        # the opposite of KScreen, whose `size` arrives pre-rotated, which
+        # is why swapping there was a double-swap and swapping here is the
+        # fix: the fixture is the real capture, not the other API's shape.
+        transport = FakeHyprland()
+        transport.monitors = lambda: [
+            {"name": "VGA-1", "width": 1920, "height": 1080, "scale": 1, "transform": 1}
+        ]
+        (screen,) = HyprlandBackend(transport).screens()
+        self.assertEqual((screen.width, screen.height), (1080, 1920))
+
+    def test_the_flipped_quarter_turns_swap_too_and_the_rest_do_not(self):
+        # Hyprland numbers transforms as Wayland does: 0 normal, 1/2/3 the
+        # turns, 4-7 those flipped. The odd values are the quarter turns.
+        for transform, expected in (
+            (0, (1920, 1080)),
+            (1, (1080, 1920)),
+            (2, (1920, 1080)),
+            (3, (1080, 1920)),
+            (4, (1920, 1080)),
+            (5, (1080, 1920)),
+            (6, (1920, 1080)),
+            (7, (1080, 1920)),
+            (None, (1920, 1080)),  # saying nothing is not a turn
+            ("left", (1920, 1080)),  # nor is a spelling this does not know
+            (True, (1920, 1080)),  # a bool is not a transform
+        ):
+            with self.subTest(transform=transform):
+                transport = FakeHyprland()
+                transport.monitors = lambda t=transform: [
+                    {
+                        "name": "VGA-1",
+                        "width": 1920,
+                        "height": 1080,
+                        "scale": 1,
+                        "transform": t,
+                    }
+                ]
+                (screen,) = HyprlandBackend(transport).screens()
+                self.assertEqual((screen.width, screen.height), expected)
+
+    def test_a_turned_and_scaled_output_is_swapped_before_it_is_divided(self):
+        transport = FakeHyprland()
+        transport.monitors = lambda: [
+            {
+                "name": "DP-1",
+                "width": 2560,
+                "height": 1440,
+                "scale": 2.0,
+                "transform": 3,
+            }
+        ]
+        (screen,) = HyprlandBackend(transport).screens()
+        self.assertEqual((screen.width, screen.height), (720, 1280))
+
+    def test_screens_report_the_logical_size_a_scaled_monitor_occupies(self):
+        # hyprctl's width/height are the monitor's *mode* -- physical
+        # pixels -- while `geometry`, `move_window` and `window_at` all
+        # work in Hyprland's logical layout space, which is the mode over
+        # the scale. Reporting the mode put Screen.width and geometry() in
+        # different units on a scaled output, against the same-unit promise
+        # base.Screen makes. The scale is still reported, so the mode can
+        # be multiplied back.
+        transport = FakeHyprland()
+        transport.monitors = lambda: [
+            {"name": "DP-1", "width": 2560, "height": 1440, "scale": 2.0}
+        ]
+        (screen,) = HyprlandBackend(transport).screens()
+        self.assertEqual(screen.size, (1280, 720))
+        self.assertEqual(screen.scale, 2.0)
+
+    def test_an_unscaled_monitor_is_reported_exactly_as_hyprland_gives_it(self):
+        (screen,) = self.gui.screens()
+        self.assertEqual(screen.size, (2560, 1440))
+        self.assertEqual(screen.scale, 1.0)
+
+    def test_a_fractional_scale_divides_evenly_on_this_panel(self):
+        # 1.25 on a 1920x1080 panel is 1536x864, exactly -- which is why
+        # this one says nothing about rounding, despite having been named
+        # for it. The test below is the one that does.
+        transport = FakeHyprland()
+        transport.monitors = lambda: [
+            {"name": "DP-1", "width": 1920, "height": 1080, "scale": 1.25}
+        ]
+        (screen,) = HyprlandBackend(transport).screens()
+        self.assertEqual(screen.size, (1536, 864))
+
+    def test_a_size_that_does_not_divide_evenly_is_rounded_not_truncated(self):
+        # The case that tells the two apart. 1280/1.2 is 1066.67 and 800/1.2
+        # is 666.67 -- the far side of the halfway point, where truncating
+        # loses a pixel off each edge a caller is aiming at. Every other
+        # fixture here divides exactly or lands below .5, so none of them
+        # could fail against `int(size / scale)`.
+        #
+        # `kscreen._logical` is the same function and has the same case;
+        # `cosmic._Output.logical_width` deliberately floors instead, since
+        # a logical size there is crop input. This is the assertion that
+        # would notice one of the three drifting into another.
+        transport = FakeHyprland()
+        transport.monitors = lambda: [
+            {"name": "DP-1", "width": 1280, "height": 800, "scale": 1.2}
+        ]
+        (screen,) = HyprlandBackend(transport).screens()
+        self.assertEqual(screen.size, (1067, 667))
+        self.assertNotEqual(screen.size, (1066, 666))  # truncated
+
+    def test_a_monitor_reporting_no_scale_is_left_alone(self):
+        transport = FakeHyprland()
+        transport.monitors = lambda: [{"name": "DP-1", "width": 1920, "height": 1080}]
+        (screen,) = HyprlandBackend(transport).screens()
+        self.assertEqual(screen.size, (1920, 1080))
+
+    def test_a_scale_that_is_not_a_number_at_all_is_left_alone_too(self):
+        # `kscreen._logical` absorbs this case; these two are read side by
+        # side, so a reader should not have to check which of them is the
+        # forgiving one. A `TypeError` out of `screens()` for a field a
+        # compositor filled with something unexpected is the wrong failure
+        # for a purely informational call.
+        for nonsense in ("nope", None, [2]):
+            with self.subTest(scale=nonsense):
+                transport = FakeHyprland()
+                transport.monitors = lambda scale=nonsense: [
+                    {"name": "DP-1", "width": 1920, "height": 1080, "scale": scale}
+                ]
+                (screen,) = HyprlandBackend(transport).screens()
+                self.assertEqual(screen.size, (1920, 1080))
+
     def test_viewable_without_workspace_fields_reads_mapped_and_hidden_only(self):
         # A daemon or transport that reports no workspaces anywhere leaves
         # nothing to compare against, and the answer is not invented.
@@ -851,6 +1410,122 @@ class TestParsingFailures(unittest.TestCase):
     def test_cli_fallback_still_wraps_a_transport(self):
         backend = for_tool("swaymsg", runner=lambda argv: json.dumps(SWAY_TREE))
         self.assertEqual([w.title for w in backend.windows()], ["vim", "Firefox"])
+
+
+class TestWindowEventsIsLazyOnEveryBackend(unittest.TestCase):
+    """`window_events` is a generator function wherever a backend defines one.
+
+    A package-wide conformance check, because the thing it pins cannot be
+    seen from any one backend's own tests: `Session.window_events` is a
+    single pass-through documented without naming a platform, so the moment
+    a subscription opens has to be the same moment everywhere. It drifted
+    exactly that way -- three backends subscribing at the call and three at
+    the first `next()` -- and every per-backend test stayed green, since
+    each one only ever asked about its own.
+
+    Lazy is the side the policy settles on. These subscriptions are real
+    resources (a second sway socket, a D-Bus match and GLib source, a
+    system-wide WinEvent hook) and an iterator a caller takes and abandons
+    must not hold one until it is garbage collected; the capability refusal
+    belongs where every other operation raises it. No backend needs the
+    public call to be eager, because the only caller that must subscribe
+    before it looks at the desktop is `wait_for_window`, which reaches a
+    private eager pair instead -- `_subscribe_window_events` plus
+    `_window_event_stream` on sway, GNOME Shell, KWin and win32.
+    """
+
+    EXEMPT = {
+        # The raising stub every backend inherits: it refuses and never
+        # yields, so there is no subscription whose opening could drift.
+        ("base", "GUIBackend"),
+        # Generated dispatch, not an implementation: it hands back whatever
+        # the member that serves WINDOW_EVENTS answered, and making it a
+        # generator would add a layer that re-yields someone else's events.
+        ("composite", "CompositeBackend"),
+    }
+
+    def _definitions(self):
+        """Every (module, class, function) defining its own window_events."""
+        import importlib
+        import inspect
+        import pkgutil
+
+        from pyguitest import backends
+        from pyguitest.backends.base import GUIBackend
+
+        found = []
+        for found_module in pkgutil.iter_modules(backends.__path__):
+            name = found_module.name
+            try:
+                module = importlib.import_module(f"pyguitest.backends.{name}")
+            except ImportError:  # pragma: no cover - an optional dependency
+                continue
+            for attribute in vars(module).values():
+                if not inspect.isclass(attribute):
+                    continue
+                if attribute.__module__ != module.__name__:
+                    continue
+                if not issubclass(attribute, GUIBackend):
+                    continue
+                own = attribute.__dict__.get("window_events")
+                if own is not None:
+                    found.append((name, attribute.__name__, own))
+        return found
+
+    def test_every_definition_is_a_generator_function(self):
+        import inspect
+
+        checked = []
+        for module, backend, function in self._definitions():
+            if (module, backend) in self.EXEMPT:
+                continue
+            checked.append(backend)
+            with self.subTest(backend=backend):
+                self.assertTrue(
+                    inspect.isgeneratorfunction(function),
+                    f"{module}.{backend}.window_events subscribes at call "
+                    "time; the public call must be a generator function, "
+                    "with any eager subscribe kept private for "
+                    "wait_for_window -- see this class's docstring",
+                )
+        # Not a vacuous pass: the sweep has to have found the backends that
+        # actually serve WINDOW_EVENTS. Named rather than counted, so a
+        # backend losing its implementation shows up here.
+        self.assertEqual(
+            sorted(checked),
+            [
+                "CosmicBackend",
+                "GnomeShellBackend",
+                "KWinEventsBackend",
+                "NiriBackend",
+                "SwayBackend",
+                "Win32Backend",
+            ],
+        )
+
+    def test_the_exempt_definitions_are_still_what_they_claim_to_be(self):
+        # An exemption that stopped matching reality would hide a real
+        # drift: the stub must still refuse, and the composite's must still
+        # be the generated forward rather than an implementation.
+        from pyguitest.backends import composite
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.capabilities import CapabilitySet
+
+        class Bare(GUIBackend):
+            name = "bare"
+            capabilities = property(lambda self: CapabilitySet())
+
+        with self.assertRaises(CapabilityUnsupported):
+            Bare().window_events()
+        # Routed rather than implemented: the name is in the dispatch table
+        # and the attribute is the factory's own closure (`co_name` survives
+        # the rename the factory gives it), so there is no subscription of
+        # its own to open early or late.
+        self.assertIn("window_events", composite._DISPATCH)
+        self.assertEqual(
+            composite.CompositeBackend.__dict__["window_events"].__code__.co_name,
+            "method",
+        )
 
 
 class TestCompositorSelection(unittest.TestCase):
@@ -909,10 +1584,6 @@ class TestCompositorSelection(unittest.TestCase):
             self.assertIsNone(for_compositor(Compositor.WLROOTS))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 SUBSCRIBE_EVENTS = [
     {
         "change": "new",
@@ -966,7 +1637,21 @@ class TestWindowEvents(unittest.TestCase):
         self.assertEqual(found.handle, 8)
 
     def test_wait_matches_a_window_that_appears_later(self):
-        found = self.gui.wait_for_window("Untitled")
+        # The tree gains the window between the scan and the event, which
+        # is what really happens when one opens: a fixture whose tree
+        # never gains it is a window that opened and closed again, and
+        # TestTheWaitDoesNotReturnAWindowThatHasAlreadyClosed is where
+        # that belongs.
+        gui = SwayBackend(
+            FakeSway(
+                trees=[
+                    SWAY_TREE,
+                    _sway_tree_plus(_sway_view(11, "Untitled - Editor")),
+                ],
+                events=SUBSCRIBE_EVENTS,
+            )
+        )
+        found = gui.wait_for_window("Untitled")
         self.assertEqual(found.title, "Untitled - Editor")
 
     def test_wait_takes_the_last_of_several_same_titled_windows(self):
@@ -1005,7 +1690,18 @@ class TestWindowEvents(unittest.TestCase):
         self.assertEqual(gui.wait_for_window("Untitled Document").handle, 9)
 
     def test_wait_matches_a_title_change(self):
-        found = self.gui.wait_for_window(r"README\.md")
+        # Same window, renamed rather than opened -- and still listed when
+        # the match is checked; see the comment above.
+        gui = SwayBackend(
+            FakeSway(
+                trees=[
+                    SWAY_TREE,
+                    _sway_tree_plus(_sway_view(11, "README.md - Editor")),
+                ],
+                events=SUBSCRIBE_EVENTS,
+            )
+        )
+        found = gui.wait_for_window(r"README\.md")
         self.assertEqual(found.handle, 11)
 
     def test_wait_returns_none_when_the_stream_ends_without_a_match(self):
@@ -1016,6 +1712,205 @@ class TestWindowEvents(unittest.TestCase):
         # caller waiting on a window that never appears blocked forever.
         found = self.gui.wait_for_window("NoSuchWindow", timeout=0.05)
         self.assertIsNone(found)
+
+    def test_the_subscription_is_established_before_the_existing_scan(self):
+        # The gap: the scan came first and the subscription second, so a
+        # window that opened in between was in neither -- not in the list
+        # that had already been read, and not in a stream that was not yet
+        # listening -- and the call waited out its whole timeout for an
+        # event that had been and gone. Asking in the other order leaves no
+        # instant where nothing is watching.
+        #
+        # The order of the two calls is all this measures. Whether the
+        # subscription is *registered* by the time `subscribe` returns
+        # belongs to the transports and is pinned there: over real framing
+        # by test_ipc's subscribe-acknowledgement tests for `SwaySocket`,
+        # and by test_the_cli_subscription_is_confirmed_before_it_is_handed_back
+        # for `SwayCLI`, whose only acknowledgement is the i3 IPC `tick`.
+        # This fake answers instantly, as no compositor does.
+        transport = FakeSway(events=SUBSCRIBE_EVENTS)
+        SwayBackend(transport).wait_for_window("Untitled")
+        self.assertEqual(transport.calls[:2], ["subscribe", "get_tree"])
+
+    def test_the_subscription_is_still_established_on_the_existing_path(self):
+        # Subscribing first means subscribing even where the scan answers
+        # at once; what must not happen is the subscription outliving the
+        # call. See TestSubscriptionUsesASeparateSocket for the closing.
+        transport = FakeSway(events=SUBSCRIBE_EVENTS)
+        gui = SwayBackend(transport)
+        self.assertEqual(gui.wait_for_window("Firefox").handle, 8)
+        self.assertEqual(transport.calls[:2], ["subscribe", "get_tree"])
+
+
+class TestTheWaitDoesNotReturnAWindowThatHasAlreadyClosed(unittest.TestCase):
+    """A queued `new` can name a window that is already gone.
+
+    Measured live, headless sway 1.12 (2026-12-07): subscribe on a second
+    socket, open a `foot` window, wait for it in `get_tree`, kill it, wait
+    for it to leave `get_tree` -- and only then read the subscription. The
+    backlog yields `new`, `title`, `focus` and `close` for that window, in
+    that order, and the first three name an id `get_tree` no longer lists.
+    End to end on the same session, with the open-and-close performed
+    between the subscription and the scan (where the race really sits),
+    `wait_for_window("ProbeA2", timeout=8)` returned
+    `Window('ProbeA2', app_id='foot', pid=707435)` after 0.1 s, whose
+    `geometry()` immediately raised `WindowNotFound: no window with id 7`.
+
+    So the queued match is validated against the window list before it is
+    returned -- the same question `cosmic.window_events` answers from its
+    own `closed` flag, asked here the only way this transport can ask it.
+    `window_events` itself is deliberately *not* validated (see
+    `test_events_are_parsed_in_order`, where the default tree holds none
+    of the ids it reports): there is no local state to consult, so it
+    would cost a round trip per event, and the `close` that follows tells
+    a subscriber the truth anyway. The wait is the one place a stale
+    handle escapes to a caller as an answer.
+    """
+
+    def test_a_queued_new_for_a_window_that_has_gone_is_not_returned(self):
+        transport = FakeSway(
+            events=[
+                _sway_event("new", 11, "Untitled - Editor"),
+                _sway_event("close", 11, "Untitled - Editor"),
+            ]
+        )
+        self.assertIsNone(SwayBackend(transport).wait_for_window("Untitled"))
+
+    def test_a_match_the_scan_missed_but_that_is_still_open_is_returned(self):
+        # The ordinary case the validation must not break: the window
+        # opened after the scan read the tree, so the event is the only
+        # notice of it -- and the re-read finds it.
+        transport = FakeSway(
+            trees=[SWAY_TREE, _sway_tree_plus(_sway_view(11, "Untitled - Editor"))],
+            events=[_sway_event("new", 11, "Untitled - Editor")],
+        )
+        found = SwayBackend(transport).wait_for_window("Untitled")
+        self.assertEqual(found.handle, 11)
+        self.assertEqual(found.title, "Untitled - Editor")
+
+    def test_a_spent_budget_takes_the_event_at_its_word(self):
+        """The check is a `get_tree`, under its own ten-second timeout.
+
+        With the caller's budget gone there is no time to ask, so it is
+        skipped rather than overrunning the timeout the wait documents --
+        the same guard `GnomeShellBackend` and `KWinEventsBackend` apply.
+        Unverified is not "gone": the event said the window was there, and
+        the alternative is discarding a real match on the way out.
+
+        Asked of `_still_open` directly, because moving the clock far
+        enough to expire the budget also expires the event stream's own
+        deadline and leaves nothing to recheck.
+        """
+        # The default tree does not list id 11, so a check that runs at
+        # all answers "gone".
+        transport = FakeSway()
+        gui = SwayBackend(transport)
+        window = Window(handle=11, backend=gui, title="Untitled - Editor")
+        self.assertFalse(gui._still_open(window))
+        reads = transport.calls.count("get_tree")
+        self.assertTrue(gui._still_open(window, deadline=time.monotonic() - 1))
+        self.assertEqual(
+            transport.calls.count("get_tree"),
+            reads,
+            "a spent budget still read the tree",
+        )
+
+    def test_the_liveness_check_is_capped_at_the_remaining_budget(self):
+        """The skip is not enough on its own, as it was not for GNOME.
+
+        With any budget left at all, however little, the `get_tree` used to
+        go out under `ipc.DEFAULT_TIMEOUT` -- so a sway slow to answer could
+        spend ten seconds inside a wait documented as lasting a hundred
+        milliseconds. CodeRabbit raised it twice on PR #91. The budget has
+        to reach the transport, and only the value arriving there shows it.
+        """
+        transport = FakeSway()
+        gui = SwayBackend(transport)
+        window = Window(handle=11, backend=gui, title="Untitled - Editor")
+        deadline = time.monotonic() + 0.1
+        gui._still_open(window, deadline=deadline)
+        self.assertEqual(
+            transport.tree_deadlines[-1],
+            deadline,
+            "the caller's budget never reached the transport",
+        )
+        # And an unbounded caller still gets the ambient default rather than
+        # a budget invented here.
+        gui._still_open(window)
+        self.assertIsNone(transport.tree_deadlines[-1])
+
+    def test_a_transport_that_times_out_takes_the_event_at_its_word(self):
+        # A bound that expires is a check that did not run, which is the
+        # reading every sibling backend gives an unverified scan: the match
+        # the event reported must not be dropped because sway was slow.
+        class Stalling(FakeSway):
+            def get_tree(self, deadline=None):
+                raise TimeoutError("sway did not answer inside the budget")
+
+        gui = SwayBackend(Stalling())
+        window = Window(handle=11, backend=gui, title="Untitled - Editor")
+        self.assertTrue(
+            gui._still_open(window, deadline=time.monotonic() + 0.1),
+            "a timed-out check discarded a live match",
+        )
+
+    def test_the_wait_goes_on_after_a_match_that_had_already_closed(self):
+        # "If its handle is gone, continue waiting within the original
+        # deadline": the second Editor is the answer, not None.
+        transport = FakeSway(
+            trees=[
+                SWAY_TREE,
+                SWAY_TREE,
+                _sway_tree_plus(_sway_view(12, "Untitled - Editor")),
+            ],
+            events=[
+                _sway_event("new", 11, "Untitled - Editor"),
+                _sway_event("close", 11, "Untitled - Editor"),
+                _sway_event("new", 12, "Untitled - Editor"),
+            ],
+        )
+        self.assertEqual(SwayBackend(transport).wait_for_window("Untitled").handle, 12)
+
+    def test_the_window_list_is_only_re_read_for_a_match(self):
+        # One extra round trip per *matching* event, not per event: the
+        # cost lands on the call that is about to return.
+        transport = FakeSway(events=SUBSCRIBE_EVENTS)
+        SwayBackend(transport).wait_for_window("NoSuchWindow")
+        self.assertEqual(transport.calls, ["subscribe", "get_tree"])
+
+
+class TestTheSubscriptionsPayloadsAreClosedToo(unittest.TestCase):
+    """Closing the WindowEvent stream has to reach the transport's payloads.
+
+    The payload stream is what owns the subscription's real resource -- a
+    `swaymsg -t subscribe` child for `ipc.SwayCLI`, the socket's streaming
+    mode for `ipc.SwaySocket` -- and `ipc` primes it precisely so that
+    closing it runs the `finally` that releases them. Nothing closed it:
+    `_window_event_stream`'s own `finally` released the *transport* and
+    left the payloads to reference counting, "which is exactly what
+    `SwayBackend.wait_for_window`'s early return ... says it is not
+    relying on" (`ipc.SwayCLI._payloads`). The fake holds its streams, so
+    a collection cannot stand in for a deliberate close here.
+    """
+
+    def test_the_early_return_closes_the_payloads(self):
+        transport = FakeSway(events=SUBSCRIBE_EVENTS)
+        gui = SwayBackend(transport)
+        self.assertEqual(gui.wait_for_window("Firefox").handle, 8)
+        self.assertTrue(transport.subscriptions[0].closed)
+
+    def test_an_abandoned_event_stream_closes_the_payloads(self):
+        transport = FakeSway(events=SUBSCRIBE_EVENTS)
+        events = SwayBackend(transport).window_events()
+        next(events)
+        self.assertFalse(transport.subscriptions[0].closed)
+        events.close()
+        self.assertTrue(transport.subscriptions[0].closed)
+
+    def test_a_stream_read_to_the_end_closes_the_payloads(self):
+        transport = FakeSway(events=SUBSCRIBE_EVENTS)
+        self.assertTrue(list(SwayBackend(transport).window_events()))
+        self.assertTrue(transport.subscriptions[0].closed)
 
 
 class TestSubscriptionUsesASeparateSocket(unittest.TestCase):
@@ -1048,6 +1943,98 @@ class TestSubscriptionUsesASeparateSocket(unittest.TestCase):
         with mock.patch("pyguitest.ipc.SwaySocket", side_effect=OSError("busy")):
             events = list(self.gui.window_events())
         self.assertEqual([e.change for e in events], ["new", "title", "close"])
+
+    def test_the_second_socket_is_closed_when_the_scan_answers_at_once(self):
+        # `wait_for_window` subscribes before it scans, so the early return
+        # on an already-open window now has a live subscription to drop --
+        # `contextlib.closing` is what drops it. Left to garbage collection
+        # the second connection stayed open for as long as the generator
+        # object did, which on a long-running suite is every call's worth
+        # of them.
+        from unittest import mock
+
+        second = FakeSway(events=SUBSCRIBE_EVENTS)
+        second.close = mock.Mock()
+        with mock.patch("pyguitest.ipc.SwaySocket", return_value=second):
+            found = self.gui.wait_for_window("Firefox")
+        self.assertEqual(found.handle, 8)
+        second.close.assert_called_once()
+
+    def test_the_public_call_opens_no_socket_until_it_is_iterated(self):
+        # The policy the public `window_events` keeps on every backend: it
+        # is a generator function, so an iterator a caller takes and never
+        # reads from holds no second connection at all -- nothing to leak,
+        # and nothing to release. `wait_for_window` is the only caller that
+        # needs the subscription up front, and it uses the private pair.
+        from unittest import mock
+
+        with mock.patch("pyguitest.ipc.SwaySocket") as make_socket:
+            events = self.gui.window_events()
+            events.close()
+        make_socket.assert_not_called()
+
+    def test_a_started_generator_that_is_abandoned_closes_its_socket(self):
+        # Once it *has* been started the socket is open, and closing or
+        # dropping the iterator has to release it. The stream is primed one
+        # step before it is handed over, which is what arms its `finally`:
+        # a generator that never ran executes no cleanup at all.
+        from unittest import mock
+
+        second = FakeSway(events=SUBSCRIBE_EVENTS)
+        second.close = mock.Mock()
+        with mock.patch("pyguitest.ipc.SwaySocket", return_value=second):
+            events = self.gui.window_events()
+            next(events)
+            second.close.assert_not_called()
+            events.close()
+        second.close.assert_called_once()
+
+    def test_a_subscribe_that_fails_releases_the_socket_it_opened(self):
+        # The window between opening the second connection and handing it
+        # back: `_subscription_transport` has already connected, and the
+        # SUBSCRIBE that follows is the part that can fail -- a refusal, or
+        # a deadline that expires waiting for its acknowledgement. Without
+        # the release the connection survives the raise with no owner, and
+        # a caller retrying a bounded `wait_for_window` leaks one per
+        # attempt. The error itself still has to arrive intact.
+        from unittest import mock
+
+        second = FakeSway()
+        second.close = mock.Mock()
+        second.subscribe = mock.Mock(side_effect=OSError("refused"))
+        with mock.patch("pyguitest.ipc.SwaySocket", return_value=second):
+            with self.assertRaises(OSError):
+                self.gui._subscribe_window_events()
+        second.close.assert_called_once()
+
+    def test_an_interrupt_mid_subscribe_releases_the_socket_too(self):
+        # `except BaseException`, not `except Exception`, and deliberately:
+        # a Ctrl-C landing in the acknowledgement read is the likeliest way
+        # this path is ever taken, and it is not an Exception.
+        from unittest import mock
+
+        second = FakeSway()
+        second.close = mock.Mock()
+        second.subscribe = mock.Mock(side_effect=KeyboardInterrupt)
+        with mock.patch("pyguitest.ipc.SwaySocket", return_value=second):
+            with self.assertRaises(KeyboardInterrupt):
+                self.gui._subscribe_window_events()
+        second.close.assert_called_once()
+
+    def test_a_shared_transport_is_not_closed_when_subscribe_fails(self):
+        # The other half of the same guard: on a transport with no path
+        # there is no second connection, so the subscriber *is* the shared
+        # one and releasing it would take the backend's only transport down
+        # with a failed subscription. `_release` draws that line.
+        from unittest import mock
+
+        transport = FakeSway()
+        transport.close = mock.Mock()
+        transport.subscribe = mock.Mock(side_effect=OSError("refused"))
+        gui = SwayBackend(transport)
+        with self.assertRaises(OSError):
+            gui._subscribe_window_events()
+        transport.close.assert_not_called()
 
     def test_a_transport_with_no_path_needs_no_second_connection(self):
         # SwayCLI has no .path -- each subscribe() already spawns its own
@@ -1149,6 +2136,35 @@ class TestKdotool(unittest.TestCase):
 
         gui = KdotoolBackend(runner=failing_runner)
         self.assertEqual([w.app_id for w in gui.windows()], ["", ""])
+
+    def test_a_window_that_closes_mid_enumeration_does_not_kill_the_listing(self):
+        # windows() runs one `getwindowname` per handle, so a window that
+        # closes between the search and its own name lookup makes kdotool
+        # exit non-zero -- and took the whole listing with it, where the
+        # adjacent `getwindowclassname` lookup has always answered "".
+        from pyguitest.backends.windows import KdotoolBackend
+
+        def failing_runner(argv):
+            if argv[:3] == ["kdotool", "getwindowname", "{aaa-1}"]:
+                raise PyGUITestError("kdotool getwindowname failed (1): no such window")
+            return KDOTOOL.get(tuple(argv), "")
+
+        gui = KdotoolBackend(runner=failing_runner)
+        self.assertEqual(
+            [(w.handle, w.title) for w in gui.windows()],
+            [("{aaa-1}", ""), ("{bbb-2}", "Konsole")],
+        )
+
+    def test_the_active_windows_title_survives_the_same_race(self):
+        from pyguitest.backends.windows import KdotoolBackend
+
+        def failing_runner(argv):
+            if argv[:2] == ["kdotool", "getwindowname"]:
+                raise PyGUITestError("kdotool getwindowname failed (1): no such window")
+            return KDOTOOL.get(tuple(argv), "")
+
+        gui = KdotoolBackend(runner=failing_runner)
+        self.assertEqual(gui.active_window().title, "")
 
     def test_maximize_is_not_claimed(self):
         # kdotool's own README: windowstate is MISSING maximized_vert and
@@ -1337,3 +2353,7 @@ class TestHyprlandLuaDispatch(unittest.TestCase):
         self.gui.resize_window(address, 500, 400)
         self.assertIn("window.float", self.transport.dispatched[-2])
         self.assertIn("window.resize", self.transport.dispatched[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -229,7 +229,7 @@ class TestTheRoute(unittest.TestCase):
 
     def test_speed_is_even_across_legs_of_different_length(self):
         # Sampling per leg rather than by distance would spend half the
-        # events on the short leg, which is exactly the velocity artefact a
+        # events on the short leg, which is exactly the velocity artifact a
         # gesture recogniser would trip over.
         gui = session()
         gui.move_mouse(0, 0)

@@ -36,10 +36,10 @@ from urllib.parse import unquote, urlparse
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, PermissionRequired, PyGUITestError
-from ..png import png_size
 from . import crop as _crop
 from . import portalrequest as _portalrequest
-from .base import GUIBackend, check_region, fit_region
+from .base import GUIBackend, check_region
+from .capture import fit_to_capture
 
 __all__ = ["PortalCaptureBackend", "available"]
 
@@ -177,16 +177,21 @@ class PortalCaptureBackend(GUIBackend):
             if region is None:
                 shutil.copyfile(produced, path)
             else:
-                # The same fit every bounds-knowing capture path applies:
-                # without it, ImageMagick crops an overhanging rectangle to
-                # a silently smaller image on a zero exit -- and the
-                # covering in check_region can legitimately overhang by one
-                # pixel for an edge-flush fractional region. A portal
-                # screenshot that is somehow not a readable PNG falls
-                # through to the crop unchanged, as the tool path does.
-                size = png_size(produced)
-                if size is not None:
-                    region = fit_region(region, size, "screenshot the portal took")
+                # The same fit every bounds-knowing capture path applies,
+                # through the same implementation rather than a second copy
+                # of it: without the fit, ImageMagick crops an overhanging
+                # rectangle to a silently smaller image on a zero exit --
+                # and the covering in check_region can legitimately overhang
+                # by one pixel for an edge-flush fractional region.
+                #
+                # It also converts the rectangle, which matters most here.
+                # A region is logical and this image is device pixels, and
+                # on a scaled desktop the two are different units; the
+                # Screenshot portal is the capture path a scaled GNOME
+                # session is most likely to be on, since it needs nothing
+                # installed. See `fit_to_capture` for what the conversion
+                # is derived from and when it refuses instead.
+                region = fit_to_capture(produced, region, "screenshot the portal took")
                 _crop.crop(produced, region, path)
         finally:
             # The portal's own copy is ours to clean up -- it writes one

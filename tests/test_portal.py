@@ -18,7 +18,10 @@ if sys.platform == "win32":  # pragma: no cover - platform guard
 
 import contextlib
 import os
+import select
 import sys
+import threading
+import time
 import types
 import unittest
 import warnings
@@ -116,6 +119,13 @@ class FakeConnection:
         """Hand SelectionRead's descriptor over in non-blocking mode.
 
         What GNOME actually did, and what made `read()` answer None."""
+        self.non_blocking_write = False
+        """The same, for the pipe SelectionWrite hands over to be filled.
+
+        Measured on the read direction and assumed on this one, because
+        the portal makes no promise either way and both descriptors come
+        from the same place: a non-blocking write that fills the pipe
+        raises BlockingIOError rather than waiting."""
         self.offered_mimes = None
         """MIME types SelectionRead will answer, or None for "any".
 
@@ -214,6 +224,8 @@ class FakeConnection:
             self._own.append(read_fd)
             return FakeReply((7,)), FakeFDList({7: read_fd}, self.handed_out)
         # SelectionWrite: the portal hands us the *write* end to fill.
+        if self.non_blocking_write:
+            os.set_blocking(write_fd, False)
         self.written_to.append(read_fd)
         self._own.append(write_fd)
         return FakeReply((9,)), FakeFDList({9: write_fd}, self.handed_out)
@@ -239,10 +251,20 @@ class FakeFDList:
 
 
 class FakeContext:
-    """Stands in for GLib.MainContext, recording push/pop balance."""
+    """Stands in for GLib.MainContext, recording push/pop balance.
+
+    `invoke_full` is modelled as the queue it really is: it is how one
+    thread hands a callback to whichever loop is running on this context,
+    and what it queues is dispatched by `ServiceLoop.run` below rather
+    than here. A callback invoked into a context nobody is running yet
+    simply waits for one, which is the whole property the clipboard
+    teardown leans on.
+    """
 
     def __init__(self):
         self.depth = 0
+        self.invoked = []
+        self.woken = threading.Event()
 
     def push_thread_default(self):
         self.depth += 1
@@ -250,23 +272,66 @@ class FakeContext:
     def pop_thread_default(self):
         self.depth -= 1
 
+    def invoke_full(self, _priority, callback, *_args):
+        self.invoked.append(callback)
+        self.woken.set()
+
+    def drain(self):
+        """Hand back what was invoked, as a running loop would dispatch it."""
+        queued, self.invoked = self.invoked, []
+        self.woken.clear()
+        return queued
+
 
 class ServiceLoop:
-    """A GLib.MainLoop stand-in that a test drives instead of a thread."""
+    """A GLib.MainLoop stand-in that keeps real GLib's quit/run ordering.
+
+    `run()` blocks like the real one and dispatches whatever another
+    thread invoked into its context -- which is the only way a quit issued
+    while this loop is still being *entered* can land at all. A bare
+    `quit()` from outside, against a loop that has not reached `run()`
+    yet, is recorded and then dropped: `g_main_loop_run` sets the
+    `is_running` flag itself, after the quit cleared it. That is the race
+    being stood in for, so it is modelled rather than smoothed away --
+    a fake where a premature quit still worked could not tell the fix
+    from the bug.
+    """
+
+    GIVE_UP = 30.0
+    """Seconds `run()` waits before calling a lost quit a lost quit.
+
+    Long enough to stand in for "forever" in any test that just needs the
+    service running; a test that is *about* the lost quit shortens it on
+    the instance, so the failure lands in a moment rather than hanging."""
 
     def __init__(self, context):
         self._context = context
         self.ran = False
         self.quit_called = False
+        self._stop = threading.Event()
 
     def get_context(self):
         return self._context
 
     def run(self):
         self.ran = True
+        deadline = time.monotonic() + self.GIVE_UP
+        while not self._stop.is_set():
+            for callback in self._context.drain():
+                callback()
+            if self._stop.is_set():
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError(
+                    "run() was never quit: the quit arrived before the loop "
+                    "was running, and GLib dropped it"
+                )
+            self._context.woken.wait(0.01)
 
     def quit(self):
         self.quit_called = True
+        if self.ran:
+            self._stop.set()
 
 
 def install_fake_gi():
@@ -298,6 +363,7 @@ def install_fake_gi():
 
     GLib.timeout_add_seconds = timeout_add_seconds
     GLib.source_remove = source_remove
+    GLib.PRIORITY_DEFAULT = 0
     GLib.VariantType = types.SimpleNamespace(new=lambda spec: spec)
     GLib.MainContext = types.SimpleNamespace(new=FakeContext)
     GLib.MainLoop.new = staticmethod(lambda context, running: ServiceLoop(context))
@@ -385,6 +451,178 @@ class TestKeyboard(PortalTestCase):
         with self.assertRaises(ValueError):
             self.gui.press_key("nonexistent")
 
+    def test_the_documented_punctuation_keysym_names_resolve(self):
+        """`press_key("equal")` is the vocabulary this package teaches.
+
+        The gap this closes, and why it was invisible: a single `=` resolved
+        through the Latin-1 fallback, so the backend looked like it handled
+        punctuation while the *name* `equal` -- which `docs/input.md` teaches,
+        which `send_keys` builds chords from, and which every other backend
+        accepts -- raised `ValueError`. A backend advertising `KEY_EVENT` has
+        to take every name a caller may pass, and this one took a quarter of
+        them. It bites hardest here of all the backends: the portal is the
+        transport a generated Wayland script is told to use.
+        """
+        for name, char in (
+            ("equal", "="),
+            ("minus", "-"),
+            ("plus", "+"),
+            ("comma", ","),
+            ("period", "."),
+            ("slash", "/"),
+            ("semicolon", ";"),
+            ("apostrophe", "'"),
+            ("grave", "`"),
+            ("backslash", "\\"),
+            ("bracketleft", "["),
+            ("bracketright", "]"),
+            ("exclam", "!"),
+            ("at", "@"),
+            ("asciitilde", "~"),
+            ("underscore", "_"),
+            ("question", "?"),
+            ("bar", "|"),
+        ):
+            with self.subTest(name=name):
+                self.connection.calls.clear()
+                self.gui.press_key(name)
+                _sh, _opts, keysym, _state = self.connection.calls[-1][1]
+                # The rule rather than a constant: across printable Latin-1 an
+                # X11 keysym value *is* the codepoint, which is the same
+                # identity the single-character fallback already relies on.
+                self.assertEqual(keysym, ord(char))
+
+    def test_the_keypad_resolves_by_name(self):
+        # A keysym transport can press these; it simply had no name for them.
+        # The recorder emits `KP_7`/`KP_Add` for a Wayland recording, so this
+        # is the one backend where that mattered most and worked least.
+        for name, keysym in (
+            ("KP_0", 0xFFB0),
+            ("KP_7", 0xFFB7),
+            ("KP_9", 0xFFB9),
+            ("KP_Add", 0xFFAB),
+            ("KP_Subtract", 0xFFAD),
+            ("KP_Multiply", 0xFFAA),
+            ("KP_Divide", 0xFFAF),
+            ("KP_Decimal", 0xFFAE),
+            ("KP_Separator", 0xFFAC),
+            ("KP_Enter", 0xFF8D),
+            ("KP_Home", 0xFF95),
+            ("KP_Begin", 0xFF9D),
+            ("KP_Delete", 0xFF9F),
+            ("KP_Equal", 0xFFBD),
+        ):
+            with self.subTest(name=name):
+                self.connection.calls.clear()
+                self.gui.press_key(name)
+                _sh, _opts, sent, _state = self.connection.calls[-1][1]
+                self.assertEqual(sent, keysym)
+
+    def test_the_function_keys_above_twelve_resolve(self):
+        # Derived from F1 rather than listed: X11 numbers F1-F35 contiguously
+        # from 0xFFBE, and the table stopped at F12 for no reason but where
+        # the hand-listing stopped. F35 is the last -- 0xFFE0, one below
+        # Shift_L -- so the derivation is bounded there and not guessed past
+        # it.
+        for name, keysym in (("F13", 0xFFCA), ("F20", 0xFFD1), ("F24", 0xFFD5)):
+            with self.subTest(name=name):
+                self.connection.calls.clear()
+                self.gui.press_key(name)
+                _sh, _opts, sent, _state = self.connection.calls[-1][1]
+                self.assertEqual(sent, keysym)
+
+    def test_a_shift_level_variant_of_a_named_key_resolves(self):
+        # `ISO_Left_Tab` is what X11 reports for Shift+Tab and `Sys_Req` for
+        # Shift+Print, so a recorded Ctrl+Shift+Tab names the first of them.
+        # Both are real keysyms and a keysym transport can send them.
+        for name, keysym in (("ISO_Left_Tab", 0xFE20), ("Sys_Req", 0xFF15)):
+            with self.subTest(name=name):
+                self.connection.calls.clear()
+                self.gui.press_key(name)
+                _sh, _opts, sent, _state = self.connection.calls[-1][1]
+                self.assertEqual(sent, keysym)
+
+    def test_nothing_beyond_f35_is_invented(self):
+        # The bound on the derivation, asserted: X11 names F1-F35 and nothing
+        # above, and 0xFFE1 is Shift_L. A backend that answered F36 would be
+        # inventing a keysym, which is the failure mode this whole table was
+        # written by hand to avoid.
+        for name in ("F36", "F40", "KP_10", "KP_Nonsense"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    self.gui.press_key(name)
+
+    def test_every_portal_keysym_matches_the_real_x11_table(self):
+        """The whole table against python-xlib, not against this file's memory.
+
+        The module's own comment says its values were "verified against
+        X11/keysymdef.h, not assumed" -- by hand, once. This is that claim
+        made executable for every entry at once, including the derived
+        families, so a wrong constant or a wrong derivation fails here rather
+        than pressing the wrong key on someone's desktop. Skipped where
+        python-xlib is absent, since it is an optional extra.
+
+        Asked through `x11._xlib()` rather than by importing `Xlib.XK`
+        directly, and that detail is load-bearing: python-xlib auto-loads only
+        the 'miscellany' and 'latin1' keysym groups, so a bare import answers
+        NoSymbol for `ISO_Level3_Shift` and `ISO_Left_Tab` and this test would
+        report two correct values as wrong. `_xlib()` is what loads the rest,
+        which also makes this a comparison against the table pyguitest's own
+        X11 backend resolves names with rather than against a different subset
+        of X11.
+        """
+        from pyguitest.backends import x11
+
+        bundle = x11._xlib()
+        if bundle is None:
+            # The repo's own idiom, and not pytest's: CI runs this suite
+            # through `unittest discover`, where `importorskip` is unavailable.
+            self.skipTest("python-xlib is not installed")
+        XK = bundle[1]
+        # Load the group this depends on rather than inheriting it. Keysym
+        # groups live in process-global `Xlib.XK` state, and whether the
+        # 'xkb' one is loaded depends on whether some earlier `_xlib()` call
+        # in the same process ran outside a fake-Xlib patch -- which
+        # test_x11.py and test_backends.py install and remove through
+        # `mock.patch.dict(sys.modules, ...)`. Inheriting it made this test
+        # fail in roughly 3 runs in 20 of the whole suite, reporting
+        # `ISO_Left_Tab` and `ISO_Level3_Shift` as NoSymbol: the two names
+        # that need exactly this group. A test's own premise is its own to
+        # establish, so it is asserted here rather than assumed.
+        XK.load_keysym_group("xkb")
+        self.assertNotEqual(
+            XK.string_to_keysym("ISO_Level3_Shift"),
+            0,
+            "the 'xkb' keysym group did not load, so this comparison would "
+            "report correct values as wrong",
+        )
+
+        from pyguitest.backends.portal import _NAMED_KEYSYMS
+
+        wrong = {
+            name: (hex(value), hex(XK.string_to_keysym(name)))
+            for name, value in _NAMED_KEYSYMS.items()
+            if XK.string_to_keysym(name) != value
+        }
+        self.assertEqual(wrong, {}, f"portal keysym values X11 disagrees with: {wrong}")
+
+    def test_the_punctuation_names_agree_with_the_shared_sendkeys_table(self):
+        """`send_keys` and `press_key` must not know different punctuation.
+
+        `base._SENDKEYS_PLAIN` is the char -> keysym-name table
+        `resolve_char_key` hands every backend, so each name in it is a name
+        `send_keys` can produce on this backend -- and therefore one
+        `_keysym_for_name` has to resolve. Asserted rather than assumed,
+        because the two tables live in different files and the whole defect
+        here was one of them being shorter than the other.
+        """
+        from pyguitest.backends.base import _SENDKEYS_PLAIN
+        from pyguitest.backends.portal import _keysym_for_name
+
+        for char, name in _SENDKEYS_PLAIN.items():
+            with self.subTest(char=char, name=name):
+                self.assertIsInstance(_keysym_for_name(name), int)
+
     def test_type_text_sends_press_then_release_per_character(self):
         self.gui.type_text("ab")
         methods = [c[0] for c in self.connection.calls]
@@ -415,6 +653,43 @@ class TestKeyboard(PortalTestCase):
         self.gui.type_text("a\n")
         keysyms = [c[1][2] for c in self.connection.calls]
         self.assertEqual(keysyms, [ord("a"), ord("a"), 0xFF0D, 0xFF0D])
+
+    def test_the_delete_and_c1_control_range_is_refused(self):
+        # X11 keysym values equal the codepoint *across Latin-1*, but the
+        # 0x7F-0x9F block in the middle of it is DEL and the C1 controls,
+        # where the identity does not hold and no keysym names a key. The
+        # fallback returned the codepoint for them anyway, so
+        # `press_key("\x80")` sent the portal 128 -- a value that is not
+        # the keysym for anything -- with nothing typed and nothing raised.
+        for char in ("\x7f", "\x80", "\x9f"):
+            with self.subTest(char=char):
+                with self.assertRaises(ValueError):
+                    self.gui.press_key(char)
+        self.assertEqual(self.connection.calls, [])
+
+    def test_latin_1_proper_still_resolves_to_its_own_codepoint(self):
+        # Both halves of the range the identity really does cover, so the
+        # narrowing above cannot quietly take the printable characters with
+        # it: 0x20-0x7E below the hole and 0xA0-0xFF above it.
+        for char, keysym in ((" ", 0x20), ("~", 0x7E), ("\xa0", 0xA0), ("é", 0xE9)):
+            with self.subTest(char=char):
+                self.connection.calls.clear()
+                self.gui.press_key(char)
+                _sh, _opts, sent, _state = self.connection.calls[-1][1]
+                self.assertEqual(sent, keysym)
+
+    def test_beyond_latin_1_still_takes_the_unicode_keysym_form(self):
+        self.gui.press_key("→")
+        _sh, _opts, keysym, _state = self.connection.calls[-1][1]
+        self.assertEqual(keysym, 0x01000000 | 0x2192)
+
+    def test_typing_a_c1_control_raises_this_packages_own_error(self):
+        # type_text turns the resolver's ValueError into the message that
+        # names the character, which is the honest refusal for a character
+        # no keysym can express -- not a keysym value that means nothing.
+        with self.assertRaises(PyGUITestError) as caught:
+            self.gui.type_text("a\x85b")
+        self.assertIn("\\x85", str(caught.exception))
 
     def test_type_text_does_not_warn_about_keymap_safety(self):
         # Unlike uinput/ydotool: keysym injection is keymap-safe by
@@ -685,6 +960,140 @@ class TestClipboard(unittest.TestCase):
         )
         self.assertEqual(args, ("/session/1", 5, True))
 
+    def test_a_payload_larger_than_the_pipe_buffer_is_served_in_full(self):
+        """The one size the old write could not serve: bigger than the pipe.
+
+        `_drain` already measured the portal's descriptor as
+        **non-blocking** in the read direction, and the write end comes
+        from the same place -- so `os.fdopen(fd, "wb").write(content)`
+        raised BlockingIOError the moment the 64KiB pipe buffer filled, on
+        exactly the large payloads and nothing else. `_on_transfer` caught
+        it, answered `SelectionWriteDone(success=False)`, and the
+        clipboard read as empty for the one case a caller is most likely
+        to have pasted deliberately.
+        """
+        payload = "pyguitest " * 30_000  # 300_000 bytes, well past 64KiB
+        expected = payload.encode()
+        self.connection.non_blocking_write = True
+        gui = self._gui()
+        gui.set_clipboard(payload)
+
+        server = threading.Thread(
+            target=gui._on_transfer,
+            args=(
+                None,
+                None,
+                None,
+                None,
+                None,
+                FakeReply(("/session/1", "text/plain;charset=utf-8", 5)),
+            ),
+        )
+        server.start()
+        self.addCleanup(server.join)
+
+        # Drain the other end as the selection's reader would: the write
+        # cannot finish until someone does, which is the whole reason a
+        # single write() of this size could never work.
+        deadline = time.monotonic() + 10
+        while not self.connection.written_to and time.monotonic() < deadline:
+            time.sleep(0.01)
+        fd = self.connection.written_to[-1]
+        os.set_blocking(fd, False)
+        chunks = []
+        remaining = len(expected)
+        while remaining > 0 and time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.02)[0]:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        server.join(timeout=10)
+
+        self.assertEqual(b"".join(chunks), expected)
+        (_method, args) = next(
+            c for c in self.connection.calls if c[0] == "SelectionWriteDone"
+        )
+        self.assertIs(args[2], True)
+
+    def test_a_reader_that_never_drains_gives_up_rather_than_hanging(self):
+        # The write-direction twin of the wedged-owner read: a pipe nobody
+        # is reading fills and stays full, and this runs on the service
+        # thread, where blocking forever stops every later paste too.
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.set_blocking(write_fd, False)
+        with self.assertRaises(PyGUITestError) as caught:
+            self.module._fill(write_fd, b"x" * 1_000_000, timeout=0.05)
+        self.assertIn("did not finish reading", str(caught.exception))
+        # Closed on the way out, or a long run leaks one per paste.
+        with self.assertRaises(OSError):
+            os.fstat(write_fd)
+
+    def test_a_blocking_descriptor_is_bounded_by_the_timeout_too(self):
+        """The timeout has to hold for the descriptor the portal really sends.
+
+        Nothing in the Clipboard portal's interface promises a
+        *non-blocking* `SelectionWrite` descriptor, and `O_NONBLOCK` is a
+        property of the open file description that travels with the
+        descriptor over the bus -- so whether it is set is whatever the
+        portal implementation happened to pass to `g_unix_open_pipe`, and
+        the three (Mutter's, KDE's, wlroots') make that choice
+        independently. `_drain` survives either answer by construction: a
+        `read()` after `select()` says readable returns what is there and
+        never blocks. A `write()` does not. Measured on Linux: with a
+        blocking descriptor, `select()` reports writable (there is room for
+        a page), and the `os.write` that follows copies what fits and then
+        **sleeps inside the single syscall** until a reader drains the rest
+        -- 1MB offered, 64KiB taken, and the call returned only once the
+        read end closed. No deadline tested between iterations can
+        interrupt that, so a payload larger than the pipe buffer with a
+        reader that stalls held the clipboard service thread for the rest
+        of the session, which is the one failure the bound exists to rule
+        out. The descriptor is put in non-blocking mode here rather than
+        assumed to be in it; for one that already is, that is a no-op.
+        """
+        read_fd, write_fd = os.pipe()
+        closed = []
+
+        def unblock():
+            """Let go of the read end, so a stuck writer cannot outlive this."""
+            if not closed:
+                closed.append(True)
+                with contextlib.suppress(OSError):
+                    os.close(read_fd)
+
+        self.addCleanup(unblock)
+        # The state a portal that never asked for O_NONBLOCK hands over --
+        # and the one the fixture above has to leave alone to be a test of
+        # anything: os.pipe() is blocking on both ends.
+        self.assertTrue(os.get_blocking(write_fd))
+
+        outcome = []
+
+        def fill():
+            try:
+                self.module._fill(write_fd, b"x" * 1_000_000, timeout=0.05)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                outcome.append(exc)
+            else:
+                outcome.append(None)
+
+        worker = threading.Thread(target=fill, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        still_writing = worker.is_alive()
+        unblock()
+        worker.join(timeout=5)
+
+        self.assertFalse(
+            still_writing,
+            "_fill blocked past its own deadline on a blocking descriptor",
+        )
+        self.assertIsInstance(outcome[0], PyGUITestError)
+        self.assertIn("did not finish reading", str(outcome[0]))
+
     def test_a_transfer_for_another_session_is_ignored(self):
         gui = self._gui()
         gui.set_clipboard("hello")
@@ -739,6 +1148,89 @@ class TestClipboard(unittest.TestCase):
 
     def test_close_is_safe_when_the_clipboard_was_never_used(self):
         self._gui().close()  # addCleanup closes it a second time too
+
+
+class TestTheServiceTeardownCannotLoseItsQuit(unittest.TestCase):
+    """`_stop_serving` against a loop that is still being entered.
+
+    The classic GLib shape: `close()` runs on the caller's thread while
+    the service thread is somewhere between `push_thread_default` and
+    `g_main_loop_run`. A bare `loop.quit()` landing in that window is
+    dropped -- `run()` sets `is_running` after the quit cleared it -- so
+    the loop runs on, `join(1.0)` expires, and the daemon thread and its
+    MainContext stay for the life of the process. One per backend built,
+    which for a suite that builds them per test is the leak nobody sees.
+
+    The thread is stubbed out here rather than started, which is what
+    makes the window deterministic: nothing has reached `run()` at all
+    when the teardown issues its quit.
+    """
+
+    def setUp(self):
+        patcher = install_fake_gi()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from pyguitest.backends import portal
+
+        self.module = portal
+        self.connection = FakeConnection()
+        self.addCleanup(self._close_fake_fds)
+        self.started = []
+        thread = mock.patch.object(
+            threading,
+            "Thread",
+            lambda **kwargs: self._stub_thread(kwargs),
+        )
+        thread.start()
+        self.addCleanup(thread.stop)
+
+    def _close_fake_fds(self):
+        for fd in self.connection._own + self.connection.written_to:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _stub_thread(self, kwargs):
+        """A thread that records itself and never runs its target."""
+        self.started.append(kwargs)
+        return mock.Mock(start=mock.Mock(), join=mock.Mock())
+
+    def _serving(self):
+        """A backend with the clipboard service set up but not yet running."""
+        gui = self.module.PortalBackend(
+            connection=self.connection, session_handle="/session/1", clipboard=True
+        )
+        gui.set_clipboard("hello")
+        return gui, gui._loop
+
+    def test_the_quit_is_handed_to_the_loops_own_context(self):
+        gui, loop = self._serving()
+        gui._stop_serving()
+        self.assertTrue(
+            loop.get_context().invoked,
+            "the quit was called directly instead of being invoked into the "
+            "context the loop runs on",
+        )
+
+    def test_a_quit_issued_before_the_loop_runs_still_stops_it(self):
+        # The fix's whole point: queued, the quit waits for the loop rather
+        # than racing it, so the first thing run() dispatches is its own end.
+        gui, loop = self._serving()
+        gui._stop_serving()
+        loop.GIVE_UP = 0.25  # a lost quit fails here rather than hanging
+        loop.run()  # raises if the quit was lost
+        self.assertTrue(loop.quit_called)
+
+    def test_the_loop_and_thread_are_still_forgotten(self):
+        gui, _loop = self._serving()
+        gui._stop_serving()
+        self.assertIsNone(gui._loop)
+        self.assertIsNone(gui._thread)
+        self.assertFalse(gui._serving)
+
+    def test_stopping_twice_is_harmless(self):
+        gui, _loop = self._serving()
+        gui._stop_serving()
+        gui._stop_serving()
 
 
 class TestNegotiation(unittest.TestCase):
@@ -826,10 +1318,33 @@ class TestNegotiation(unittest.TestCase):
         self.assertEqual(select[1][-1]["persist_mode"].value, 2)
 
     def test_restore_token_is_forwarded_to_select_devices(self):
+        # With a persist_mode, which is the only combination the portal can
+        # answer with a token: see the refusal below, which this test used
+        # to drive straight past by presenting a token with PERSIST_NONE.
         connection = FakeConnection()
-        self.module.PortalBackend(connection=connection, restore_token="tok-abc")
+        self.module.PortalBackend(
+            connection=connection,
+            restore_token="tok-abc",
+            persist_mode=self.module.PERSIST_UNTIL_REVOKED,
+        )
         select = next(c for c in connection.calls if c[0] == "SelectDevices")
         self.assertEqual(select[1][-1]["restore_token"].value, "tok-abc")
+
+    def test_a_restore_token_without_a_persist_mode_is_refused(self):
+        # The portal consumes the token on use and only mints a new one
+        # when persistence was asked for, so this combination spends the
+        # caller's standing grant and answers with nothing -- and a caller
+        # following the save-what-comes-back rule then writes None over the
+        # token it just burned. python-libei guards the same pairing in
+        # RemoteDesktopSession.negotiate and eiinput.py documents the
+        # contract; this is the third copy of it agreeing rather than the
+        # one backend that quietly spends the token.
+        connection = FakeConnection()
+        with self.assertRaises(ValueError) as caught:
+            self.module.PortalBackend(connection=connection, restore_token="tok-abc")
+        self.assertIn("persist_mode", str(caught.exception))
+        # Refused before CreateSession, so there is no session to strand.
+        self.assertEqual(connection.calls, [])
 
     def test_a_new_restore_token_is_exposed_after_start(self):
         # The caller must save this one in place of the old: a portal may
@@ -940,6 +1455,44 @@ class TestRequestTimeout(unittest.TestCase):
                 timeout=None,
             )
         self.assertIn("run() called before a synchronous quit()", str(ctx.exception))
+
+    def test_a_response_in_the_timeouts_own_iteration_is_not_discarded(self):
+        # Both sources ready in one main-context iteration is an ordinary
+        # outcome, not an exotic one: the portal answers right as the clock
+        # runs out and GLib dispatches the Response and the timeout without
+        # returning to the caller in between. `timed_out` was then checked
+        # alone, so a reply that had already been *recorded* was thrown away
+        # and the caller was told the portal never answered.
+        GLib = sys.modules["gi.repository"].GLib
+        connection = self._silent_connection()
+        modules = (sys.modules["gi.repository"].Gio, GLib)
+
+        original = GLib.timeout_add_seconds
+
+        def deliver_then_fire(seconds, callback):
+            """Fire the Response and the timeout in the same iteration."""
+
+            def both():
+                for path, watcher in list(connection._watchers.items()):
+                    watcher(
+                        None, None, path, None, "Response", FakeReply((0, {"ok": 1}))
+                    )
+                return callback()
+
+            return original(seconds, both)
+
+        with mock.patch.object(GLib, "timeout_add_seconds", deliver_then_fire):
+            code, results = self.portalrequest.request(
+                modules,
+                connection,
+                "org.freedesktop.portal.RemoteDesktop",
+                "Start",
+                "(oa{sv})",
+                ("/session/1", {}),
+                timeout=1,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(results, {"ok": 1})
 
     def test_a_normal_answer_is_unaffected_by_the_timeout(self):
         # The timeout must not disturb the ordinary path: the canned

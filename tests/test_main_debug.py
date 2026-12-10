@@ -97,12 +97,34 @@ def _environment(**overrides):
     `_platform` is pinned because `_classify` asks it first and, on Windows,
     asks nothing else -- so this fixture became a WIN32 session there and the
     serialization tests asserted "wayland" against "win32".
+
+    The six discovery fields are pinned for the same reason, one machine
+    further on: `detect` looks for real tools on the real `PATH`, so this
+    fixture described the host rather than a fixed desktop. It cost a
+    failure that only appears on *some* machines --
+    `test_only_the_image_tools_are_listed` asserts that no "input tools"
+    line is printed for a Windows session, and on a box whose only
+    discovered input tool is keymap-unsafe, `detect` adds a note naming it,
+    the dump prints the notes, and the substring matches from there. The
+    tools a developer happens to have installed are not the subject of any
+    test in this file; `image_tools` carries a value because the Windows
+    dump is meant to list that one group, and anything caring about the
+    rest passes its own.
     """
     with mock.patch("pyguitest.session._platform", return_value="linux"):
         base = pyguitest.detect(
             {"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "GNOME"}
         )
-    return dataclasses.replace(base, **overrides)
+    pinned = {
+        "input_tools": (),
+        "capture_tools": (),
+        "window_tools": (),
+        "image_tools": ("compare", "magick"),
+        "clipboard_tools": (),
+        "notes": (),
+        **overrides,
+    }
+    return dataclasses.replace(base, **pinned)
 
 
 class TestEnvFieldValue(unittest.TestCase):

@@ -10,6 +10,8 @@ script -- those are what scripts/validate-kwin-events.sh and
 examples/_kwin_events_validate.py check against a real desktop.
 """
 
+import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -29,15 +31,27 @@ def _skip_without_pygobject(test):
 
 
 class Recorder:
-    """Records every argv a fake kdotool runner is asked to run."""
+    """Records every argv a fake kdotool runner is asked to run.
+
+    A mapped value may be a list, in which case successive calls take the
+    next entry and the last one stays -- the same idiom `FakeSway.trees`
+    uses in test_windows.py, and for the same reason: two reads of the
+    window list can legitimately answer differently, because a window
+    opened or closed between them. That is exactly the sequence
+    `wait_for_window` has to survive -- a scan that misses a window and a
+    live check that then confirms it.
+    """
 
     def __init__(self, outputs=None):
         self.calls = []
-        self.outputs = outputs or {}
+        self.outputs = dict(outputs or {})
 
     def __call__(self, argv):
         self.calls.append(argv)
-        return self.outputs.get(tuple(argv), "")
+        answer = self.outputs.get(tuple(argv), "")
+        if isinstance(answer, list):
+            return answer.pop(0) if len(answer) > 1 else answer[0]
+        return answer
 
 
 class TestKWinEventsBackend(unittest.TestCase):
@@ -46,6 +60,47 @@ class TestKWinEventsBackend(unittest.TestCase):
 
     def _backend(self, runner=None):
         return KWinEventsBackend(runner=runner, connect=False)
+
+    def _glib(self):
+        """The real GLib: these waits are about contexts and sources."""
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import GLib
+
+        return GLib
+
+    def _deliver(self, gui, *events, delay=20):
+        """Make `events` arrive once `window_events()` is already waiting.
+
+        A real Notify reaches `_handle_method_call` as a method call queued
+        on the service's own context; a timeout source on that same context
+        is as close as a test without a live KWin gets. `delay` is what
+        keeps it out of the backlog `window_events` discards at entry --
+        a source already ready when the call starts is precisely what that
+        discard is for, which `_queue_stale` below relies on.
+        """
+        GLib = self._glib()
+        context = gui._context or GLib.MainContext.default()
+        source = GLib.timeout_source_new(delay)
+
+        def deliver(*_args):
+            """What `_handle_method_call` does when a Notify lands."""
+            gui._events.extend(events)
+            if gui._wake is not None:
+                gui._wake()
+            return False
+
+        source.set_callback(deliver)
+        source.attach(context)
+        self.addCleanup(source.destroy)
+        return source
+
+    def _queue_stale(self, gui, *events):
+        """Queue a Notify that is already pending when the call starts."""
+        source = self._deliver(gui, *events, delay=0)
+        time.sleep(0.02)  # a 0ms source: ready, and waiting to be dispatched
+        return source
 
     def test_name(self):
         self.assertEqual(self._backend().name, "kwinevents")
@@ -92,6 +147,105 @@ class TestKWinEventsBackend(unittest.TestCase):
             KWinEventsBackend()
         claimed["gio"].bus_unown_name.assert_called_once_with(7)
         claimed["connection"].unregister_object.assert_called_once_with(3)
+
+    def test_the_backlog_boundary_keeps_what_arrived_behind_the_marker(self):
+        """From PR #91 review: the clear() dropped events from the sweep.
+
+        Dispatching the queued backlog and then clearing the list threw away
+        anything that arrived *during* the dispatch -- a window opening in
+        that window of time lost its notification under a stream that looked
+        healthy. The marker is an ordered boundary: what is queued ahead of
+        this backend's own self-call is the past, what follows it is this
+        subscription's.
+        """
+        gui = self._backend()
+        gui._events.extend([("new", "1", "Old"), ("close", "1", "Old")])
+
+        class Connection:
+            """A bus that delivers the self-call, and one event behind it."""
+
+            def call(self, *args, **kwargs):
+                gui._boundary = len(gui._events)
+                gui._events.append(("new", "9", "Opened during the sweep"))
+
+        gui._connection = Connection()
+        gui._discard_backlog(self._glib().MainContext.default())
+        self.assertEqual(gui._events, [("new", "9", "Opened during the sweep")])
+        self.assertIsNone(gui._boundary, "the boundary must not persist")
+
+    def test_with_no_marker_the_whole_backlog_is_still_dropped(self):
+        # The fallback, which is what this did before: a connection that
+        # cannot carry the self-call must not leave a replayed backlog.
+        gui = self._backend()  # connect=False: no connection at all
+        gui._events.append(("new", "1", "Old"))
+        gui._discard_backlog(self._glib().MainContext.default())
+        self.assertEqual(gui._events, [])
+
+    def test_the_marker_notify_is_recorded_as_a_boundary_not_an_event(self):
+        # The handler's own branch, with the two objects Gio hands it.
+        from pyguitest.backends import kwinevents
+
+        class Params:
+            def __init__(self, values):
+                self._values = values
+
+            def unpack(self):
+                return self._values
+
+        class Invocation:
+            def return_value(self, _value):
+                pass
+
+        gui = self._backend()
+        gui._events.append(("new", "1", "Old"))
+        token = str(gui._sweep_token)
+        gui._handle_method_call(
+            None,
+            None,
+            None,
+            None,
+            "Notify",
+            Params((kwinevents._MARKER, token, "")),
+            Invocation(),
+        )
+        self.assertEqual(gui._boundary, 1)
+        self.assertEqual(gui._events, [("new", "1", "Old")], "marker queued as event")
+
+    def test_a_marker_from_an_expired_sweep_is_ignored(self):
+        """From the second review: a late marker is not this sweep's boundary.
+
+        A starved context can deliver a marker after its own sweep has given
+        up. With nothing to tell them apart the next sweep accepted it and
+        sliced the queue at a point that predates it, dropping the events
+        that had arrived since. The id carries the sweep it was sent for.
+        """
+        from pyguitest.backends import kwinevents
+
+        class Params:
+            def __init__(self, values):
+                self._values = values
+
+            def unpack(self):
+                return self._values
+
+        class Invocation:
+            def return_value(self, _value):
+                pass
+
+        gui = self._backend()
+        gui._events.append(("new", "1", "Old"))
+        stale = str(gui._sweep_token - 1)
+        gui._handle_method_call(
+            None,
+            None,
+            None,
+            None,
+            "Notify",
+            Params((kwinevents._MARKER, stale, "")),
+            Invocation(),
+        )
+        self.assertIsNone(gui._boundary, "a stale marker set a boundary")
+        self.assertEqual(gui._events, [("new", "1", "Old")])
 
     def _ownership_harness(self, gui, verdicts, pushed=True):
         """Drive the real `_host_service` with a faked `bus_own_name`.
@@ -273,6 +427,7 @@ class TestKWinEventsBackend(unittest.TestCase):
         named_load=True,
         refuse_load=False,
         path_copies=0,
+        hello=True,
     ):
         """Drive the real `_load_and_run_script` with faked D-Bus.
 
@@ -298,7 +453,13 @@ class TestKWinEventsBackend(unittest.TestCase):
         `refuse_load=True` is KWin's duplicate check answering `-1`.
         `path_copies` is how many copies are resident under the *path*
         name, which is what a version of this package that named scripts by
-        their path would have left behind.
+        their path would have left behind. `hello` is whether the script's
+        JavaScript actually runs: a real one calls `Notify("hello", ...)`
+        as its last statement, so the fake makes that call -- through the
+        real `_handle_method_call`, since recognizing it is the behaviour
+        under test -- when `run` is issued. `hello=False` is a script KWin
+        loaded and ran and whose JavaScript then failed, which is the
+        silent-events case `_await_liveness` exists to catch.
 
         Every call's `timeout_msec` is recorded alongside the method, so a
         test can see that the sweep bounded its own calls rather than
@@ -326,6 +487,22 @@ class TestKWinEventsBackend(unittest.TestCase):
             # fails the load rather than being answered by the branch below.
             if method == fail_on:
                 raise RuntimeError(f"KWin refused {method}: {refusal}")
+            if method == "run" and hello:
+                # What a script whose JavaScript reaches its last line
+                # does: one Notify announcing that it started.
+                from pyguitest.backends import kwinevents
+
+                params = mock.Mock()
+                params.unpack.return_value = (kwinevents._HELLO, "", "")
+                gui._handle_method_call(
+                    None,
+                    None,
+                    kwinevents._OBJECT_PATH,
+                    kwinevents._INTERFACE,
+                    "Notify",
+                    params,
+                    mock.Mock(),
+                )
             if method == "isScriptLoaded":
                 asked[0] += 1
                 if mute_after is not None and asked[0] > mute_after:
@@ -757,29 +934,27 @@ class TestKWinEventsBackend(unittest.TestCase):
         gui = self._backend()
         context = GLib.MainContext.new()
         gui._context = context
-        arrived = GLib.timeout_source_new(10)
-
-        def deliver(*_args):
-            """What `_handle_method_call` does when a Notify lands."""
-            gui._events.append(("new", "{uuid-ctx}", "Hosted"))
-            if gui._wake is not None:
-                gui._wake()
-            return False
-
-        arrived.set_callback(deliver)
-        arrived.attach(context)
-        self.addCleanup(arrived.destroy)
+        # 50ms rather than 10: a source that is already ready when
+        # `window_events` starts is part of the backlog it discards (see
+        # TestWindowEventsBacklog), and this test is about one that arrives
+        # after the call, not before it.
+        self._deliver(gui, ("new", "{uuid-ctx}", "Hosted"), delay=50)
         events = list(gui.window_events(timeout=2.0))
         self.assertEqual([e.change for e in events], ["new"])
         self.assertEqual(events[0].window.title, "Hosted")
 
-    def test_window_events_drains_already_queued_events_in_order(self):
+    def test_window_events_drains_the_events_it_is_given_in_order(self):
+        # Delivered after the call rather than appended before it: a queue
+        # that was already there when `window_events` started is the stale
+        # backlog it now discards, which TestWindowEventsBacklog covers.
         gui = self._backend()
-        gui._events.append(("new", "{uuid-1}", "First"))
-        gui._events.append(("title", "{uuid-1}", "First, renamed"))
-        gui._events.append(("close", "{uuid-1}", "First, renamed"))
-
-        events = list(gui.window_events(timeout=0))
+        self._deliver(
+            gui,
+            ("new", "{uuid-1}", "First"),
+            ("title", "{uuid-1}", "First, renamed"),
+            ("close", "{uuid-1}", "First, renamed"),
+        )
+        events = list(gui.window_events(timeout=2.0))
         self.assertEqual([e.change for e in events], ["new", "title", "close"])
         self.assertEqual(events[0].window.handle, "{uuid-1}")
         self.assertEqual(events[0].window.title, "First")
@@ -787,8 +962,8 @@ class TestKWinEventsBackend(unittest.TestCase):
 
     def test_window_events_yielded_window_names_this_backend(self):
         gui = self._backend()
-        gui._events.append(("new", "{uuid-1}", "Title"))
-        (event,) = list(gui.window_events(timeout=0))
+        self._deliver(gui, ("new", "{uuid-1}", "Title"))
+        (event,) = list(gui.window_events(timeout=2.0))
         self.assertIs(event.window.backend, gui)
 
     def test_window_events_times_out_with_nothing_queued(self):
@@ -798,7 +973,6 @@ class TestKWinEventsBackend(unittest.TestCase):
 
     def test_window_events_requires_the_capability(self):
         gui = self._backend()
-        gui._events.append(("new", "{uuid-1}", "Title"))
         gui.require = mock.Mock(
             side_effect=CapabilityUnsupported(Capability.WINDOW_EVENTS, gui.name)
         )
@@ -842,27 +1016,231 @@ class TestKWinEventsBackend(unittest.TestCase):
         self.assertEqual(window.handle, "{uuid-3}")
 
     def test_wait_for_window_falls_through_to_a_new_event(self):
-        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        # The scan misses it and the live check then confirms it: a match
+        # from the stream is rechecked against the current list before it is
+        # returned, because an event can name a window that has closed.
+        runner = Recorder(outputs={("kdotool", "search", "."): ["", "{uuid-3}"]})
         gui = self._backend(runner=runner)
-        gui._events.append(("new", "{uuid-3}", "gedit"))
-        window = gui.wait_for_window("gedit", timeout=1)
+        self._deliver(gui, ("new", "{uuid-3}", "gedit"))
+        window = gui.wait_for_window("gedit", timeout=2)
         self.assertIsNotNone(window)
         self.assertEqual(window.handle, "{uuid-3}")
 
     def test_wait_for_window_ignores_a_close_event(self):
         runner = Recorder(outputs={("kdotool", "search", "."): ""})
         gui = self._backend(runner=runner)
-        gui._events.append(("close", "{uuid-4}", "gedit"))
-        window = gui.wait_for_window("gedit", timeout=0.05)
+        self._deliver(gui, ("close", "{uuid-4}", "gedit"), delay=5)
+        window = gui.wait_for_window("gedit", timeout=0.2)
         self.assertIsNone(window)
 
     def test_wait_for_window_matches_a_title_event_too(self):
-        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        runner = Recorder(outputs={("kdotool", "search", "."): ["", "{uuid-5}"]})
         gui = self._backend(runner=runner)
-        gui._events.append(("title", "{uuid-5}", "Untitled Document - gedit"))
-        window = gui.wait_for_window("gedit", timeout=1)
+        self._deliver(gui, ("title", "{uuid-5}", "Untitled Document - gedit"))
+        window = gui.wait_for_window("gedit", timeout=2)
         self.assertIsNotNone(window)
         self.assertEqual(window.handle, "{uuid-5}")
+
+    def test_wait_for_window_keeps_waiting_past_a_closed_match(self):
+        """From PR #91's second round: KWin lacked the guard sway had.
+
+        A dialog that takes a matching title and then closes during the
+        kdotool scan is omitted by that scan and handed back by the stream,
+        which still has its `title` notification queued ahead of its
+        `close`. The wait returned the closed handle and `geometry()` on it
+        raised.
+        """
+        # Announced but never listed: it closed before the scan.
+        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        gui = self._backend(runner=runner)
+        self._deliver(gui, ("title", "{uuid-9}", "gedit"))
+        self.assertIsNone(gui.wait_for_window("gedit", timeout=0.3))
+
+    def test_the_recheck_reads_handles_without_reading_every_title(self):
+        """One process, not one per open window.
+
+        `_existing_windows` pairs each handle with a `kdotool
+        getwindowname`, and the recheck compares handles only -- so
+        reusing it spawned a process per window on the desktop to answer a
+        question none of their titles bear on.
+        """
+        runner = Recorder(
+            outputs={
+                ("kdotool", "search", "."): ["", "{uuid-1}\n{uuid-2}\n{uuid-3}\n"],
+                ("kdotool", "getwindowname", "{uuid-1}"): "Calculator",
+                ("kdotool", "getwindowname", "{uuid-2}"): "gedit",
+                ("kdotool", "getwindowname", "{uuid-3}"): "Files",
+            }
+        )
+        gui = self._backend(runner=runner)
+        self._deliver(gui, ("new", "{uuid-2}", "gedit"))
+        window = gui.wait_for_window("gedit", timeout=2)
+        self.assertEqual(window.handle, "{uuid-2}")
+        # The scan reads titles because it matches on them; the recheck
+        # after the event does not read a single one.
+        names = [call for call in runner.calls if call[1] == "getwindowname"]
+        self.assertEqual(names, [], f"the recheck read {len(names)} titles")
+
+    def test_a_spent_budget_takes_the_event_at_its_word(self):
+        """The recheck is a process carrying its own five-second timeout.
+
+        With the caller's budget gone there is no time to ask, so the
+        check is skipped rather than overrunning the timeout the wait
+        documents. Unverified is not "gone" -- the event said the window
+        was there -- and the alternative is discarding a real match on the
+        way out.
+
+        Asked of `_still_open` directly: the clock would otherwise have to
+        be moved under the event stream as well, whose own deadline then
+        expires and leaves nothing to recheck.
+        """
+        from pyguitest.backends.base import Window
+
+        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        gui = self._backend(runner=runner)
+        window = Window(handle="{uuid-7}", backend=gui, title="gedit")
+        # Listed by nothing, so a check that runs at all answers "gone".
+        self.assertFalse(gui._still_open(window))
+        spawned = len(runner.calls)
+        self.assertTrue(gui._still_open(window, deadline=time.monotonic() - 1))
+        self.assertEqual(
+            len(runner.calls), spawned, "a spent budget still spawned a process"
+        )
+
+    def test_a_scan_that_did_not_run_takes_the_event_at_its_word(self):
+        """From PR #91's third round: a timed-out kdotool discarded a match.
+
+        `_run_kdotool` returned `''` for a command that never ran -- missing
+        binary, or still going at `_SUBPROCESS_TIMEOUT` -- which is the same
+        answer a desktop with no windows gives. So the recheck parsed an
+        empty handle list out of a scan that had simply failed, found the
+        window listed nowhere, and threw away a match the event had
+        reported, which is the one direction `_still_open`'s docstring rules
+        out. The budget skip did not cover it: with any budget left, the
+        process still went out and still came back empty.
+        """
+        from pyguitest.backends.base import Window
+
+        # None is a kdotool that did not run; '' would be one that ran and
+        # listed nothing, and the two must not be the same answer.
+        runner = Recorder(outputs={("kdotool", "search", "."): None})
+        gui = self._backend(runner=runner)
+        window = Window(handle="{uuid-8}", backend=gui, title="gedit")
+        self.assertTrue(
+            gui._still_open(window, deadline=time.monotonic() + 30),
+            "a failed scan was read as 'the window is gone'",
+        )
+        self.assertIsNone(gui._handles(), "a failed scan is not an empty desktop")
+        # And the wait keeps the window rather than waiting out its timeout.
+        self._deliver(gui, ("new", "{uuid-8}", "gedit"))
+        found = gui.wait_for_window("gedit", timeout=2)
+        self.assertIsNotNone(found, "the match was discarded")
+        self.assertEqual(found.handle, "{uuid-8}")
+
+    def test_the_real_runner_tells_a_failure_from_an_empty_answer(self):
+        """The distinction above, pinned on the subprocess wrapper itself.
+
+        Every other test here injects a runner, which is exactly how this
+        could be fixed in `_still_open` and left broken in production: the
+        fake decides what a timeout looks like. So this one patches
+        `subprocess.run` and asks `_run_kdotool` directly.
+        """
+        from pyguitest.backends import kwinevents
+
+        gui = self._backend()
+        cases = {
+            "a timeout": subprocess.TimeoutExpired(["kdotool"], 5.0),
+            "a missing binary": FileNotFoundError("kdotool"),
+        }
+        for label, failure in cases.items():
+            with self.subTest(label):
+                with mock.patch.object(
+                    kwinevents.subprocess, "run", side_effect=failure
+                ):
+                    self.assertIsNone(
+                        gui._run_kdotool(["kdotool", "search", "."]),
+                        f"{label} answered like a command that ran",
+                    )
+        # And a command that really ran keeps answering with its output --
+        # the empty string included, which is a desktop with no windows.
+        for stdout, expected in (("", ""), ("  {uuid-1}\n", "{uuid-1}")):
+            with self.subTest(stdout=stdout):
+                completed = subprocess.CompletedProcess(["kdotool"], 0, stdout, "")
+                with mock.patch.object(
+                    kwinevents.subprocess, "run", return_value=completed
+                ):
+                    self.assertEqual(gui._run_kdotool(["kdotool"]), expected)
+
+    def test_a_nonzero_exit_is_a_scan_that_did_not_run(self):
+        """PR #91's fourth round: the half the third round left out.
+
+        A kdotool that fails *after* starting -- no script registered, the
+        D-Bus call refused, a handle gone between the scan and the question
+        -- exits nonzero, puts its complaint on stderr and prints nothing on
+        stdout. That reached `_handles` as the `''` of a desktop with no
+        windows, so `_still_open` answered "gone" for a window the event had
+        just reported and `wait_for_window` waited out its whole timeout
+        instead of returning the match. The same defect the timeout fix
+        above closed, in the shape that happens far more often than a
+        five-second hang.
+        """
+        from pyguitest.backends import kwinevents
+
+        gui = self._backend()
+        failed = subprocess.CompletedProcess(
+            ["kdotool", "search", "."], 1, "", "kdotool: no script registered\n"
+        )
+        with mock.patch.object(kwinevents.subprocess, "run", return_value=failed):
+            self.assertIsNone(
+                gui._run_kdotool(["kdotool", "search", "."]),
+                "a nonzero exit answered like a command that ran",
+            )
+            self.assertIsNone(gui._handles(), "a failed scan is not an empty desktop")
+        # Stdout is refused with the status even when there is some, because
+        # a command that failed is not describing the desktop: a partial
+        # listing read as a whole one is the same wrong answer, less often.
+        partial = subprocess.CompletedProcess(["kdotool"], 1, "{uuid-9}\n", "")
+        with mock.patch.object(kwinevents.subprocess, "run", return_value=partial):
+            self.assertIsNone(gui._run_kdotool(["kdotool"]))
+
+    def test_a_nonzero_scan_keeps_the_event_match(self):
+        # The reason the status matters, end to end: the window the event
+        # reported is returned rather than waited out, which is what
+        # `_still_open` promises for any scan it could not verify.
+        from pyguitest.backends import kwinevents
+        from pyguitest.backends.base import Window
+
+        gui = self._backend()
+        failed = subprocess.CompletedProcess(["kdotool"], 1, "", "boom\n")
+        window = Window(handle="{uuid-9}", backend=gui, title="gedit")
+        with mock.patch.object(kwinevents.subprocess, "run", return_value=failed):
+            self.assertTrue(
+                gui._still_open(window, deadline=time.monotonic() + 30),
+                "a window the event reported was discarded on a failed scan",
+            )
+            self._deliver(gui, ("new", "{uuid-9}", "gedit"))
+            found = gui.wait_for_window("gedit", timeout=2)
+        self.assertIsNotNone(found, "the match was discarded")
+        self.assertEqual(found.handle, "{uuid-9}")
+
+    def test_a_failed_scan_is_still_an_empty_existing_window_listing(self):
+        # The title match has nothing to compare against either way, so this
+        # caller keeps the answer it always gave rather than growing a None.
+        runner = Recorder(outputs={("kdotool", "search", "."): None})
+        gui = self._backend(runner=runner)
+        self.assertEqual(gui._existing_windows(), [])
+
+    def test_a_name_that_did_not_run_pairs_as_an_empty_title(self):
+        # `_existing_windows` is documented as (handle, str) and a getwindowname
+        # that failed must not put a None into a listing that gets `.search`ed.
+        runner = Recorder(
+            outputs={
+                ("kdotool", "search", "."): "{uuid-1}\n",
+                ("kdotool", "getwindowname", "{uuid-1}"): None,
+            }
+        )
+        gui = self._backend(runner=runner)
+        self.assertEqual(gui._existing_windows(), [("{uuid-1}", "")])
 
     def test_wait_for_window_times_out_with_no_match(self):
         runner = Recorder(outputs={("kdotool", "search", "."): ""})
@@ -888,6 +1266,263 @@ class TestKWinEventsBackend(unittest.TestCase):
         runner.outputs[("kdotool", "getwindowname", "{uuid-1}")] = "gedit"
         gui = self._backend(runner=runner)
         self.assertEqual(gui._existing_windows(), [("{uuid-1}", "gedit")])
+
+    # -- the backlog a subscription must not replay -------------------------
+    #
+    # The service is hosted and the KWin script loaded at *construction*,
+    # and Gio queues the script's Notify calls on the context from that
+    # moment on -- nothing dispatches them until someone iterates it. So by
+    # the time anything asked for events, the queue held every window change
+    # since the session began, each carrying the title that window had
+    # *then*, and the old `window_events` deliberately drained the lot: the
+    # first `wait_for_window` after any desktop activity could answer with a
+    # window that closed minutes ago, or with a stale title for one still
+    # open.
+
+    def test_the_queue_that_was_already_there_is_discarded(self):
+        gui = self._backend()
+        gui._events.extend(
+            [("new", "{uuid-old}", "Closed long ago"), ("title", "{uuid-old}", "Stale")]
+        )
+        self.assertEqual(list(gui.window_events(timeout=0.05)), [])
+
+    def test_a_notify_pending_on_the_context_is_dispatched_and_dropped(self):
+        # Clearing `self._events` alone would not do: a Notify that has
+        # arrived but not yet been dispatched is held by the *context*, so
+        # it would land in the queue during the first wait and be yielded
+        # as if it had just happened. The backlog has to be dispatched --
+        # the only way to empty it -- and then thrown away.
+        gui = self._backend()
+        self._queue_stale(gui, ("new", "{uuid-pending}", "Queued before the call"))
+        self.assertEqual(list(gui.window_events(timeout=0.05)), [])
+
+    def test_wait_for_window_no_longer_answers_from_a_stale_event(self):
+        # The symptom a caller saw: a window that is not open is returned,
+        # with an event-time title, from a queue nobody had read yet.
+        runner = Recorder(outputs={("kdotool", "search", "."): ""})
+        gui = self._backend(runner=runner)
+        gui._events.append(("new", "{uuid-gone}", "gedit"))
+        self.assertIsNone(gui.wait_for_window("gedit", timeout=0.05))
+
+    def test_what_arrives_after_the_call_is_still_delivered(self):
+        # The other half: discarding the backlog must not cost a caller the
+        # events it is actually waiting for.
+        gui = self._backend()
+        gui._events.append(("new", "{uuid-old}", "Closed long ago"))
+        self._deliver(gui, ("new", "{uuid-new}", "Opened just now"))
+        (event,) = list(gui.window_events(timeout=2.0))
+        self.assertEqual(event.window.handle, "{uuid-new}")
+
+    def test_a_self_rearming_source_really_does_keep_a_context_pending(self):
+        # The premise the test below stands on, against real GLib rather
+        # than assumed: a source that re-arms as fast as it is dispatched
+        # leaves `pending()` true however many times the context is turned
+        # over. An application's own idle work looks exactly like this, and
+        # `self._context` is the application's context unless a caller
+        # pushed one -- see `_host_service`.
+        GLib = self._glib()
+        context = GLib.MainContext.new()
+        busy = GLib.idle_source_new()
+        busy.set_callback(lambda *_args: True)  # G_SOURCE_CONTINUE
+        busy.attach(context)
+        self.addCleanup(busy.destroy)
+        self.assertTrue(context.pending())
+        context.iteration(False)
+        self.assertTrue(context.pending(), "the source did not re-arm")
+
+    def test_the_discard_gives_up_rather_than_spinning_on_a_busy_context(self):
+        # `while context.pending()` with nothing bounding it never reaches
+        # the clear() below it on a context like the one above: a hang
+        # inside the first next() of window_events, not a stale event. Every
+        # other loop in this file that turns the context over is bounded --
+        # `_host_service` by a deadline source, `_await_liveness` by the
+        # clock, the sweep by `_SWEEP_TIMEOUT` -- and this one now is too.
+        #
+        # The stub reports ready until an iteration count that stands in for
+        # "forever", so a regression here fails this test instead of hanging
+        # the suite. `_discard_backlog` asks a context nothing else.
+        # Dispatching costs a millisecond, as a real one does: without that
+        # the bound and a hundred thousand no-op iterations are the same
+        # wall-clock time, and the test could not tell them apart.
+        from pyguitest.backends import kwinevents
+
+        class AlwaysReady:
+            """A context whose sources re-arm as fast as they are dispatched."""
+
+            FOREVER = 2000  # 2s of spinning at the rate below
+
+            def __init__(self):
+                self.iterations = 0
+
+            def pending(self):
+                return self.iterations < self.FOREVER
+
+            def iteration(self, _may_block):
+                self.iterations += 1
+                time.sleep(0.001)
+                return True
+
+        gui = self._backend()
+        gui._events.append(("new", "{uuid-old}", "Closed long ago"))
+        context = AlwaysReady()
+        started = time.monotonic()
+        with mock.patch.object(kwinevents, "_SWEEP_TIMEOUT", 0.05):
+            gui._discard_backlog(context)
+        self.assertLess(
+            context.iterations,
+            context.FOREVER,
+            "the discard ran to the stub's stand-in for forever: unbounded",
+        )
+        self.assertGreater(context.iterations, 0, "it dispatched nothing at all")
+        # And it still did its job: the backlog is gone either way.
+        self.assertEqual(gui._events, [])
+        self.assertLess(time.monotonic() - started, 5)
+
+    # -- the script's own liveness -----------------------------------------
+    #
+    # `loadScript` + `run` answering normally says the file was accepted,
+    # not that its JavaScript executed: a runtime failure part way through
+    # -- a renamed KWin scripting API, a Plasma this script has not been
+    # updated for -- leaves the script resident, `isScriptLoaded` True, and
+    # no `Notify` ever sent. The capability stayed advertised and
+    # permanently silent, which from a caller's side is indistinguishable
+    # from a desktop where nothing is happening. The script's last statement
+    # is a liveness `Notify`, so its arrival proves every line above it ran.
+
+    def test_the_hello_is_recorded_and_forwarded_to_nobody(self):
+        from pyguitest.backends import kwinevents
+
+        gui = self._backend()
+        invocation = mock.Mock()
+        gui._handle_method_call(
+            None,
+            None,
+            kwinevents._OBJECT_PATH,
+            kwinevents._INTERFACE,
+            "Notify",
+            self._params((kwinevents._HELLO, "", "")),
+            invocation,
+        )
+        self.assertTrue(gui._alive)
+        self.assertEqual(gui._events, [])
+        invocation.return_value.assert_called_once_with(None)
+
+    def test_an_ordinary_notify_is_still_queued(self):
+        from pyguitest.backends import kwinevents
+
+        gui = self._backend()
+        gui._handle_method_call(
+            None,
+            None,
+            kwinevents._OBJECT_PATH,
+            kwinevents._INTERFACE,
+            "Notify",
+            self._params(("new", "{uuid-1}", "gedit")),
+            mock.Mock(),
+        )
+        self.assertEqual(gui._events, [("new", "{uuid-1}", "gedit")])
+        self.assertFalse(gui._alive)
+
+    @staticmethod
+    def _params(values):
+        """The GVariant `_handle_method_call` unpacks."""
+        params = mock.Mock()
+        params.unpack.return_value = values
+        return params
+
+    def test_a_script_that_says_hello_is_accepted(self):
+        gui = self._backend()
+        methods = self._script_harness(gui, fail_on=None)
+        gui._load_and_run_script()
+        self.assertEqual(methods[-2:], ["loadScript", "run"])
+        self.assertTrue(gui._alive)
+
+    def test_a_script_that_never_says_hello_is_refused_and_unloaded(self):
+        from pyguitest.backends import kwinevents
+        from pyguitest.errors import BackendUnavailable
+
+        gui = self._backend()
+        methods = self._script_harness(gui, fail_on=None, hello=False)
+        with (
+            mock.patch.object(kwinevents, "_LIVENESS_TIMEOUT", 0.05),
+            mock.patch.object(kwinevents, "_LIVENESS_POLL", 0.01),
+            self.assertRaises(BackendUnavailable) as refusal,
+        ):
+            gui._load_and_run_script()
+        self.assertIn("never reported", str(refusal.exception))
+        # A script that will not talk is still a script KWin is running, so
+        # the rollback has to unload it -- otherwise it is resident for the
+        # life of the compositor with nothing holding a handle.
+        self.assertEqual(methods[-1], "unloadScript")
+        self.assertIn("run", methods)
+
+    def _queue_hello(self, gui, context, delay=20):
+        """Make the script's hello arrive as a queued call on `context`.
+
+        What `callDBus` from inside the KWin script turns into on this
+        side: a `Notify` Gio dispatches on the context the object was
+        exported on, which nothing sees until something iterates it. The
+        script harness above injects the hello synchronously from `run`
+        instead, so `_alive` is already true before `_await_liveness` is
+        entered and its loop never runs -- which left the dispatch itself,
+        the thing that would fail on every real KDE session if the context
+        were the wrong one, with no test at all.
+        """
+        from pyguitest.backends import kwinevents
+
+        GLib = self._glib()
+        source = GLib.timeout_source_new(delay)
+
+        def deliver(*_args):
+            """The hello, through the real `_handle_method_call`."""
+            gui._handle_method_call(
+                None,
+                None,
+                kwinevents._OBJECT_PATH,
+                kwinevents._INTERFACE,
+                "Notify",
+                self._params((kwinevents._HELLO, "", "")),
+                mock.Mock(),
+            )
+            return False
+
+        source.set_callback(deliver)
+        source.attach(context)
+        self.addCleanup(source.destroy)
+        return source
+
+    def test_the_liveness_wait_dispatches_a_hello_queued_on_its_context(self):
+        GLib = self._glib()
+        gui = self._backend()
+        gui._context = GLib.MainContext.new()
+        self._queue_hello(gui, gui._context)
+        self.assertFalse(gui._alive)
+        gui._await_liveness()  # must not raise: the hello is reachable
+        self.assertTrue(gui._alive)
+
+    def test_a_hello_queued_on_another_context_never_arrives(self):
+        # The companion, and the reason the test above can fail rather than
+        # merely pass: Gio dispatches a call on the context that was
+        # thread-default when the object was exported, and a wait that
+        # turns over any other context sees nothing at all -- the same
+        # defect `_host_service` and `window_events` each carry a fix for.
+        # Here the hello is queued somewhere the wait does not look, so it
+        # never arrives and the session is refused, which is exactly what a
+        # wrong `self._context` would produce against a real KWin.
+        from pyguitest.backends import kwinevents
+        from pyguitest.errors import BackendUnavailable
+
+        GLib = self._glib()
+        gui = self._backend()
+        gui._context = GLib.MainContext.new()
+        self._queue_hello(gui, GLib.MainContext.new())  # not the one it waits on
+        with (
+            mock.patch.object(kwinevents, "_LIVENESS_TIMEOUT", 0.1),
+            mock.patch.object(kwinevents, "_LIVENESS_POLL", 0.01),
+            self.assertRaises(BackendUnavailable),
+        ):
+            gui._await_liveness()
+        self.assertFalse(gui._alive)
 
 
 if __name__ == "__main__":

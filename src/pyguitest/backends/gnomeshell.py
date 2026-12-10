@@ -18,6 +18,8 @@ gnome-shell-extension/README.md.
 
 from __future__ import annotations
 
+import contextlib
+import math
 import os
 import re
 import tempfile
@@ -75,6 +77,34 @@ def _gio():
 def available():
     """Whether the library this backend needs is importable."""
     return _gio() is not None
+
+
+class _EventSubscription:
+    """One live WindowEvent subscription, and the machinery it feeds.
+
+    What `GnomeShellBackend._subscribe_window_events` builds and
+    `_window_event_stream` consumes: the D-Bus match, the queue its signals
+    land in, and the loop and context they are dispatched on. Held together
+    in one object rather than passed as four arguments because the two
+    halves only exist apart so that `wait_for_window` can subscribe before
+    it scans -- see `GnomeShellBackend.window_events`. The shape mirrors
+    `win32._WindowEventSubscription`, which carries that backend's hook and
+    pump thread for the same reason.
+    """
+
+    __slots__ = ("connection", "match", "context", "loop", "queue")
+
+    def __init__(self, connection, match, context, loop, queue):
+        """Record the match and everything the stream reads it through."""
+        self.connection = connection
+        self.match = match
+        self.context = context
+        self.loop = loop
+        self.queue = queue
+
+    def close(self):
+        """Drop the signal match; the loop and queue go with the call."""
+        self.connection.signal_unsubscribe(self.match)
 
 
 class GnomeShellBackend(GUIBackend):
@@ -285,7 +315,7 @@ class GnomeShellBackend(GUIBackend):
         """The extension's window id, for a Window or a raw id."""
         return window.handle if isinstance(window, Window) else window
 
-    def _call(self, method, signature=None, args=None):
+    def _call(self, method, signature=None, args=None, timeout_ms=None):
         """Call `method` on the extension, unpacking its GVariant reply.
 
         Only `__init__`'s own probe call used to be wrapped -- every later
@@ -295,11 +325,20 @@ class GnomeShellBackend(GUIBackend):
         here so every caller (`windows()`, `geometry()`, `move_window()`,
         etc.) gets the same typed failure without repeating the try/except
         at each call site.
+
+        `timeout_ms` lowers `_CALL_TIMEOUT_MS` for one call, for a caller
+        working to a deadline of its own that is shorter than it -- see
+        `_still_open`. It only ever shortens: a caller cannot buy more
+        patience than the module-wide ceiling.
         """
         parameters = self._GLib.Variant(signature, args) if signature else None
+        if timeout_ms is None:
+            timeout_ms = _CALL_TIMEOUT_MS
+        else:
+            timeout_ms = min(timeout_ms, _CALL_TIMEOUT_MS)
         try:
             reply = self._proxy.call_sync(
-                method, parameters, self._Gio.DBusCallFlags.NONE, _CALL_TIMEOUT_MS, None
+                method, parameters, self._Gio.DBusCallFlags.NONE, timeout_ms, None
             )
         except Exception as exc:
             raise BackendUnavailable(
@@ -342,7 +381,7 @@ class GnomeShellBackend(GUIBackend):
 
         The extension is still what gets this backend *constructed* (see
         `__init__`), so a GNOME session without it gets no SCREEN_INFO
-        here either -- an artefact of where this method lives rather than
+        here either -- an artifact of where this method lives rather than
         of what Mutter allows. A caller who wants outputs without window
         control can call the module directly, which is what `_screen_size`
         does.
@@ -363,15 +402,17 @@ class GnomeShellBackend(GUIBackend):
             )
         ]
 
-    def _list_windows(self):
+    def _list_windows(self, timeout_ms=None):
         """The extension's raw window tuples.
 
         Each is (id, pid, title, x, y, width, height, minimized, focused,
         wm_class) against an extension carrying the app_id field (see
         metadata.json's "0.4.0-appid"), or the same minus wm_class against
         an older one -- see _window for how the two are told apart.
+
+        `timeout_ms` caps this one call, for `_still_open`'s recheck.
         """
-        (raw,) = self._call("ListWindows")
+        (raw,) = self._call("ListWindows", timeout_ms=timeout_ms)
         return raw
 
     def _window(self, raw):
@@ -420,11 +461,58 @@ class GnomeShellBackend(GUIBackend):
         can still cut the wait short between events -- the same reason
         portalrequest.py's `request()` needs a loop per call, just several
         of them here instead of one.
+
+        A generator function, so the signal match is added on the first
+        `next()` -- the same point every other backend's `window_events`
+        opens its own subscription, which is what lets
+        `Session.window_events` document one behaviour without naming a
+        platform. Deliberately *not* eager: a D-Bus match and a GLib loop
+        are real resources, so an iterator a caller took and abandoned
+        would hold them until it was collected, and the capability refusal
+        would move from the first read to the call.
+
+        The setup is split out all the same, into
+        `_subscribe_window_events` and `_window_event_stream`, because
+        `wait_for_window` needs the match to exist *before* it reads
+        `windows()` -- a window that opened between those two was in
+        neither answer. That ordering belongs to the one method that scans;
+        see `wait_for_window`, and `SwayBackend`/`win32.Win32Backend` for
+        the same pair.
+
+        The loop and its deadline are put on the context the *subscription
+        dispatches on* -- whatever was thread-default when
+        `signal_subscribe` was called -- rather than on the global default
+        one. Gio decides that at subscribe time, so where a caller has
+        pushed its own context (this package pushes one around every
+        asynchronous AT-SPI action, and portalrequest does the same) a loop
+        on the default context dispatched none of these signals: a bounded
+        wait returned no events and an unbounded one never returned. The
+        deadline is a source attached to that same context for the same
+        reason -- `GLib.timeout_add` adds it to the global default one,
+        where nothing here is iterating. `KWinEventsBackend.window_events`
+        carries the identical fix.
+        """
+        subscription = self._subscribe_window_events()
+        yield from self._window_event_stream(subscription, timeout)
+
+    def _subscribe_window_events(self):
+        """A live WindowEvent signal match, with what it feeds.
+
+        Everything that must be in place before a caller looks at the
+        desktop: the match itself, the queue the signal lands in, and the
+        loop on the context Gio will dispatch it on -- which is fixed here,
+        at subscribe time, rather than when someone starts reading.
+
+        The capability check lives here, which is where the public
+        `window_events` reaches it on its first `next()`.
         """
         self.require(Capability.WINDOW_EVENTS)
         connection = self._proxy.get_connection()
-        deadline = None if timeout is None else time.monotonic() + timeout
-        loop = self._GLib.MainLoop()
+        context = (
+            self._GLib.MainContext.get_thread_default()
+            or self._GLib.MainContext.default()
+        )
+        loop = self._GLib.MainLoop.new(context, False)
         queue: list = []
 
         def on_signal(_conn, _sender, _path, _iface, _signal, params, *_args):
@@ -433,48 +521,85 @@ class GnomeShellBackend(GUIBackend):
             if loop.is_running():
                 loop.quit()
 
-        subscription = connection.signal_subscribe(
-            _BUS_NAME,
-            _INTERFACE,
-            "WindowEvent",
-            _OBJECT_PATH,
-            None,
-            self._Gio.DBusSignalFlags.NONE,
-            on_signal,
-            None,
+        return _EventSubscription(
+            connection=connection,
+            match=connection.signal_subscribe(
+                _BUS_NAME,
+                _INTERFACE,
+                "WindowEvent",
+                _OBJECT_PATH,
+                None,
+                self._Gio.DBusSignalFlags.NONE,
+                on_signal,
+                None,
+            ),
+            context=context,
+            loop=loop,
+            queue=queue,
         )
-        try:
-            while True:
-                if not queue:
-                    timeout_id = None
-                    timed_out = False
 
-                    def on_timeout():
-                        """Stop the loop and record that it timed out."""
-                        nonlocal timed_out
-                        timed_out = True
-                        loop.quit()
-                        return False
+    def _window_event_stream(self, subscription, timeout):
+        """A started generator of WindowEvents over `subscription`.
 
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            return
-                        timeout_id = self._GLib.timeout_add(
-                            max(0, int(remaining * 1000)), on_timeout
-                        )
-                    loop.run()
-                    if timeout_id is not None and not timed_out:
-                        self._GLib.source_remove(timeout_id)
+        Primed one step before it is returned, which is what arms its
+        cleanup: a generator that has never started runs no `finally` when
+        it is closed or collected, so the signal match would outlive a
+        caller that took the iterator and dropped it unread. The public
+        `window_events` never has that problem -- it subscribes nothing
+        until it is iterated -- but `wait_for_window` does, since it
+        subscribes before it knows whether it will read a single event.
+
+        The deadline is taken here rather than in
+        `_subscribe_window_events`, so that `timeout` bounds the waiting
+        and not the (immediate) subscribing.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        loop, context, queue = (
+            subscription.loop,
+            subscription.context,
+            subscription.queue,
+        )
+
+        def stream():
+            """Yield queued events, waiting on `context` for the next one."""
+            try:
+                yield None  # the priming sentinel, consumed below
+                while True:
                     if not queue:
-                        return
-                change, wid, title = queue.pop(0)
-                yield WindowEvent(
-                    change=change,
-                    window=Window(handle=wid, backend=self, title=title),
-                )
-        finally:
-            connection.signal_unsubscribe(subscription)
+                        waker = None
+
+                        def on_timeout(*_args):
+                            """Stop the loop; one shot, so GLib drops it."""
+                            loop.quit()
+                            return False
+
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                return
+                            waker = self._GLib.timeout_source_new(
+                                max(0, int(remaining * 1000))
+                            )
+                            waker.set_callback(on_timeout)
+                            waker.attach(context)
+                        loop.run()
+                        if waker is not None:
+                            # Safe whether or not it fired: destroying an
+                            # already-dispatched one-shot source is a no-op.
+                            waker.destroy()
+                        if not queue:
+                            return
+                    change, wid, title = queue.pop(0)
+                    yield WindowEvent(
+                        change=change,
+                        window=Window(handle=wid, backend=self, title=title),
+                    )
+            finally:
+                subscription.close()
+
+        events = stream()
+        next(events)
+        return events
 
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` (regex) appears.
@@ -492,16 +617,87 @@ class GnomeShellBackend(GUIBackend):
         windows share mean the same window through both calls. Taking the
         first made this method and `find_window` disagree, which is the
         collision bug `find_window` was itself fixed for.
+
+        Subscribes before it scans, which is the half "checks existing
+        windows first" left open: the two answers describe two instants,
+        and asked in the other order there was a gap between them that a
+        window could open in -- too late for the list, too early for the
+        subscription -- and this then waited out its whole timeout for a
+        signal that had already been emitted. The eager pair
+        (`_subscribe_window_events`/`_window_event_stream`) is used rather
+        than the public `window_events`, which subscribes only once it is
+        iterated: the ordering this method needs is exactly the one that
+        method must not impose on everybody. `contextlib.closing` drops the
+        subscription on the early return, where a bare loop would leave it
+        to garbage collection.
         """
         self.require(Capability.WINDOW_EVENTS)
         pattern = re.compile(title)
-        existing = [w for w in self.windows() if pattern.search(w.title)]
-        if existing:
-            return existing[-1]
-        for event in self.window_events(timeout=timeout):
-            if event.change in ("new", "title") and pattern.search(event.window.title):
-                return event.window
+        # The caller's own budget, so the live-list check below cannot outlast
+        # it: that check is another synchronous call with a timeout of its own.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        subscription = self._subscribe_window_events()
+        with contextlib.closing(
+            self._window_event_stream(subscription, timeout)
+        ) as events:
+            existing = [w for w in self.windows() if pattern.search(w.title)]
+            if existing:
+                return existing[-1]
+            for event in events:
+                if (
+                    event.change in ("new", "title")
+                    and pattern.search(event.window.title)
+                    and self._still_open(event.window, deadline)
+                ):
+                    return event.window
         return None
+
+    def _still_open(self, window, deadline=None):
+        """Whether the shell still lists `window`, asked by handle.
+
+        The same check `SwayBackend.wait_for_window` applies, and for the
+        same reason: an event can describe a window that has already
+        gone. A dialog that takes a matching title and then closes before
+        the scan above still has its `title` signal queued ahead of its
+        `close`, so the scan correctly omits it and the stream then hands
+        it back -- and `geometry()` on what was returned raises
+        `WindowNotFound`. Asked by handle rather than by title, and
+        against the list the caller's own next call will be resolved
+        against, so a True here is a window that can be acted on.
+        """
+        timeout_ms = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # The caller's budget is already spent, so there is no time
+                # to ask. Unverified is not "gone" -- the event said the
+                # window was there -- so it is taken at its word rather
+                # than discarded on the way out.
+                return True
+            # Cap the call at what is left. Skipping the check once the
+            # budget was spent was not enough on its own: with any budget
+            # left at all, however little, the call went out carrying the
+            # module-wide `_CALL_TIMEOUT_MS`, so a shell slow to answer
+            # could overrun the timeout this wait documents by most of
+            # five seconds. Rounded up, not down: GDBus reads special
+            # values out of this argument (-1 for the proxy default,
+            # G_MAXINT for none), so a computed cap has to stay a positive
+            # millisecond count, and `ceil` keeps any remainder above zero
+            # at 1 or more.
+            timeout_ms = math.ceil(remaining * 1000)
+        handle = self._handle(window)
+        try:
+            raw_windows = self._list_windows(timeout_ms=timeout_ms)
+        except BackendUnavailable:
+            # The capped call did not answer in time. Unverified again, and
+            # treated the same way: a shell that is genuinely gone has
+            # already failed the scan above, or will fail the caller's own
+            # next call -- which is where this stood before the recheck
+            # existed. Returning the window is no worse than that; raising
+            # out of a wait documented to answer within its timeout would
+            # be.
+            return True
+        return any(raw[0] == handle for raw in raw_windows)
 
     def _find(self, window):
         """This window's full raw tuple, or raise WindowNotFound."""

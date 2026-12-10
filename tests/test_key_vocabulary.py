@@ -49,6 +49,20 @@ as an exact set so that teaching macOS one of these reddens this test and
 gets it removed from the list, rather than the list quietly growing.
 """
 
+KEYS_NO_STANDARD_KEYBOARD_EMITS = frozenset({"Break", "Cancel", "Help"})
+"""The names uinput refuses on purpose: codes its virtual device never carries.
+
+The same three `UinputBackend.KEY_ALIASES` already leaves out as BRE/CAN/HEL
+-- `KEY_BREAK`, `KEY_CANCEL` and `KEY_HELP` exist in the kernel header, but no
+ordinary keyboard emits them, no compositor is obliged to map them, and the
+device declares the keyboard range (KEY_ESC..KEY_COMPOSE) alone. The alias
+half of that was already pinned below; the *keysym* half was not, and the
+three spelled-out names resolved to those undeclared codes and were dropped
+by the kernel with nothing raised. They now take the same typed
+`CapabilityUnsupported` macOS gives for a key its hardware lacks, which is
+why they are listed here rather than counted as a resolution.
+"""
+
 
 class TestEveryBackendKnowsTheDocumentedNames(unittest.TestCase):
     """The vocabulary resolves everywhere, bar the macOS hardware exceptions."""
@@ -100,6 +114,8 @@ class TestEveryBackendKnowsTheDocumentedNames(unittest.TestCase):
         backend = object.__new__(uinput.UinputBackend)
         backend._ecodes = ecodes
         for name in VOCABULARY:
+            if name in KEYS_NO_STANDARD_KEYBOARD_EMITS:
+                continue
             with self.subTest(key=name):
                 try:
                     code = backend._keycode(name)
@@ -108,6 +124,31 @@ class TestEveryBackendKnowsTheDocumentedNames(unittest.TestCase):
                         f"{name!r} is documented but uinput cannot resolve it: {exc}"
                     )
                 self.assertIsInstance(code, int)
+
+    def test_the_uinput_exceptions_are_exactly_the_codes_it_never_declares(self):
+        """The other direction, so that list cannot grow by assumption either.
+
+        And it is the list's *keysym* half: the aliases were already pinned
+        (`NO_STANDARD_EVDEV_KEY` below), while `press_key("Help")` resolved
+        to KEY_HELP and wrote an event for a code the device does not
+        declare -- which the kernel discards, so the call returned normally
+        and pressed nothing.
+        """
+        try:
+            from evdev import ecodes
+        except Exception:  # noqa: BLE001 - evdev is an optional extra
+            self.skipTest("evdev is not installed, so its names cannot be checked")
+        from pyguitest.backends import uinput
+
+        backend = object.__new__(uinput.UinputBackend)
+        backend._ecodes = ecodes
+        refused = set()
+        for name in VOCABULARY:
+            try:
+                backend._keycode(name)
+            except CapabilityUnsupported:
+                refused.add(name)
+        self.assertEqual(refused, set(KEYS_NO_STANDARD_KEYBOARD_EMITS))
 
     def test_the_modifier_table_names_keys_each_backend_can_press(self):
         """`send_keys("#(a)")` presses whatever `MODIFIER_KEYS` names.

@@ -57,10 +57,6 @@ class TestToolRanking(unittest.TestCase):
         self.assertFalse(fake.present)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestX11OnlyTools(unittest.TestCase):
     """Regression from a live XWayland run: ImageMagick `import` claimed capture.
 
@@ -620,3 +616,7 @@ class TestMutterIncompatibleTools(unittest.TestCase):
         # compositors=None by default: the compositor filter must not also
         # catch this tool as a side effect of the other one being set.
         self.assertEqual(tools.discover([fake], compositor="mutter"), (fake,))
+
+
+if __name__ == "__main__":
+    unittest.main()

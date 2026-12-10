@@ -25,10 +25,12 @@ session that had both halves installed, so `capture` is written out by hand
 below instead of generated.
 """
 
+import contextlib
 import warnings
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import CapabilityUnsupported, CaptureRegionUnsupported, PyGUITestError
+from . import capture as _capture
 from .base import GUIBackend, check_region
 
 __all__ = ["CompositeBackend", "CaptureFallbackWarning"]
@@ -143,6 +145,18 @@ _WINDOW_ARGUMENT = frozenset(
         "is_window_cursor",
     }
 )
+
+# The _DISPATCH operations whose GUIBackend body is a real, documented answer
+# rather than a raising stub. desktop_region() returns None -- "the capture
+# starts at screen (0, 0) at one pixel per unit", see base.py -- without even
+# requiring SCREEN_INFO, so a member that never overrode it answers None used
+# bare. The composite must not be the one shape that raises instead: before
+# this set existed, every Linux composite answered desktop_region() with
+# CapabilityUnsupported("x11 declares SCREEN_INFO but has no
+# desktop_region()"), a refusal of a question its own member would have
+# answered. _check_implemented stays the rule for every other operation,
+# where the inherited body is NotImplementedError wearing a capability check.
+_INHERITED_DEFAULT = frozenset({"desktop_region"})
 
 
 class CompositeBackend(GUIBackend):
@@ -754,6 +768,46 @@ class CompositeBackend(GUIBackend):
             and self._implements(member, "capture")
         ]
 
+    def _lent_envelope(self):
+        """The logical size of the desktop, for the member doing the crop.
+
+        The half a capture backend cannot know. A region is measured in
+        the logical units `geometry()` and `screens()` answer in, and a
+        screenshot is pixels; on a scaled session those are different
+        units, and converting between them needs a logical desktop size
+        that no screenshot tool and no portal will ever report. Mutter's
+        DisplayConfig is the one source a capture backend can ask by
+        itself, which is why the conversion reached GNOME and nowhere
+        else -- a KDE session at 150% cropped the wrong rectangle, with a
+        zero exit and a plausible-looking image.
+
+        This composite holds the other half already: its SCREEN_INFO
+        member reports logical sizes on every backend that provides them.
+        So it answers from `screens()` where exactly **one** output is
+        reported, and None otherwise.
+
+        One output and no more, deliberately. `Screen` carries a size and
+        no origin, so two of them cannot be added into a bounding box:
+        the same pair of sizes describes outputs side by side, stacked,
+        and mirrored, and each gives a different envelope. Inventing one
+        would put a wrong rectangle back where a right-or-nothing answer
+        belongs, so a multi-output session with no Mutter keeps the old
+        behavior -- the honest gap, and the thing `desktop_region()`
+        would close if a Linux backend grew one (today only win32 and
+        macos override it, and its origin would need handling too).
+
+        Called at most once per region crop, and only where the probe in
+        `capture.logical_envelope` came up empty -- it is handed over as
+        a callable for exactly that reason.
+        """
+        member = self.provider(Capability.SCREEN_INFO)
+        if member is None or not self._implements(member, "screens"):
+            return None
+        screens = member.screens()
+        if len(screens) != 1:
+            return None
+        return (screens[0].width, screens[0].height)
+
     def _grab(self, path, region):
         """Capture through the first member that succeeds.
 
@@ -792,7 +846,11 @@ class CompositeBackend(GUIBackend):
                 errors.append((member, previous))
                 continue
             try:
-                return member.capture(path=path, region=region)
+                # The envelope is lent *around* the call rather than passed
+                # into it: see _lent_envelope, and capture.envelope_hint for
+                # why it is not an argument.
+                with _capture.envelope_hint(self._lent_envelope):
+                    return member.capture(path=path, region=region)
             except CaptureRegionUnsupported as exc:
                 # A valid, on-screen region this member cannot serve on its
                 # own (a rectangle spanning two outputs on a per-output
@@ -927,9 +985,19 @@ class CompositeBackend(GUIBackend):
         return self._grab(path, rectangle)
 
     def close(self):
-        """Close every member."""
+        """Close every member, even when an earlier one fails to.
+
+        Each close is best-effort, the shape Session.drag uses for its own
+        cleanup: a member whose close() raises -- its process already gone,
+        its socket torn down under it -- must not leave every member after
+        it leaked, and the leak is real state (an open /dev/uinput device,
+        a live X connection), not just memory. Exception, not BaseException,
+        for drag's reason too: a KeyboardInterrupt arriving mid-teardown is
+        the user aborting and must still win.
+        """
         for member in self.members:
-            member.close()
+            with contextlib.suppress(Exception):
+                member.close()
 
     def report(self):
         """Show which member serves which capability."""
@@ -959,6 +1027,14 @@ def _delegate(attr, capability):
                 args = (kwargs.pop("window"),)
             if args:
                 provider, args = self._route_window(attr, capability, provider, args)
+        if attr in _INHERITED_DEFAULT and (
+            provider is None or not self._implements(provider, attr)
+        ):
+            # The base-class body is the documented answer for these (see
+            # _INHERITED_DEFAULT), so give it -- bound to the composite,
+            # which is as much a GUIBackend as any member -- rather than
+            # demand an override no member has.
+            return getattr(GUIBackend, attr)(self, *args, **kwargs)
         if provider is None:
             raise CapabilityUnsupported(
                 capability, self.name, "no member backend provides it"

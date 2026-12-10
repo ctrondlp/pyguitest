@@ -1508,6 +1508,18 @@ type through a scancode-injecting backend (uinput, ydotool) that
 cannot know the active layout, rather than typing the wrong
 characters -- see GUIBackend.type_text.
 
+One refusal is not optional, and it is worth knowing before you
+meet it. A desktop can have several keyboard layouts configured
+with one of them active; on X11 a character that exists only in an
+inactive one raises `CapabilityUnsupported`, with a message naming
+the layout it lives in. Switching layout engages the group toggle
+chosen in the keyboard settings -- a modifier combination rather
+than a key with a name to press -- so there is nothing to press on
+the caller's behalf, and the fix is to make that layout active for
+the session. Refusing is the useful behavior: the alternative is
+pressing the key position the character would occupy and letting
+the active layout decide what actually arrives.
+
 ### `type_text_naturally`
 
 ```python
@@ -2215,8 +2227,29 @@ distinguishes the two states.
 
 Minimizing usually unmaps the window, which can make its elements
 stop publishing extents (or publish empty ones) until it is
-restored; restoring does not re-raise or re-focus it, so follow
-with activate_window() where the next step is input.
+restored.
+
+**Restoring may take keyboard focus, and on every manager measured
+it does.** `_NET_ACTIVE_WINDOW` is a *request* to activate: a manager
+can advertise the hint and still decline, so this is not a guarantee
+in either direction -- which is the honest shape of the promise, and
+the reason to read `active_window()` rather than reason about it.
+That message is EWMH's request to *activate* a window, and it is the
+only lever that restores one where iconifying leaves it mapped --
+Mutter and Muffin, measured, where the old unconditional `MapWindow`
+is a protocol no-op on a window nothing unmapped and left it listed
+but unrestorable. A manager that does not advertise the hint still
+gets `MapWindow`, which transfers no focus.
+
+Measured on Mint 22.3 under Muffin and on GhostBSD under marco
+(2026-12-08), both of which advertise it: with focus on window A,
+restoring minimized window B left focus on **B**. So a caller that
+focuses A, restores B and then types is typing into B. Read
+`active_window()` afterwards, or call `focus_window` on the window
+you mean. The earlier wording here promised that restoring does not
+re-raise or re-focus, which was true of the unconditional
+`MapWindow` this replaced and is not true of the path that makes
+restore work at all on the largest X11 desktops.
 
 ### `maximize_window`
 
@@ -2537,8 +2570,22 @@ about the parameter anywhere in the package.
 
 A `Screen` reports size, scale and name but *not* its position in
 the desktop's coordinate space, so this alone cannot say where one
-output sits relative to another. `width`/`height` are physical
-pixels, the same units geometry() and screenshot() use. `scale` is
+output sits relative to another. `width`/`height` are in the same
+unit `geometry()` and `move_window()` work in -- physical pixels on
+Windows and X11, display points on macOS, and the compositor's own
+logical layout unit on a scaled Wayland session, where that unit
+and the panel's own pixels differ by `scale`. Measured on COSMIC at
+200%: a 1280x800 panel reports 640x400 here and lays windows out in
+that space, so right-aligning a window by subtracting from `width`
+lands on the screen rather than a full screen width past its edge.
+There the physical size is `width * scale`, up to the pixel the
+division rounded away where the scale does not divide the mode
+exactly -- and that arithmetic is the Wayland members' alone, since
+on macOS `scale` is DPI over 96 rather than the backing factor (the
+measured Macs answer 0.75 while capturing 1:1) and `x11` never
+populates it at all, so on neither can a pixel size be computed
+from these fields.
+`scale` is
 how much larger than 1:1 the output is drawn and never a pixel count
 -- but *which* quantity says so differs by platform, and
 `backends.base.Screen.scale` is where that is set out: DPI over 96 on
@@ -2582,6 +2629,29 @@ through WINDOW_GEOMETRY and cut out of a full-screen shot, which does
 include whatever is covering it and does clip what is offscreen. Both
 are honest screenshots of a window; only one is a screenshot of *just*
 that window.
+
+**On a scaled Wayland session the image is bigger than the rectangle
+asked for.** `region` is in the coordinate space `geometry()` and
+`screens()` answer in, which there is the compositor's logical unit,
+while the pixels behind it are physical -- so `region=(x, y, 100,
+80)` on a 200% output returns a 200x160 image. Measured on COSMIC at
+200%: every one of those pixels is one the framebuffer actually
+holds for that rectangle, which is the honest answer rather than a
+resample down to the logical size. The content is the rectangle you
+asked for; only the pixel count is larger.
+
+The factor is **not** `screens()[0].scale`, which answers a
+different quantity per platform (see `backends.base.Screen.scale`):
+it is the one the capture derives by comparing the image it got
+against the logical desktop, `backends.capture.capture_scale`. The
+two coincide on the Wayland members, where the compositor's own
+factor is what it lays windows out by, and they do not elsewhere --
+the measured Macs report `scale` 0.75 while capturing 1:1, and `x11`
+leaves the field at 1.0 however the desktop is scaled. So a caller
+must not read `scale != 1` as "expect a bigger image": ask the
+image's own size. Only the two rescaled Wayland boxes in
+docs/validation.md -- KWin at 150%, COSMIC at 200% -- are affected
+at all; every other box in the fleet captures 1:1.
 
 ```python
 # The whole desktop, to a path it returns.
@@ -2701,6 +2771,17 @@ comes from `GUIBackend.desktop_region`, and the scale from the
 captured image's own size against that rectangle. A backend with no
 answer keeps image pixel (0, 0) as screen (0, 0) at one pixel per
 unit, which is right on any single-monitor, non-HiDPI desktop.
+
+**A scaled Wayland session is where that assumption breaks**, and it
+is worth knowing because only `win32` and `macos` override
+`desktop_region` — so every Linux backend gives "no answer", and a
+scaled COSMIC or KWin desktop really is `scale` device pixels per
+logical unit. A match there comes back off by `scale`, and a
+`within=` search crops its haystack to a logical rectangle read as
+image pixels. `screenshot(region=...)` is unaffected, deriving its
+scale from the image against the logical desktop instead; closing it
+here needs an origin as well as a size, which `Screen` does not
+carry. Named in `docs/validation.md` as owed rather than guessed at.
 
 The whole desktop is captured even for `within`, rather than only the
 window's rectangle: a capture tool handed a rectangle hanging off the
@@ -4492,12 +4573,12 @@ One output.
 
 | Member | What it does |
 |--------|--------------|
-| `height: int` | The output's height in physical pixels. |
+| `height: int` | The output's height, in the same unit as `width`. |
 | `index: int` | This output's position in the list `screens()` returned. |
 | `name: str` | The connector or display name the desktop reports (`HDMI-1`, `eDP-1`), or "" where it reports none. |
 | `scale: float` | How much larger than 1:1 this output is drawn, and never a pixel count. |
-| `size` | The output's (width, height) in pixels. |
-| `width: int` | The output's width in physical pixels, the same unit `geometry()` and `screenshot()` work in. |
+| `size` | The output's (width, height), in `width`'s own unit. |
+| `width: int` | The output's width in the same unit the same backend's `geometry()` works in -- physical pixels on Windows and X11; the compositor's own logical layout unit on a scaled Wayland session, which differs from the panel's mode by `scale`. |
 
 #### `size`
 

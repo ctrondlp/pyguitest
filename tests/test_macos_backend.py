@@ -15,6 +15,7 @@ write -- are pinned here, because both reproduce without a Mac once the fake is 
 like the real binding.
 """
 
+import inspect
 import os
 import re
 import sys
@@ -195,6 +196,11 @@ class FakeApplicationServices:
 
     def AXUIElementCopyElementAtPosition(self, element, x, y, _out):
         self.hit_tests.append(element)
+        if getattr(element, "error", None):
+            # A process that will not be interviewed answers -25204 for its
+            # hit tests too, not only its attribute reads -- which is what an
+            # unregistered pid's application element models here.
+            return (element.error, None)
         if element in self.position_by_element:
             return self.position_by_element[element]
         if self.at_position is None:
@@ -330,6 +336,48 @@ def display(
     )
 
 
+class FakeAppKit:
+    """Just enough `NSWorkspace` for `_regular_app_pids`.
+
+    This exists because the suite was NOT hermetic without it, and the way
+    that surfaced is worth keeping: `make` patches `ApplicationServices` and
+    `Quartz` into `sys.modules` but left `AppKit` alone, so
+    `_regular_app_pids` reached the host's real workspace. On Linux there is
+    no AppKit, `_import` answers None, and the pid list is empty -- so every
+    test here passed. Run on a Mac, the same tests picked up whatever
+    applications happened to be open (measured on Tahoe 26.7: Terminal,
+    System Settings, Calendar and Finder), and the application-order tests
+    failed on the one platform they describe. A fake with no applications is
+    the Linux behavior made explicit, so a test means the same thing on
+    either machine; a test that cares passes `app_pids`.
+    """
+
+    def __init__(self, pids=()):
+        self._applications = [
+            types.SimpleNamespace(
+                processIdentifier=lambda pid=pid: pid,
+                activationPolicy=lambda: 0,
+                isTerminated=lambda: False,
+            )
+            for pid in pids
+        ]
+        self.NSWorkspace = types.SimpleNamespace(
+            sharedWorkspace=lambda: types.SimpleNamespace(
+                runningApplications=lambda: list(self._applications)
+            )
+        )
+        # `_activate` tries AppKit before the AX write, so this has to answer
+        # *something*: a bridge that names no running application for the pid,
+        # which leaves that route unavailable and the AX one exercised --
+        # what every test reaching `_activate` through this fake is about. A
+        # test that wants the AppKit route to win patches in
+        # `TestWindowWrites._appkit_that_activates` instead, which is built
+        # on Mocks so the options argument can be asserted on.
+        self.NSRunningApplication = types.SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda _pid: None
+        )
+
+
 def window(number, pid, owner, bounds, layer=0, onscreen=True, name=None, alpha=1.0):
     """One fake `CGWindowListCopyWindowInfo` entry.
 
@@ -405,16 +453,29 @@ class BackendTestCase(unittest.TestCase):
         everything=(),
         displays=(),
         applications=None,
+        app_pids=(),
     ):
-        """Build a backend over fresh fakes, and hand it back."""
+        """Build a backend over fresh fakes, and hand it back.
+
+        `app_pids` are the pids `NSWorkspace` reports as regular
+        applications; the default of none is what Linux answers with no
+        AppKit to import, and patching it in is what keeps a run on a Mac
+        from picking up the host's own open applications. See `FakeAppKit`.
+        """
         self.ax = FakeApplicationServices()
         self.quartz = FakeQuartz(
             onscreen=onscreen, everything=everything, displays=displays
         )
+        self.appkit = FakeAppKit(app_pids)
         for pid, element in (applications or {}).items():
             self.ax.applications[pid] = element
         modules = mock.patch.dict(
-            sys.modules, {"ApplicationServices": self.ax, "Quartz": self.quartz}
+            sys.modules,
+            {
+                "ApplicationServices": self.ax,
+                "Quartz": self.quartz,
+                "AppKit": self.appkit,
+            },
         )
         modules.start()
         self.addCleanup(modules.stop)
@@ -2213,6 +2274,27 @@ def counting(original, log):
     return read
 
 
+def failing_once(original, code, attribute=None):
+    """A fake read answering `code` once per attribute, then the real thing.
+
+    What a *busy* application looks like from here: `-25204`
+    (`kAXErrorCannotComplete`, "the messaging failed") on one attempt and the
+    attribute itself on the next -- measured on the live machine from
+    `kAXFocusedApplicationAttribute` on consecutive runs, which is the
+    measurement `macos._AX_TRANSIENT` is built on. `attribute` narrows it to
+    one name; the default fails the first read of every name it sees.
+    """
+    failed = set()
+
+    def read(element, attr, out):
+        if attribute in (None, attr.name) and attr.name not in failed:
+            failed.add(attr.name)
+            return (code, None)
+        return original(element, attr, out)
+
+    return read
+
+
 class TestWindowCapture(BackendTestCase):
     """`screencapture -l`: the one route where this backend owns the pixels.
 
@@ -2664,6 +2746,227 @@ class TestElementReading(BackendTestCase):
             repr(self.element(role="AXButton", attrs={"kAXTitleAttribute": "Save"})),
             "Element('push button', 'Save')",
         )
+
+
+class TestOneBusyAnswerDoesNotPoisonAnElement(BackendTestCase):
+    """A retryable AX failure must not be remembered as "unsupported".
+
+    `Element._read` memoizes an attribute an element does not publish, which
+    is exact -- `-25205` is not going to change while the element is alive.
+    But it latched *any* failed read, and `_AX_TRANSIENT` records that
+    `-25200` and `-25204` describe the attempt rather than the element: an
+    application busy inside its own handler answers one of those and the next
+    read succeeds. Latched, one such answer left `name`, `role` and
+    `description` permanently empty for the Element wrapper's whole lifetime
+    -- and `_raw_actions` memoizing `[]` the same way took the AXPress route
+    away with it, so the element could no longer be clicked at all.
+    """
+
+    def setUp(self):
+        self.backend = self.make()
+
+    def test_a_busy_answer_is_asked_again_rather_than_remembered(self):
+        node = FakeElement(role="AXButton", attrs={"kAXTitleAttribute": "Save"})
+        element = macos.Element(node, self.backend)
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25204, "kAXTitleAttribute"
+        )
+        self.assertEqual(element.name, "")
+        self.assertEqual(element.name, "Save")
+
+    def test_the_general_failure_code_is_retried_too(self):
+        # -25200 (`kAXErrorFailure`), the other member of `_AX_TRANSIENT`.
+        node = FakeElement(role="AXButton", attrs={"kAXTitleAttribute": "Save"})
+        element = macos.Element(node, self.backend)
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25200, "kAXTitleAttribute"
+        )
+        self.assertEqual(element.name, "")
+        self.assertEqual(element.name, "Save")
+
+    def test_a_busy_role_read_does_not_leave_the_element_unknown_forever(self):
+        node = FakeElement(role="AXButton")
+        element = macos.Element(node, self.backend)
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25204, "kAXRoleAttribute"
+        )
+        self.assertEqual(element.role, "unknown")
+        self.assertEqual(element.role, Role.PUSH_BUTTON)
+
+    def test_an_attribute_the_element_does_not_publish_is_still_remembered(self):
+        # The half that must not be lost: -25205 is the ordinary answer for an
+        # attribute that is simply not there, and remembering it is what the
+        # cache is worth -- 1.83 ms per read, measured.
+        element = macos.Element(FakeElement(role="AXButton"), self.backend)
+        reads = []
+        self.ax.AXUIElementCopyAttributeValue = counting(
+            self.ax.AXUIElementCopyAttributeValue, reads
+        )
+        element.name, element.name
+        self.assertEqual(reads.count("kAXTitleAttribute"), 1)
+
+    def test_a_binding_that_refuses_is_not_retried_either(self):
+        # `_copy` reports a binding that would not marshal an argument as a
+        # *string* error, which is about the call and not about a busy
+        # process: nothing retried will change it, so it latches like -25205.
+        element = macos.Element(FakeElement(role="AXButton"), self.backend)
+        reads = []
+
+        def refusing(node, attribute, out):
+            reads.append(attribute.name)
+            raise TypeError("cannot marshal")
+
+        self.ax.AXUIElementCopyAttributeValue = refusing
+        element.name, element.name
+        self.assertEqual(reads.count("kAXTitleAttribute"), 1)
+
+    def test_a_busy_action_read_is_not_remembered_as_no_actions(self):
+        node = FakeElement(role="AXButton", actions=("AXPress",))
+        element = macos.Element(node, self.backend)
+        original = self.ax.AXUIElementCopyActionNames
+        attempts = []
+
+        def once(target, out):
+            attempts.append(target)
+            return (-25204, None) if len(attempts) == 1 else original(target, out)
+
+        self.ax.AXUIElementCopyActionNames = once
+        self.assertEqual(element.actions, [])
+        self.assertEqual(element.actions, ["click"])
+
+    def test_a_busy_action_read_does_not_cost_the_element_its_press(self):
+        # The paying half: `click` chooses its route off `_raw_actions`, so a
+        # memoized `[]` meant a button with an AXPress could not be clicked
+        # through it -- the refusal arrives as ElementNotActionable, naming no
+        # route at all, on an element that has one.
+        node = FakeElement(role="AXButton", actions=("AXPress",))
+        element = macos.Element(node, self.backend)
+        original = self.ax.AXUIElementCopyActionNames
+        attempts = []
+
+        def once(target, out):
+            attempts.append(target)
+            return (-25204, None) if len(attempts) == 1 else original(target, out)
+
+        self.ax.AXUIElementCopyActionNames = once
+        with self.assertRaises(ElementNotActionable):
+            element.click()
+        element.click()
+        self.assertEqual(node.performed, ["AXPress"])
+
+    def test_an_element_that_really_offers_nothing_is_asked_once(self):
+        # The other half again: an empty answer that *succeeded* is the truth
+        # about a text area, measured live, and it stays memoized.
+        element = macos.Element(FakeElement(role="AXTextArea"), self.backend)
+        attempts = []
+        original = self.ax.AXUIElementCopyActionNames
+
+        def counted(target, out):
+            attempts.append(target)
+            return original(target, out)
+
+        self.ax.AXUIElementCopyActionNames = counted
+        self.assertEqual(element.actions, [])
+        self.assertEqual(element.actions, [])
+        self.assertEqual(len(attempts), 1)
+
+
+class TestVisibilityIsLenientAboutAFailedRead(BackendTestCase):
+    """`visible` must not report a read it could not make as "hidden".
+
+    `base.Element.visible` documents the leniency this backend owes: on
+    Windows and macOS "a read the toolkit refuses and a join that cannot
+    decide both answer True", because a caller about to act on the element is
+    better served by the optimistic answer than by a confident "it is hidden"
+    that is wrong. The rectangle half of the join did the opposite -- a
+    geometry read that *failed* was indistinguishable from an element that
+    publishes no rectangle, so one busy answer reported a perfectly visible
+    button hidden, and a `visible=True` search filtered it out.
+
+    The genuine "no rectangle" answer stays False: `Element.visible` names
+    reporting a rectangle as one of the three things that can be known on a
+    Mac, and an element that occupies no screen space really is not showing.
+    """
+
+    def setUp(self):
+        self.backend = self.make()
+
+    def rectangular(self):
+        """A button that publishes a perfectly ordinary rectangle."""
+        return FakeElement(
+            role="AXButton",
+            attrs={
+                "kAXPositionAttribute": point(10, 20),
+                "kAXSizeAttribute": size(30, 40),
+            },
+        )
+
+    def test_an_element_that_publishes_no_rectangle_is_not_showing(self):
+        # The signal that has to survive the fix: no geometry at all is one of
+        # the three things a Mac lets this be inferred from.
+        element = macos.Element(FakeElement(role="AXButton"), self.backend)
+        self.assertFalse(element.visible)
+
+    def test_a_busy_position_read_answers_the_lenient_visible(self):
+        element = macos.Element(self.rectangular(), self.backend)
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25204, "kAXPositionAttribute"
+        )
+        self.assertTrue(element.visible)
+
+    def test_a_busy_size_read_answers_the_lenient_visible_too(self):
+        element = macos.Element(self.rectangular(), self.backend)
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25200, "kAXSizeAttribute"
+        )
+        self.assertTrue(element.visible)
+
+    def test_a_hidden_element_is_still_hidden(self):
+        # `kAXHiddenAttribute` is read before any of this and still decides.
+        node = self.rectangular()
+        node.attrs["kAXHiddenAttribute"] = True
+        self.assertFalse(macos.Element(node, self.backend).visible)
+
+    def test_a_busy_read_does_not_overrule_a_window_that_is_not_on_screen(self):
+        # Leniency is for what cannot be decided, not a veto over what can:
+        # the window join still answers, and an element in a window the
+        # window server is not showing is not showing either.
+        child = self.rectangular()
+        window_node = FakeElement(
+            role="AXWindow",
+            attrs={
+                "kAXPositionAttribute": point(0, 0),
+                "kAXSizeAttribute": size(400, 300),
+            },
+            children=[child],
+            pid=2829,
+        )
+        listed = window(1, 2829, "TextEdit", (0, 0, 400, 300), onscreen=False)
+        backend = self.make(
+            applications={2829: window_node}, onscreen=[listed], everything=[listed]
+        )
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25204, "kAXPositionAttribute"
+        )
+        self.assertFalse(macos.Element(child, backend).visible)
+
+    def test_a_search_filtering_on_visible_keeps_the_busy_element(self):
+        # The paying half: `_build_predicate` reads `visible`, so the false
+        # "hidden" took the element out of the results of every
+        # `visible=True` search -- `gui.element(..., visible=True)` raising
+        # ElementNotFound for a button plainly on screen.
+        button = self.rectangular()
+        button.attrs["kAXTitleAttribute"] = "Save"
+        app = FakeElement(role="AXApplication", children=[button], pid=2829)
+        listed = window(1, 2829, "TextEdit", (0, 0, 400, 300))
+        backend = self.make(
+            applications={2829: app}, onscreen=[listed], everything=[listed]
+        )
+        self.ax.AXUIElementCopyAttributeValue = failing_once(
+            self.ax.AXUIElementCopyAttributeValue, -25204, "kAXPositionAttribute"
+        )
+        found = backend.find_elements(role=Role.PUSH_BUTTON, visible=True)
+        self.assertEqual([element.name for element in found], ["Save"])
 
 
 class TestActionsAndClicks(BackendTestCase):
@@ -3398,22 +3701,125 @@ class TestGeometryAndHitTesting(BackendTestCase):
         }
         self.assertIsNone(backend.element_at(640, 400))
 
-    def test_a_window_with_no_pid_still_falls_through(self):
-        # The case the fall-through is actually for: a menu, the Dock, or any
-        # surface the window server reports with no owning process, so there
-        # is no application element to ask. Nothing has been asked yet there,
-        # so the system-wide answer is the only one.
+    def test_a_covering_menu_is_asked_before_the_window_it_covers(self):
+        # The macOS twin of the X11 popup bug fixed in 0.33.0: an open menu
+        # is not a layer-0/8 window, so the window_at filter walks straight
+        # past it and names the visible window underneath, whose application
+        # then answers its own *occluded* widget. The on-screen list is front
+        # to back across every layer and the menu entry carries its owner's
+        # pid, so the covering surface's own application is the tree asked.
+        menu_app = FakeElement(role="AXApplication", pid=7001)
+        menu = window(99, 7001, "AppWithMenu", (600, 380, 200, 120), layer=101)
+        backend = self.make(
+            onscreen=[menu] + self.onscreen_windows(),
+            applications={**BackendTestCase.applications(), 7001: menu_app},
+        )
+        occluded = FakeElement(role="AXButton", pid=690)
+        menu_item = FakeElement(role="AXMenuItem", pid=7001)
+        backend._ax.position_by_element = {
+            backend._ax.applications[690]: (0, occluded),
+            menu_app: (0, menu_item),
+        }
+        element = backend.element_at(640, 400)
+        self.assertEqual((element.role, element.pid), (Role.MENU_ITEM, 7001))
+
+    def test_a_full_screen_surface_with_no_elements_does_not_swallow_the_desktop(self):
+        # The live-safety half of the fix, and the reason the walk does not
+        # stop at the top-most surface: measured, the Dock's on-screen entry
+        # is at layer 20 *and* the Dock answers `kAXWindowsAttribute` with
+        # zero AX windows (see the module docstring), so a full-screen Dock
+        # entry covers every point on the desktop while owning an element at
+        # none of them. Committed to as "the surface at the point", it would
+        # make element_at answer None everywhere. A surface with nothing of
+        # its own here is walked past instead.
+        dock = window(12, 416, "Dock", (0, 0, 1280, 800), layer=20)
+        backend = self.make(
+            onscreen=[dock] + self.onscreen_windows(),
+            applications=BackendTestCase.applications(),
+        )
+        beneath = FakeElement(role="AXButton", pid=690)
+        backend._ax.position_by_element = {
+            # The Dock declines, as a process with no AX windows does.
+            backend._ax.applications[416]: (0, None),
+            backend._ax.applications[690]: (0, beneath),
+        }
+        element = backend.element_at(640, 400)
+        self.assertEqual((element.role, element.pid), (Role.PUSH_BUTTON, 690))
+
+    def test_a_surface_whose_process_will_not_answer_is_walked_past_too(self):
+        # The same walk, reached by the other failure: the Window Server's own
+        # process answers -25204 for everything, measured, and its menu-bar
+        # strips are on screen. One of those over a window must not cost the
+        # window its own hit test.
+        strip = window(99, 199, "Window Server", (600, 380, 200, 120), layer=101)
+        backend = self.make(
+            onscreen=[strip] + self.onscreen_windows(),
+            applications=BackendTestCase.applications(),
+        )
+        beneath = FakeElement(role="AXButton", pid=690)
+        backend._ax.position_by_element = {
+            backend._ax.applications[690]: (0, beneath),
+        }
+        element = backend.element_at(640, 400)
+        self.assertEqual((element.role, element.pid), (Role.PUSH_BUTTON, 690))
+
+    def test_an_unowned_surface_above_the_windows_is_walked_past(self):
+        # An entry the window server names with no owning process leaves no
+        # application element to ask, which says nothing either way about the
+        # window under it -- so the window still gets asked.
+        anonymous = window(99, None, "Unowned", (600, 380, 200, 120), layer=101)
+        backend = self.make(
+            onscreen=[anonymous] + self.onscreen_windows(),
+            applications=BackendTestCase.applications(),
+        )
+        beneath = FakeElement(role="AXButton", pid=690)
+        backend._ax.position_by_element = {
+            backend._ax.applications[690]: (0, beneath),
+        }
+        element = backend.element_at(640, 400)
+        self.assertEqual((element.role, element.pid), (Role.PUSH_BUTTON, 690))
+
+    def test_a_window_with_no_owning_process_falls_through(self):
+        # The documented fall-through, kept: the *window* at the point has no
+        # pid, so there is no application element to ask and nothing has been
+        # asked yet -- which is the one case where the system-wide call can
+        # still add something rather than something underneath.
+        unowned = window(48, None, "Unowned", (0, 0, 1280, 800))
+        backend = self.make(
+            onscreen=[unowned], applications=BackendTestCase.applications()
+        )
+        somewhere = FakeElement(role="AXMenuItem", pid=2829)
+        backend._ax.position_by_element = {backend._ax.system_wide: (0, somewhere)}
+        element = backend.element_at(640, 400)
+        self.assertEqual(element.role, Role.MENU_ITEM)
+
+    def test_a_window_server_list_that_refuses_still_falls_through(self):
+        # The hedge the old code had and the covering-surface rewrite dropped
+        # by accident: `element_at` used to ask `window_at` inside a
+        # try/except and fall through to the system-wide hit test if the
+        # window-server list would not answer. The rewrite walks
+        # `_onscreen()` directly, so a refusal from the enumeration became an
+        # exception out of a public method where it used to degrade to the
+        # one route that needs no window list at all.
+        #
+        # Nothing in the backend is known to raise here -- WINDOW_AT_POINT is
+        # ungated and Quartz is required to construct the backend at all --
+        # so this pins the tolerance rather than a reachable fault: the
+        # system-wide call is a genuinely independent route, and losing the
+        # window list is no reason to refuse the point.
         backend = self.make(
             onscreen=self.onscreen_windows(),
             applications=BackendTestCase.applications(),
         )
         somewhere = FakeElement(role="AXMenuItem", pid=2829)
         backend._ax.position_by_element = {backend._ax.system_wide: (0, somewhere)}
-        with mock.patch.object(
-            backend, "window_at", return_value=macos.Window(48, backend, pid=None)
-        ):
-            element = backend.element_at(640, 400)
-        self.assertEqual(element.role, Role.MENU_ITEM)
+
+        def refuse(*_args, **_kwargs):
+            raise OSError("the window server would not answer")
+
+        backend._quartz.CGWindowListCopyWindowInfo = refuse
+        backend._forget_windows()
+        self.assertEqual(backend.element_at(640, 400).role, Role.MENU_ITEM)
 
     def test_geometry_and_hit_testing_need_the_grant(self):
         backend = self.make(trusted=False)
@@ -3459,6 +3865,46 @@ class TestTheDesktopRoot(BackendTestCase):
             [child.name for child in terminal.children], ["pyguitest - caffeinate"]
         )
 
+    def test_the_root_refuses_a_click_asked_for_by_route(self):
+        # `Element.click` takes `via`, so `gui.root_element().click(via=...)`
+        # is a call the protocol allows -- and it died with a TypeError here
+        # instead of the typed refusal every other desktop call gives,
+        # because these two omitted the parameter. A caller catching
+        # CapabilityUnsupported to fall back could not catch that.
+        root = self.backend.root_element()
+        for call, argument in (
+            (root.click, "action"),
+            (root.click, "pointer"),
+            (root.double_click, "action"),
+            (root.double_click, "pointer"),
+        ):
+            with self.subTest(call=call.__name__, via=argument):
+                with self.assertRaises(CapabilityUnsupported):
+                    call(via=argument)
+                with self.assertRaises(CapabilityUnsupported):
+                    call(argument)
+
+    def test_every_method_takes_the_parameters_the_protocol_declares(self):
+        # The guard for the class of bug above: a desktop root that drops a
+        # parameter raises the wrong type for a call the interface says is
+        # fine. Names and defaults only -- this module carries no annotations,
+        # which is its own style rather than a mismatch.
+        from pyguitest.backends import base
+
+        for name in dir(base.Element):
+            if name.startswith("_"):
+                continue
+            declared = getattr(base.Element, name)
+            if isinstance(declared, property) or not callable(declared):
+                continue
+            with self.subTest(method=name):
+                ours = inspect.signature(getattr(macos._Desktop, name))
+                theirs = inspect.signature(declared)
+                self.assertEqual(
+                    [(p.name, p.default) for p in ours.parameters.values()],
+                    [(p.name, p.default) for p in theirs.parameters.values()],
+                )
+
     def test_the_root_refuses_every_action(self):
         # There is nothing behind it to act on, and a click that silently did nothing
         # would
@@ -3501,8 +3947,141 @@ class TestTheDesktopRoot(BackendTestCase):
         self.assertIsNone(root.child(role="application", name="Nonexistent"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestTheApplicationOrderIsFrontMostFirst(BackendTestCase):
+    """`_Desktop.children` promises front-most first, and the BFS leans on it.
+
+    `find_elements` walks breadth first *so that* a front-most application's
+    shallow elements are found before a background one's deep ones, which is
+    only true if the applications themselves arrive in stacking order. They
+    came from `_pids`, which read the all-windows list --
+    the one `_onscreen` measured as *not* front to back: in that list
+    Terminal's window sat behind four TextEdit windows while the desktop
+    showed it in front of them. So the tie-break ran backwards, and
+    `find_element` could answer with the background application's match.
+
+    The fixtures below pin that inversion: the two lists name the same
+    processes in opposite orders, which is the shape the live machine
+    reported.
+    """
+
+    def make_inverted(self, extra_everything=(), applications=None, app_pids=()):
+        """A backend whose two window lists disagree about the order."""
+        terminal = window(48, 690, "Terminal", (153, 79, 877, 499))
+        textedit = window(268, 2829, "TextEdit", (205, 145, 673, 439))
+        return self.make(
+            # Front to back, which is what the on-screen list is.
+            onscreen=[terminal, textedit],
+            # The measured inversion: Terminal behind TextEdit here.
+            everything=[textedit, terminal, *extra_everything],
+            applications=applications or self.applications(),
+            app_pids=app_pids,
+        )
+
+    @staticmethod
+    def _regular_only(pid, name):
+        """An AX application for a pid no window-server list mentions.
+
+        Registered, because `_applications` reads `kAXRoleAttribute` off every
+        candidate and the fake answers -25204 for a pid no fixture named --
+        modelling the Window Server, which is the one process that refuses.
+        An unregistered pid is therefore dropped before the order is even
+        decided, and a test about ordering would pass for the wrong reason.
+        """
+        return FakeElement(
+            role="AXApplication",
+            attrs={"kAXTitleAttribute": name},
+            children=[],
+            pid=pid,
+        )
+
+    def test_an_application_only_nsworkspace_knows_about_comes_last(self):
+        # The second source, and the ordering claim nothing tested: every
+        # *regular* application NSWorkspace reports is searched, which is how
+        # one whose windows are all closed stays reachable -- but that list
+        # carries no stacking order at all, so its pids are appended after
+        # the window server's rather than leading or interleaving. Preview
+        # here is in neither window list, so it can only have come from
+        # NSWorkspace, and it must still arrive behind what is on screen.
+        #
+        # `_pids` has the measurement that forced the on-screen list to lead;
+        # this is the other half of that promise, and `_Desktop.children`'s
+        # "front-most first" is only true if both halves hold.
+        backend = self.make_inverted(
+            applications={
+                **self.applications(),
+                1234: self._regular_only(1234, "Preview"),
+            },
+            app_pids=[1234],
+        )
+        names = [child.name for child in backend.root_element().children]
+        self.assertEqual(names, ["Terminal", "TextEdit", "Preview"])
+
+    def test_nsworkspace_does_not_reorder_what_is_on_screen(self):
+        # And it cannot push in front even when it names a pid the window
+        # server already listed: TextEdit is on screen *and* regular, and
+        # dedup keeps it in its on-screen position rather than moving it to
+        # the NSWorkspace tail or duplicating it.
+        backend = self.make_inverted(app_pids=[2829, 690])
+        names = [child.name for child in backend.root_element().children]
+        self.assertEqual(names, ["Terminal", "TextEdit"])
+
+    def test_the_applications_arrive_in_the_on_screen_lists_order(self):
+        backend = self.make_inverted()
+        names = [child.name for child in backend.root_element().children]
+        self.assertEqual(names, ["Terminal", "TextEdit"])
+
+    def test_an_application_with_nothing_on_screen_comes_after_them(self):
+        # The two-source union is the point of `_pids` reading both and has to
+        # survive the reordering: an application whose windows are all closed
+        # or minimized is still searchable, just not ahead of what is showing.
+        minimized = window(255, 2829, "TextEdit", (0, 300, 500, 500), onscreen=None)
+        preview = window(300, 1234, "Preview", (10, 10, 200, 200), onscreen=None)
+        applications = {
+            **self.applications(),
+            1234: FakeElement(
+                role="AXApplication",
+                attrs={"kAXTitleAttribute": "Preview"},
+                children=[],
+                pid=1234,
+            ),
+        }
+        backend = self.make_inverted(
+            extra_everything=[minimized, preview], applications=applications
+        )
+        names = [child.name for child in backend.root_element().children]
+        self.assertEqual(names, ["Terminal", "TextEdit", "Preview"])
+
+    def test_each_process_appears_once_however_many_windows_it_has(self):
+        # The dedup, which the reordering must not lose: TextEdit owns four
+        # windows on the live machine and is one application.
+        extra = [
+            window(265, 2829, "TextEdit", (176, 116, 673, 439)),
+            window(263, 2829, "TextEdit", (147, 87, 673, 439)),
+        ]
+        backend = self.make_inverted(extra_everything=extra)
+        names = [child.name for child in backend.root_element().children]
+        self.assertEqual(names, ["Terminal", "TextEdit"])
+
+    def test_the_front_applications_match_is_the_one_a_search_answers_with(self):
+        # The paying consequence: `find_element` is documented to answer with
+        # "the thing a person would point at", and that is the front-most
+        # application's Save, not the one behind it.
+        def app(pid, name):
+            button = FakeElement(
+                role="AXButton", attrs={"kAXTitleAttribute": "Save"}, pid=pid
+            )
+            return FakeElement(
+                role="AXApplication",
+                attrs={"kAXTitleAttribute": name},
+                children=[FakeElement(role="AXWindow", children=[button], pid=pid)],
+                pid=pid,
+            )
+
+        backend = self.make_inverted(
+            applications={690: app(690, "Terminal"), 2829: app(2829, "TextEdit")}
+        )
+        found = backend.find_element(role=Role.PUSH_BUTTON, name="Save")
+        self.assertEqual(found.pid, 690)
 
 
 class TestRolesReadInContext(BackendTestCase):
@@ -3960,3 +4539,7 @@ class TestASearchThatStoppedEarlySaysSo(unittest.TestCase):
             warnings.simplefilter("always")
             backend.find_elements(role="button")
         self.assertEqual([str(w.message) for w in caught], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

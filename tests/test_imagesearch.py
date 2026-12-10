@@ -544,10 +544,6 @@ class TestRealCompareOutput(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestCropModule(unittest.TestCase):
     """crop.py's own behaviour, including the paths that fail.
 
@@ -748,3 +744,7 @@ class TestAgainstRealImageMagick(unittest.TestCase):
         absent = self._write([bytes([255, 0, 255] * 4) for _ in range(4)], (4, 4))
         match = self._locate(self.haystack, absent, threshold=0.01)
         self.assertIsNone(match)
+
+
+if __name__ == "__main__":
+    unittest.main()

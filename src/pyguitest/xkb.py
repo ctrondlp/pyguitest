@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import ctypes
 
-__all__ = ["Keymap", "available"]
+__all__ = ["Keymap", "available", "group_level_counts", "keysym_for_codepoint"]
 
 _XKB_CONTEXT_NO_FLAGS = 0
 _XKB_KEYMAP_FORMAT_TEXT_V1 = 1
@@ -78,12 +78,34 @@ compositors that sanity-check input. These are only ever used after the
 keymap itself confirms they produce the modifier."""
 
 
+_LIBRARY: list = []
+"""The loaded library, or a recorded `None`. See `_library`.
+
+A one-slot list rather than a module global so that a test patching
+`_library` itself still bypasses this entirely, which every caller's tests
+do."""
+
+
 def _library():
-    """Load libxkbcommon, or return None where it is not present."""
-    try:
-        return ctypes.CDLL("libxkbcommon.so.0")
-    except OSError:
-        return None
+    """Load libxkbcommon once, or return None where it is not present.
+
+    Cached because `keysym_for_codepoint` is called per character typed
+    above U+00FF, and a fresh `ctypes.CDLL` for each one is not free:
+    measured here at 3.6 us of the 4.5 us that call took, against the
+    33 us `x11.type_text` spends on a whole character. `CDLL` also never
+    `dlclose`s what it opened, so the uncached version added a dlopen
+    reference per character for the life of the process.
+
+    A failure to load is cached too, and deliberately: a machine without
+    the library does not grow one mid-session, and `available()` is asked
+    on paths that must not pay for finding that out twice.
+    """
+    if not _LIBRARY:
+        try:
+            _LIBRARY.append(ctypes.CDLL("libxkbcommon.so.0"))
+        except OSError:
+            _LIBRARY.append(None)
+    return _LIBRARY[0]
 
 
 _REQUIRED_SYMBOLS = (
@@ -120,6 +142,146 @@ def available() -> bool:
     if lib is None:
         return False
     return all(hasattr(lib, name) for name in _REQUIRED_SYMBOLS)
+
+
+def keysym_for_codepoint(codepoint: int) -> int:
+    """The keysym libxkbcommon assigns a Unicode codepoint, or 0.
+
+    The whole of `xkb_utf32_to_keysym` and none of the keymap machinery
+    around it, because the question it answers is useful on its own and to
+    a caller with no keymap string to compile: *which* of the two or three
+    keysyms that denote a character is the one a keyboard layout actually
+    binds. Unicode gives every character the arithmetic keysym
+    `0x01000000 | codepoint`, but a layout's own symbol files predate that
+    rule and use the legacy name -- Polish s-acute is `sacute` (0x1b6),
+    Russian ef is `Cyrillic_ef` (0x6c6), the euro sign is `EuroSign`
+    (0x20ac) -- and libxkbcommon ships the full table mapping one to the
+    other. Measured against libxkbcommon here: those three codepoints
+    answer exactly those legacy values, and U+4E2D, which no legacy keysym
+    covers, answers the arithmetic 0x1004e2d.
+
+    0 where the library is absent or too old to export the symbol, which
+    is the same "ask something else" answer `available()` exists to give:
+    every caller has an arithmetic fallback, and a wrong keysym would be
+    worse than no keysym.
+    """
+    lib = _library()
+    if lib is None:
+        return 0
+    try:
+        resolve = lib.xkb_utf32_to_keysym
+    except AttributeError:
+        return 0
+    resolve.argtypes = [ctypes.c_uint32]
+    resolve.restype = ctypes.c_uint32
+    return int(resolve(codepoint))
+
+
+class _RuleNames(ctypes.Structure):
+    """`struct xkb_rule_names`: the RMLVO a keymap is compiled from."""
+
+    _fields_ = [
+        ("rules", ctypes.c_char_p),
+        ("model", ctypes.c_char_p),
+        ("layout", ctypes.c_char_p),
+        ("variant", ctypes.c_char_p),
+        ("options", ctypes.c_char_p),
+    ]
+
+
+def group_level_counts(names):
+    """How many shift levels each (keycode, group) has, or None.
+
+    `names` is the RMLVO 5-tuple `(rules, model, layout, variant, options)`
+    a desktop sets -- exactly what the X server records in `_XKB_RULES_NAMES`
+    -- and the answer is `{(keycode, group): levels}` over every key the
+    compiled keymap defines. The keycodes are **X11 keycodes** (q is 24),
+    not evdev scancodes: a keymap compiled from the `evdev` rules names its
+    keys in the X server's own keycode space, so a caller holding an X11
+    keycode looks it up directly. Measured: `num_levels_for_key(km, 24, 0)`
+    is 4 under `us(intl)` and 2 under plain `us`.
+
+    This is the one fact the flattened core keymap `GetKeyboardMapping`
+    returns cannot carry: it interleaves the groups and appends their extra
+    levels, so a core index past the base pairs means a (group, level) whose
+    group can only be recovered from the groups' *widths*, and a trailing
+    NoSymbol is indistinguishable from an absent level. libxkbcommon keeps
+    the widths, and `xkb_keymap_num_levels_for_key` reads them. The X11
+    backend uses this to refuse a character that sits at a core index
+    belonging to an inactive group rather than type it under the active one
+    -- see `X11Backend._active_group_level_counts`.
+
+    None where libxkbcommon is absent, too old for `xkb_keymap_new_from_names`,
+    or cannot compile these names (no XKB data files, a bad RMLVO): the
+    caller then has no authoritative widths and falls back to the core map's
+    own layout, which is right wherever the first group is four levels wide.
+    """
+    lib = _library()
+    if lib is None:
+        return None
+    try:
+        new_from_names = lib.xkb_keymap_new_from_names
+        num_layouts = lib.xkb_keymap_num_layouts_for_key
+        num_levels = lib.xkb_keymap_num_levels_for_key
+        first = lib.xkb_keymap_min_keycode
+        last = lib.xkb_keymap_max_keycode
+    except AttributeError:
+        return None
+    p = ctypes.c_void_p
+    u32 = ctypes.c_uint32
+    new_from_names.argtypes = [p, ctypes.POINTER(_RuleNames), ctypes.c_int]
+    new_from_names.restype = p
+    num_layouts.argtypes = [p, u32]
+    num_layouts.restype = u32
+    num_levels.argtypes = [p, u32, u32]
+    num_levels.restype = u32
+    first.argtypes = last.argtypes = [p]
+    first.restype = last.restype = u32
+    lib.xkb_context_new.argtypes = [ctypes.c_int]
+    lib.xkb_context_new.restype = p
+    lib.xkb_context_unref.argtypes = [p]
+    lib.xkb_keymap_unref.argtypes = [p]
+
+    def field(value):
+        # An empty rules/model/layout/variant is passed as NULL so
+        # libxkbcommon takes its own default -- which is what an absent RMLVO
+        # slot means for those.
+        return value.encode("utf-8") if value else None
+
+    rules, model, layout, variant, options = names
+    rmlvo = _RuleNames(
+        rules=field(rules),
+        model=field(model),
+        layout=field(layout),
+        variant=field(variant),
+        # Options is the exception: libxkbcommon reads NULL as "apply
+        # `XKB_DEFAULT_OPTIONS`" but an empty string as "no options at all",
+        # and the two produce different keymaps when that variable is set
+        # (`eurosign:e` adds a level, say). `_XKB_RULES_NAMES` records what
+        # the server actually used, so an empty options field means no
+        # options, and passing NULL would compile widths for a configuration
+        # the server is not running. Encoded as `b""`, never None.
+        options=options.encode("utf-8"),
+    )
+    context = lib.xkb_context_new(_XKB_CONTEXT_NO_FLAGS)
+    if not context:
+        return None
+    keymap = new_from_names(context, ctypes.byref(rmlvo), _XKB_KEYMAP_COMPILE_NO_FLAGS)
+    if not keymap:
+        lib.xkb_context_unref(context)
+        return None
+    try:
+        counts = {}
+        for keycode in range(first(keymap), last(keymap) + 1):
+            groups = num_layouts(keymap, keycode)
+            if not groups:
+                continue
+            for group in range(groups):
+                counts[(keycode, group)] = int(num_levels(keymap, keycode, group))
+        return counts
+    finally:
+        lib.xkb_keymap_unref(keymap)
+        lib.xkb_context_unref(context)
 
 
 def _bind(lib):

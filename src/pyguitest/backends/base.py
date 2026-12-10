@@ -173,10 +173,19 @@ class Screen:
     argument selects -- no backend reads that argument as an index into this
     list; see `Session.screens()` for what it actually does."""
     width: int
-    """The output's width in physical pixels, the same unit `geometry()`
-    and `screenshot()` work in."""
+    """The output's width in the same unit the same backend's `geometry()`
+    works in -- physical pixels on Windows and X11; the compositor's own
+    logical layout unit on a scaled Wayland session, which differs from the
+    panel's mode by `scale`.
+
+    On macOS it is the display's *point* size, which `scale` below records
+    as **unverified** against the backing scale factor on a Retina output:
+    the measured Macs answer `0.75` here and capture 1:1, so neither this
+    field nor `scale` has been shown to describe a HiDPI backing store.
+    Do not read `scale` as a pixels-per-unit conversion for this field --
+    `scale`'s own docstring says which quantity each platform answers."""
     height: int
-    """The output's height in physical pixels."""
+    """The output's height, in the same unit as `width`."""
     scale: float
     """How much larger than 1:1 this output is drawn, and never a pixel count.
 
@@ -206,10 +215,21 @@ class Screen:
     the desktop is scaled to, so a scaled X session is indistinguishable
     from an unscaled one through this API.
 
-    Either way the number is the *reported* scale and not a conversion:
-    nothing here has been multiplied or divided by it. `width`/`height` are
-    the pixel dimensions the backend reports, which on Windows and the
-    Wayland members are the same pixels `geometry()` and a capture work in.
+    Either way the number is the *reported* scale, not a factor anything
+    here has been multiplied by: it is what the desktop says it is drawing
+    at, and dividing it out of `width`/`height` would leave no way to ask
+    the question at all. What `width`/`height` *are* is the unit the same
+    backend's own `geometry()` works in -- which on a scaled Wayland
+    session is the compositor's logical layout unit rather than the panel's
+    mode, since that is the space windows are placed in there. The two were
+    allowed to disagree on `cosmic`, `hyprland` and `kscreen`, which
+    reported the mode while placing windows logically -- where `sway`,
+    `niri` and the GNOME Shell extension already answered logically -- so
+    on a 2x output `screens()` described a desktop twice the size of the one
+    `geometry()` and `move_window()` were working in. Measured live on
+    COSMIC at 200%, which is where it was finally caught: at scale 1 the two
+    numbers are identical, which is how the mismatch survived every earlier
+    validation round.
 
     On macOS that last part is not safe to assume: `screens()` reports
     `CGDisplayPixelsWide`/`High` while the pointer and AX work in display
@@ -233,11 +253,14 @@ class Screen:
         """Describe one output.
 
         `scale` is how much larger than 1:1 the output is drawn, and never a
-        pixel count: `width` and `height` are physical pixels, the same
-        numbers `geometry()` and `screenshot()` work in. Which *quantity*
-        answers that differs by platform -- DPI over 96 on Windows and macOS,
+        pixel count: `width` and `height` are in the same unit the same
+        backend's `geometry()` works in, which is physical pixels on Windows
+        and X11, display points on macOS, and the compositor's logical
+        layout unit on a scaled Wayland session. Which *quantity* `scale`
+        answers differs by platform too -- DPI over 96 on Windows and macOS,
         the compositor's own factor on every Wayland member, nothing at all
-        on X11 -- and the field's own docstring above sets out why and where.
+        on X11 -- so it is not a conversion between the two, and the fields'
+        own docstrings above set out why and where.
         """
         self.index = index
         self.width = width
@@ -247,7 +270,7 @@ class Screen:
 
     @property
     def size(self) -> tuple[int, int]:
-        """The output's (width, height) in pixels."""
+        """The output's (width, height), in `width`'s own unit."""
         return (self.width, self.height)
 
     def __repr__(self) -> str:
@@ -1570,6 +1593,20 @@ class GUIBackend(ABC):
         desktop, whose origin is negative with a monitor left of or above the
         primary, and macOS the main display in points, which a Retina capture
         covers at two pixels each.
+
+        **A scaled Wayland session answers None and should not.** Only
+        `win32` and `macos` override this, so every Linux backend takes the
+        default -- and on a scaled COSMIC or KWin desktop a whole-screen
+        capture really is `scale` pixels per logical unit, which makes that
+        identity reading wrong rather than merely absent. `locate_image` is
+        the one path that reads it, so a match there comes back off by
+        `scale`, and a `within=window` search crops its haystack to a
+        logical rectangle read as image pixels. `capture(region=...)` is
+        unaffected: it derives the scale from the image and the logical
+        envelope instead (see `capture.capture_scale`), which is what this
+        release fixed. Closing it here needs an origin as well as a size,
+        and `Screen` carries no origin -- so it is named in
+        `docs/validation.md` as owed rather than guessed at.
         """
         return None
 

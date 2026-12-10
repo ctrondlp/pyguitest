@@ -5,9 +5,954 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
-## [Unreleased]
+## [0.35.0] — 2026-12-07
+
+A full cross-platform review of this package and the recorder, and a minor
+because a number of answers change: a hit test over an open menu names the
+menu item on macOS, a hit test over a minimized window on X11 names the
+window a click would really reach, `screens()` reports logical units on
+every backend whose own `geometry()` works in them, and a key the kernel
+would have dropped is now refused out loud.
+
+The findings share two shapes. The first is a contract stated where callers
+read it — in a docstring, in `base.py`, in this file — with the code beneath
+it drifted away from the statement: a call timeout reported as "nothing is
+there", a dead search scope reported as a backend that cannot search, a
+window reported as gone when nothing had gone anywhere. The second had never
+once been visible, and could not have been: every box in the fleet ran at
+scale 1 until this round, where a compositor's logical units and its
+hardware pixels are the same number, so every place the two were mixed
+looked correct in every live validation before it. Two boxes were rescaled
+to find out — KWin at 150% and COSMIC at 200%.
+
+Both shapes have the same root, and it is worth naming because it outlasts
+this release: a fixture and a fix written from the same understanding agree
+with each other whatever the platform does. Validating these on real
+desktops corrected several of the findings behind them — one turned out not
+to be a defect at all and its "fix" is not in this release, one is latent
+rather than observed on the build available, one fixes nothing a user can
+see, and one rested on a role rename that never happened — and it caught
+fixes that were *inert or harmful* on the largest X11 desktops, which took a
+second window manager of the other kind to tell apart from working. Each
+entry below says which state it is in rather than implying the strongest
+one; `docs/validation.md` has the round's own account, with the numbers.
+
+### Added
+
+- **`xkb.keysym_for_codepoint`**, the whole of libxkbcommon's
+  `xkb_utf32_to_keysym` and none of the keymap machinery around it: which of
+  the two or three keysyms that denote a character is the one a layout
+  actually binds. `0` where the library is absent or too old to export the
+  symbol, which every caller has an arithmetic fallback for. Added for the
+  X11 typing fix below, and public because the question is useful on its own.
+
+### Changed
+
+- **Restoring a minimized X11 window may now raise and focus it**, where it
+  previously promised not to. The restore path sends EWMH's
+  `_NET_ACTIVE_WINDOW` on a manager that advertises it, because that is the
+  only lever that works where iconifying leaves the window *mapped* --
+  Mutter and Muffin, measured, where the old unconditional `MapWindow` is a
+  protocol no-op and left a window listed but unrestorable. **The branch
+  turns on whether the hint is advertised, not on how the manager
+  iconifies**: a manager that unmaps still gets `_NET_ACTIVE_WINDOW` when it
+  advertises one, and `MapWindow` is what is sent only where the hint is
+  absent or no manager owns the screen. **Measured on Mint 22.3 under Muffin and on GhostBSD
+  under marco, both of which advertise the hint: with focus on window A,
+  restoring minimized window B leaves focus on B.** So a caller that focuses
+  A, restores B and then types is typing into B — read `active_window()`
+  afterwards, or call `focus_window` on the window you mean. The docstring
+  said restoring does not re-raise or re-focus, which was true of the
+  unconditional `MapWindow` this replaced.
 
 ### Fixed
+
+- **A fifth round on the same pull request, from a CodeRabbit CLI pass, and
+  both findings are in the X11 typing path the rounds before it reworked.**
+
+  **A character typed the wrong letter where the active layout was narrower
+  than another configured one.** The group read added this release placed
+  group 1's AltGr levels at core indices 4 and 5 -- true when group 1 is four
+  levels wide, which every case validated so far was. `XkbGetCoreMap` instead
+  fills 4 and 5 with the *next* group's AltGr when group 1 is only two levels
+  wide, and the flattened map cannot tell the two apart. So on `us,de` with
+  `us` active, German's `€` flattened to index 4, which resolved as us's own
+  AltGr: `type_text("€")` pressed ISO_Level3_Shift and a key that, in `us`,
+  produces `e` -- a silently wrong character, the one outcome this path
+  exists to rule out. The per-key group widths the core map drops are read
+  from libxkbcommon now (`xkb.group_level_counts`, compiled once per layout
+  from the RMLVO in `_XKB_RULES_NAMES`), and a core index whose level the
+  active group does not have is refused by name rather than typed under the
+  active group. Where libxkbcommon is absent or cannot compile the names,
+  the core map's own layout stands -- correct wherever the active group is
+  four levels wide, but not a full fix without the library: a two-level
+  active group with a wider sibling (plain `us` beside `de`, say) can still
+  mistype the sibling's AltGr character, because the flattened map alone
+  cannot tell whose AltGr sits at the index. libxkbcommon is what closes
+  that; without it the backend is no worse than before this change.
+  **Measured end to end on GhostBSD
+  26.1 / Xorg: `us,de` with `us` active now refuses `€` where it used to
+  press AltGr for it, while `us(intl),ru` and a lone `us(intl)` still type
+  `ä` with AltGr, unchanged.** The group itself is now read from
+  `XQueryPointer`'s state bits rather than `XkbGetState`: the latter needs
+  `XkbUseExtension`, which marks the connection XKB-aware, and an XKB-aware
+  connection stops receiving the core `MappingNotify` that the keysym and
+  width caches rely on to follow a mid-session layout switch -- so reading
+  the group that way had silently frozen both caches after the first call.
+
+  **A character bound under its Unicode keysym rather than its legacy one was
+  refused.** Preferring the legacy keysym (0.35.0's own fix) is right for the
+  layouts whose symbol files name it, but offering *only* the legacy form
+  refused a character on a map that binds the Unicode form instead --
+  `0x0100015b` for `ś` where libxkbcommon answers the legacy `sacute` -- which
+  the earlier arithmetic lookup could type. Both spellings are tried now when
+  libxkbcommon supplies the legacy one, legacy first, and the one the map
+  actually binds is the one pressed; without libxkbcommon only the Unicode
+  form is offered, as before.
+
+- **A fourth round on the same pull request, and the first of its findings
+  is in the fix from the round before.** Three places, one habit: a rule
+  inferred from a measurement that did not reach as far as the rule.
+
+  **X11 typing placed a third keyboard layout by a formula the server does
+  not use, and typed the wrong character silently.** The group read added
+  earlier in this release generalized the measured two-group flattening
+  into an interleaving — group `g` owning `2g`, `2g + 1`, `4 + 2g`, `5 + 2g`
+  — and the measurement recorded beside it already refuted that: on
+  `us(intl),ru,de` index 4 is **group 1's AltGr** `adiaeresis`, and group
+  3's own levels begin at 6. `XkbGetCoreMap` is where the real rule lives,
+  and it is not an interleaving: group 1's levels 3+ go to index 4 upward,
+  group 2's to `width(group 1) + 2` upward, and every later group is
+  appended whole after that — so an index above 3 means nothing without the
+  earlier groups' widths, which the flattened list does not carry. With a
+  German third layout active, asking for `adiaeresis` therefore found it at
+  index 4, called it group 3's unmodified level, pressed the bare keycode
+  and produced a German `q`. Only the positions the list fixes are claimed
+  now, and an index that cannot be placed is refused by name.
+  **Measured live on GhostBSD 26.1 / Xorg with `us(intl),ru,de` and the
+  German group active: the old build reports success and the application
+  receives `q`, the new one refuses naming group 1 (us) and types nothing.
+  Unchanged in the same session: a single-layout `adiaeresis`, the same
+  character with the us group active, and a Cyrillic one with ru active.**
+
+  **KWin read a `kdotool` that failed after starting as "no windows".**
+  The round before taught the runner to answer `None` for a command that
+  never ran, and left the exit status out: a `kdotool` that starts and then
+  fails — no script registered, the D-Bus call refused, a handle gone
+  between the scan and the question — exits nonzero with its complaint on
+  stderr and nothing on stdout, which arrived as the `''` of an empty
+  desktop. So the recheck discarded a window the event had just reported,
+  in the shape that happens far more often than a five-second timeout. A
+  nonzero exit is now a scan that did not run.
+
+  **sway's liveness recheck still carried its own ten-second ceiling.**
+  The round before skipped the recheck on a spent budget and declined to
+  cap it, on the grounds that no transport there took a per-call timeout;
+  the socket one does now, so a `wait_for_window(timeout=0.1)` can no
+  longer spend ten seconds inside the check it makes once a title has
+  matched. A bound that expires is treated as a scan that could not answer,
+  which returns the window rather than dropping it. The `swaymsg` fallback
+  refuses to start a subprocess for a caller whose budget is already gone,
+  but cannot cap one it does start: its runner is an injection seam that
+  takes an argv and nothing else.
+
+- **A third round on the same pull request, in the code the second round
+  added.** Both findings are the same mistake in different places: a fix
+  made one call site aware of something the gate above it still answered
+  the old way.
+
+  **KWin read a `kdotool` scan that never ran as "the window is gone".**
+  The runner answered `''` for a command that timed out or could not spawn,
+  which is also what a desktop with no windows answers — so the recheck
+  parsed an empty handle list out of a failed scan, found the matched
+  window listed nowhere, and discarded a match the event had reported.
+  Skipping the recheck on a spent budget did not cover it: with any budget
+  left the process still went out, and still came back empty. A command
+  that did not run now answers `None`, distinct from the empty string, and
+  an unverifiable window is returned rather than dropped — which is what
+  the docstring already promised and what GNOME's recheck already did.
+  **Measured on Plasma 6 Wayland with a stalling `kdotool`: the old build
+  waits out its whole budget and answers nothing, the new one answers the
+  window.**
+
+  **Two display-wide answers to a per-screen question on X11.** Asking
+  `WM_S<n>` about the window's own screen was only one of three reads that
+  decide a minimize, and the other two still went to the default root.
+  `_NET_SUPPORTING_WM_CHECK`: screen 0 having an EWMH manager made the
+  shortcut answer "managed" for a window on screen 1 that had none, so the
+  iconify went out as a client message to a root with nobody listening — a
+  silent no-op, with the `UnmapWindow` that would have minimized it
+  skipped. `_NET_SUPPORTED`: the restore read activation support off screen
+  0, so a screen-1 window under a manager advertising `_NET_ACTIVE_WINDOW`
+  took the `MapWindow` fallback instead, which is defined to do nothing on
+  a window that is still mapped — leaving it minimized with no way back.
+  Both reads take the window's screen now, and the advertisement cache is
+  keyed by it rather than holding one slot for the display. **Measured on a
+  two-screen X server: the old build leaves the screen-1 window visible
+  after a minimize and sends no activation on a restore, the new one
+  unmaps it and sends exactly one.**
+
+- **A further round on the same pull request, in the code the round before
+  it added.** Every `wait_for_window` that learned to recheck a matched
+  window against the live list could then overrun the timeout it
+  documents: the recheck is a second synchronous call, and it went out
+  carrying the backend's own ceiling — five seconds on GNOME, five on
+  KWin's `kdotool`, ten on sway's IPC. Skipping it once the budget was
+  spent was not enough, because with any budget left at all, however
+  little, the full ceiling still applied. GNOME's call is capped at
+  whatever is left now; sway's and KWin's are skipped on a spent budget
+  the way GNOME's already was; and a recheck that cannot answer in time
+  returns the window rather than raising out of a wait documented to
+  answer within its timeout. KWin's also stopped reading a title per open
+  window to answer a question about handles, which cost a process each.
+- **niri's event-stream deadline is applied before every `recv()`**, not
+  once per line. One line can take several reads, so a peer sending bytes
+  with no newline among them got a fresh full budget per fragment and the
+  read stayed open indefinitely under a deadline that had long passed. The
+  same generator now also refuses to hand over a line it is already
+  holding once the deadline is spent — for sway's `swaymsg` reader too,
+  where a backlog read in one chunk otherwise delivered events the
+  caller's budget no longer covered.
+- **A sway `subscribe` whose deadline had already passed took down the
+  subscription already running on that connection.** It sends no SUBSCRIBE
+  at all, but it took the "unsubscribed" exit, which clears the flag that
+  makes `request` queue the events it reads — and the i3 IPC has no
+  unsubscribe, so sway went on sending to a connection that had stopped
+  collecting. One `wait_for_window` running out of time silenced the
+  previous one's stream.
+- **A region covering the whole logical desktop could lose the image's
+  last column.** The capture scale is solved as an interval between two
+  already-rounded sizes, and the midpoint of that interval can sit a shade
+  below the true factor: measured, a 2048x1536 capture of a 546x410
+  envelope is an exact 3.75, the midpoint is 3.749084, and the
+  whole-envelope rectangle came out 2047 wide — with the clamp behind it
+  able only to trim. A region that covers the envelope on an axis now
+  reaches the image's edge on that axis, which is true whatever the scale
+  turns out to be.
+- **X11 asked `WM_S0` about a window on another screen.** Separate X
+  screens each have their own root, their own manager and their own
+  `WM_S<n>` selection, and `windows()` lists across all of them — so
+  `minimize_window` on a window on `:0.1` whose manager owns `WM_S1`
+  answered "no manager" and sent the bare `UnmapWindow`, which is a
+  *withdraw*: the exact regression that check was added to prevent.
+  Validated against a two-screen X server, where the old code answers
+  False for the managed screen and the new one True.
+- **Nine test files ran a fraction of their own tests when executed
+  directly, and a tenth ran none at all.** `unittest.main()` had drifted
+  into the middle of each, and Python runs a module top to bottom:
+  everything defined below it was never collected — one file ran six of
+  its fifty-five. The tenth had no such block to drift, so running it
+  printed not a line and exited 0, which reads as a pass to a reader and
+  to a script alike. `unittest discover` imports a module instead of
+  executing it and collects every class, so CI was always complete and
+  only someone running the one file they were working on saw the short
+  count — exactly when being told "OK" is load-bearing. `test_style.py`
+  pins both rules now. Several tests that did
+  run were also passing for the wrong reason, and say so in their own
+  docstrings: a GNOME wait that answered from its initial scan rather
+  than from the event stream it was testing, a buffered-line test whose
+  writer exited (and whose EOF is itself readability), a UTF-8 split test
+  whose two bytes arrived in one write, a handshake test whose empty
+  stream was also what success looked like, and an assertion raced
+  against a server thread.
+
+- **Seven more defects a review of the pull request turned up**, each in
+  code this release itself changed. On COSMIC, a quarter-turned output got
+  the wrong capture scale: `wl_output.mode` is hardware orientation while
+  `xdg_output.logical_size` is transformed, so the two were compared across
+  different axes and a 1920x1080 panel at 100% read as 1.78 — the transform
+  is parsed now, and a *region* crop on a turned output is refused rather
+  than scaled, because placing a rectangle on a rotated buffer needs a
+  rotation. The capture envelope's scale was derived from the width and
+  checked only against the height, which refused a uniformly scaled output
+  whose reported logical size had rounded, and with it every region on that
+  desktop. A GNOME `wait_for_window` could return a dialog that had already
+  closed. `wait_for_window(timeout=0)` on niri answered None for a window
+  that was already open, where every other backend owes exactly one check.
+  niri's event-stream acknowledgement ignored the caller's timeout and could
+  block for ten seconds. KWin's backlog sweep dropped notifications that
+  arrived during the sweep, and now ends at an ordered marker instead. And
+  on X11, `minimize_window` took the bare `UnmapWindow` path whenever the
+  *EWMH* handshake was missing — which an ICCCM-only manager reads as a
+  withdraw — so the screen's `WM_S<n>` selection owner is consulted too.
+
+- **X11 focus and listing could disagree about which window is which.**
+  Without `_NET_CLIENT_LIST_STACKING` to climb by, the focus lookup stopped
+  at the child of the root, which under a reparenting manager is the
+  decoration frame, while `windows()` reports the `WM_STATE` client inside
+  it. The two identities could then never compare equal, so
+  `wait_window_focus` answered False about a window that plainly held focus
+  — the defect that lookup exists to prevent, on the one path that has no
+  client list. Both now apply the same client-selection rule.
+
+- **A timed-out sway request's reply could be handed to the retry that
+  followed it.** One connection carries replies and events together, so
+  `request()` matches the frame type — and a frame of the *same* type is
+  exactly what a timed-out request leaves behind. A `get_tree()` that gave
+  up on its deadline and was retried therefore answered with the window list
+  from before the timeout: a silently stale answer, which is worse than the
+  timeout it followed. Abandoned replies are now counted per message type
+  and discarded before one is believed. The companion case cannot be fixed
+  by counting: a read that gives up after consuming *part* of a frame leaves
+  the byte stream itself out of step, so that connection records why and
+  refuses by name instead of failing later with "bad IPC magic" on an
+  unrelated call, which described neither the cause nor the fix. Both halves
+  measured against live headless sway 1.12 through a relay that holds the
+  compositor's replies back past the deadline — a local socket answers too
+  fast to starve otherwise. With the fix a retry across a changed tree
+  returns the new window list and without it returns the old one; and a
+  reply cut ten bytes into its fourteen-byte header leaves the connection
+  refusing by name. That cut is also what showed the first version of the
+  guard watched only the body: the same loss in a header desynchronises
+  just as completely, so the check now lives in the one place both reads go
+  through.
+
+- **X11 typing resolved against keyboard group 1 whatever group was
+  actually active, so a layout switch made it type the wrong character
+  silently.** A group switch emits `XkbStateNotify` and leaves the keymap
+  alone, so nothing this backend watched could see it: `MappingNotify` never
+  fires and the flattened core map is unchanged. With `us,ru` configured and
+  ru made active, `type_text("q")` found keysym 0x71 at core index 0, asked
+  for no modifiers, pressed that keycode — and the application received the
+  Cyrillic **й**, because the server resolves in the active group and index
+  0 belongs to group 1. A silently wrong character is the one outcome this
+  path promises to avoid, and it had been doing it since before 0.34.0.
+  The active group is now read from the server with `XkbGetState` — declared
+  against `Xlib.protocol.rq`, since python-xlib 0.33 ships no XKB extension
+  module — **once per public call**, not once per character: a round trip
+  costs 186 us against the ~230 us a whole character otherwise takes, so
+  reading it per character doubled the cost of typing (measured on FreeBSD
+  15.1: 220 characters in 50.6 ms with no read, 100.3 ms with one each).
+  Pinned per call it is 4.9 ms over the same string, inside the noise of a
+  single round trip. Once per call is also the right unit: the group that
+  matters is the one in force when the caller asked, and nothing resolved a
+  layout switch mid-string before this existed either. Only what the
+  flattened map actually pins down is claimed: group 1's four measured
+  positions, and group 2's base pair at index 2 and 3. Where a level lands
+  above those depends on how wide the *earlier* groups are, and the core
+  list does not carry that — so a third or fourth group is refused by name
+  rather than placed by a formula. **Two behaviours change where a second
+  layout is active**: a character belonging to an inactive group is refused
+  by name instead of typed wrongly, and a character in the *active* second
+  group now types correctly where it used to be refused outright.
+  Every way the question fails — no XKEYBOARD, no `rq`, a refused request —
+  answers group 1, which is the previous behaviour rather than a new guess.
+  Measured live on FreeBSD 15.1 / Xorg with `grp:alt_shift_toggle`: the
+  group read goes 0 to 1 on the toggle, `type_text("q")` then refuses naming
+  group 1 (us), and `type_text("й")` puts `й` in the field. Worth knowing
+  for anything that switches layout mid-run: on that desktop the group reset
+  when focus moved to a newly opened window.
+
+- **`screens()` described a fractionally-scaled COSMIC output wrongly, and
+  every crop derived from it with it.** `wl_output.scale` is an integer by
+  protocol, so an output at an actual 150% reported **2** — the ceiling, not
+  1.5 — and dividing the mode by it answered 640x400 for a logical space
+  that was really 853x533, out by the 1.333 ratio between the two. The
+  compositor said so independently in the same breath: a window on that
+  desktop reported itself 852 units wide at x=1, a width a 640-wide screen
+  cannot hold. This client now binds `zxdg_output_manager_v1` and reads
+  `xdg_output.logical_size`, which is the compositor's own answer in the
+  space windows are laid out in, is exact at any scale, and needs no
+  permission; `Screen.scale` is derived from the ratio the mode and that
+  size actually stand in, so it reports 1.5 where the integer field could
+  only say 2, and the documented invariant that `width * scale` recovers
+  the physical size still holds. A compositor advertising no such manager
+  falls back to the old division, which is exact at an integer scale and is
+  what every release before this did. **The region crop goes through the
+  same ratio**, which the first cut of this fix missed: the containment
+  check moved to true logical units while the crop still multiplied by the
+  integer, so a 100x80 region at 150% was cut as 200x160 where the buffer
+  rectangle it names is 151x121, and a region reaching the logical right
+  edge scaled past the buffer and raised instead. Covered outward and
+  clamped now, matching `capture._scale_region` so both crop paths answer
+  alike. Measured live on Pop!_OS 24.04 with
+  the output put to an actual 150% by `cosmic-randr`: `wl_output.scale`
+  reads 2, `xdg_output` reports 853x533, and `screens()` answers 853x533 at
+  scale 1.5006 where neutralizing the new path returns 640x400 at scale 2.
+  A COSMIC Terminal on the same desktop reported a geometry whose right
+  edge is 710 logical units — inside the corrected screen, and outside the
+  old one.
+
+- **A region or window screenshot cropped the wrong rectangle on a scaled
+  output.** Three paths mixed the two spaces. On COSMIC, `wl_output.geometry`
+  positions outputs logically while `wl_output.mode` reports physical pixels,
+  and the containment test compared a logical region against a physical width
+  while the crop cut logical offsets out of a physical buffer — at scale 2
+  accepting regions a full logical screen width past the output's real edge
+  and returning the pixels of a rectangle half the size asked for, under a
+  success exit. The screenshot-portal and command-line tool paths cropped a
+  logical region out of a device-pixel image for the same reason, and
+  `fit_region` could not catch it because a logical rectangle always fits
+  inside the larger image. All three are computed logically now and
+  converted once, at the crop — COSMIC from the output's own scale, the
+  other two from a logical envelope they have to be told, whose limits are
+  below; a region that straddles a seam between differently-scaled outputs
+  is refused rather than cropped from one of them, and a layout no single
+  scale reconciles is refused by name instead of guessed at. A logical
+  region on a scaled output therefore comes back physically larger than it
+  was asked for — every pixel the buffer holds for that rectangle, which is
+  the honest answer rather than a resample, and `screenshot()` and the
+  COSMIC backend's own `capture` both say so. Scale-1 sessions behave
+  exactly as before. Measured live: KDE at 150%, where the logical envelope
+  comes from `screens()` and four regions cropped with no pixel differing
+  from a hand-computed device rectangle; and COSMIC at 200%, where a 100x80
+  logical region returns 200x160 with every sampled pixel matching the full
+  buffer, and a region past the logical edge is refused where it used to
+  return the middle of the screen. Two limits stated rather than implied.
+  COSMIC's own scale came from `wl_output.scale`, which the protocol defines
+  as an integer — so a *fractional* scale was described wrongly, by the
+  ratio between the real value and the integer the field rounds it to. That
+  is **fixed below** by binding `zxdg_output_manager_v1`; the gap and its
+  size are left on record here because the capture figures above were taken
+  at 200%, where the integer is exact either way. 200% is exact, and is
+  where those figures were taken. The portal and tool paths derive a
+  fractional scale happily
+  enough, from the image against a logical envelope — but they need
+  something able to report that envelope, which is Mutter's own
+  DisplayConfig or, through the composite, a `screens()` reporting exactly
+  **one** output. `Screen` carries a size and no origin, so two of them
+  cannot be added into a bounding box without inventing a layout; a
+  multi-output session with no Mutter therefore reports no envelope at all,
+  and there a scaled crop still behaves as it did. That is the honest gap in
+  this fix, and what a Linux `desktop_region()` would close.
+
+- **An out-of-bounds region came back as a plausible smaller image, through
+  `import`.** ImageMagick's own rectangle flag checks no bounds: `import
+  -window root -crop WxH+X+Y` answers a rectangle hanging over an edge with
+  a silently smaller image on a zero exit, and one wholly outside with a 1x1
+  and a warning — the outcome the shared fit exists to refuse, and the one
+  path that never reached it, since the flag did the cropping before
+  anything could check it. A region on an `import` session is served by a
+  whole-screen capture and a crop now, the way gnome-screenshot's and
+  spectacle's already were, so the fit runs in front of it. Independent of
+  any scaling: this was wrong at scale 1 too. `crops_regions` therefore
+  answers True for `import`, and a region there costs a full screenshot plus
+  a crop. grim stays on its own flag — its `-g` is served by the
+  compositor, which refuses what it cannot give rather than resizing the
+  answer.
+
+- **niri's `window_events` no longer opens with one `"new"` per window
+  already on screen.** The opening snapshot its stream sends is read for
+  `wait_for_window`'s benefit, but reporting it as events made niri the
+  one backend whose subscription announced what was there before it
+  started listening — so an ordinary "a window opened, do X" consumer
+  fired once per open window on that compositor alone. Checked against all
+  six backends that serve WINDOW_EVENTS: sway has no initial state, KWin
+  discards its pre-iteration queue, COSMIC delivers only what is
+  dispatched from the call onward, GNOME is signal-driven, and Windows
+  seeds its known set from `windows()` before the first event for exactly
+  this reason. Unit-verified only: the niri box was powered off when this
+  landed.
+
+- **A quarter-turned Hyprland output reported the axes it does not
+  occupy.** `hyprctl` publishes `width`/`height` as the unrotated panel mode
+  with a `transform` beside them, and only the sizes were read — so a
+  portrait display answered landscape, and a caller clamping a click to the
+  screen had rows out of reach and columns that are not there. Measured on
+  Omarchy, VGA-1 1920x1080 at scale 1 turned 90 degrees: `hyprctl` still
+  answered 1920x1080 with `transform=1` while a maximized window on that
+  desktop measured 1056x1870. The odd transforms swap now, and the A/B on
+  the turned output answers 1080x1920 with the fix and 1920x1080 without
+  it. This is the opposite of KScreen, whose size arrives already rotated
+  and must *not* be swapped — a development build of this release swapped
+  it and reported a portrait KDE display as landscape until that was
+  measured. Two compositor APIs, two answers, and neither inferable from
+  the other.
+
+- **`screens()` reported physical pixels on backends whose own coordinates
+  are logical.** `Screen.width`/`height` promise the unit the backend's
+  `geometry()` and `move_window()` work in; COSMIC answered the raw mode
+  size, and so did the Hyprland and kscreen readers, while sway, niri and
+  the GNOME Shell extension already answered logically. On a 200% display
+  that described a screen twice as large as any window coordinate could
+  reach, so a caller right-aligning a window by subtracting from
+  `screens()[0].width` was off by a factor of two on one group of
+  compositors and correct on the other. `scale` is unchanged, so the
+  physical size stays recoverable — within a pixel at a fractional scale,
+  where the logical size is rounded rather than exact.
+
+- **A window-event subscription could replay history as news, and hand back
+  a window that had already closed.** On COSMIC every public read drives the
+  protocol dispatch loop and each one appended to the event queue, so a
+  session that never subscribed grew that queue for its whole life; on KWin
+  the script's notifications accumulated on the context from construction
+  onward. Either way the first `wait_for_window` after a stretch of activity
+  drained the whole backlog and could match a long-gone window's "new"
+  against its stored title — returning a handle whose every subsequent use
+  raised `WindowNotFound`, and on KWin with the title the window had at the
+  time rather than now. On both, a subscription now delivers only what
+  happens from its own start: KWin discards the backlog as the subscription
+  opens, and COSMIC queues nothing at all while nobody is subscribed. On
+  COSMIC a "new" or "title" for a window already closed is skipped too —
+  one dispatch round can drain an open and a close together — while the
+  "close" still flows.
+
+- **`wait_for_window` could miss a window that opened while it was looking.**
+  Every backend checked the existing windows *before* its subscription
+  existed, so a window created in that gap fired its creation with nobody
+  listening and was then seeded as something already open — never reported
+  as new. Measured at the backend entry point on Windows, the wait then
+  burned its whole timeout with the window on screen; through `Session`,
+  whose `_in_event_slices` re-subscribes each slice, the same miss costs
+  one slice rather than the full timeout (0.05s against 1.06s, measured),
+  which is why this survived as long as it did.
+  On Windows the event machinery already ordered hook-before-seed for
+  exactly this reason, and this entry point defeated it from outside. The
+  subscription is now established first on Windows, sway, COSMIC, GNOME and
+  KWin; niri instead reads the opening snapshot its event stream already
+  sends and had been discarding, which is now `wait_for_window`'s source
+  for the windows already open — one source at one instant, where a scan
+  beside a subscription is two. `window_events` does not report it:
+  "already open" is not a window event, and every other backend suppresses
+  pre-existing windows. On COSMIC the two changes are coupled and
+  were measured that way: the ungated queue above *masked* this race, since
+  nothing was ever lost from a queue that had been filling since the
+  connection opened — so fixing the queue alone would have introduced the
+  miss, and the ordering is what prevents it. Measured on COSMIC at 200%
+  with the queue gated and the ordering left alone, a window opening during
+  the scan was lost for the whole timeout. The public `window_events` stays
+  a lazy generator on every backend — the eager half is private, and belongs
+  to the one method that scans — which a conformance test now pins across
+  the six backends that implement it.
+
+- **`element_at` answered the widget behind an open menu, on macOS.** The
+  front-most window at a point was read from a list filtered to ordinary
+  windows, which menus, the Dock and Control Center are not — so with a menu
+  drawn over a *different* application's window, that other application was
+  asked and answered its own covered widget. This is the macOS twin of the
+  X11 popup fix in 0.33.0, reached through a second process rather than a
+  second native window. The owning surface is now found by walking the
+  on-screen list front to back, unfiltered. A surface that covers the point
+  but owns no element there is walked past rather than committed to: the Dock
+  publishes no accessible windows at all and can cover the whole screen, so
+  committing to the topmost surface would have answered nothing, desktop-wide.
+  Not measured live over a real open menu, and this is the entry in this
+  release where that matters most: it is reasoned from the layer numbers,
+  owner pids and empty Dock AX tree this project had already measured, and
+  pinned against a fake shaped like them. The X11 twin is the measured one.
+
+- **The macOS element search asked background applications first.** The pid
+  list behind `_applications` was read from the all-windows enumeration
+  alone, which is the one list this backend had already measured as *not*
+  front to back — Terminal's window sat behind four TextEdit windows there
+  while the desktop showed it in front. `Desktop.children` promises
+  front-most first and the breadth-first search depends on it, so that
+  tie-break ran backwards: where two applications both matched a search, the
+  background one's shallow element could win. The on-screen list leads now,
+  and the all-windows list contributes only the processes it adds — the
+  minimized and closed-window applications it is asked for in the first
+  place. A `find_element` that matched in exactly one application answers
+  the same as before.
+
+- **A held modifier was missing from every mouse event this package posted,
+  on macOS.** CGEvent carries modifier state per event, which is why key
+  events are stamped with the held flags — and mouse, drag and scroll events
+  were not, so a shift-click or a cmd-click likely arrived as a plain one.
+  Every posted event carries the flags now, which closes a gap in the
+  module's own stated invariant. It does **not** fix an observable defect,
+  and the measurement that settles that is worth stating rather than
+  leaving implied: on macOS 26.7 a shift-click range-select and a cmd-click
+  multi-select in Finder's list view select exactly the same rows with the
+  stamp and without it, read back through `AXSelectedRows`; a listening
+  `CGEventTap` sees byte-identical flags either way; and stamping the flag
+  with no modifier key posted at all range-selects on its own. The window
+  server merges the held state regardless, so either mechanism suffices.
+  Kept because the per-event model is what CGEvent documents and what this
+  module's key path already relies on — not because anything was broken.
+
+- **Moving a window to the origin could report it as gone, on X11.** EWMH
+  carries signed coordinates, but python-xlib packs a format-32 client
+  message through an unsigned array, so a negative value raised
+  `OverflowError` inside the wrapper that reads a failure as
+  `WindowNotFound` — "window is gone" for a window on screen the whole time,
+  with nothing sent. `move_window(w, 0, 0)` was enough to trigger it on any
+  GTK window with client-drawn shadows, where the frame-extents correction
+  takes the coordinate negative first.
+
+- **Typing could not reach the characters of any non-Latin-1 layout, on
+  X11.** Every codepoint above U+00FF was resolved to its Unicode keysym,
+  but layouts bind the legacy names — Polish `ś` is `sacute`, Russian `ф` is
+  `Cyrillic_ef` — and the lookup is an exact match, so `type_text` refused
+  characters the server had a key for. Resolved through libxkbcommon now,
+  with the old arithmetic as the fallback where the library is absent.
+
+- **Typing picked the wrong character on a multi-layout X11 keymap.** With
+  two groups configured, the core protocol's flattened per-keycode list puts
+  the second *language* at indices 2 and 3 and the first group's AltGr
+  levels at 4 and 5 — so a keysym found at index 4 fell through to level 0
+  and typed the bare key: measured, `type_text("ä")` on `us(intl),ru` typed
+  `q`. Levels are now mapped to the group they belong to, and a character
+  that lives only in a group that is not active is refused by name rather
+  than mistyped. (Fixing the legacy-keysym lookup above *alone* would have
+  introduced a second mistype here, which is what this refusal prevents.)
+
+- **Typing refused a character the active X11 layout can type, when the
+  same keysym also sat in an inactive keyboard group.** python-xlib offers
+  the lowest-index keycode for a keysym, and a second group's indices sort
+  below the active group's AltGr pair — so on `us(intl),de` the `ä` was
+  resolved to the German group-2 key, found unreachable, and refused by
+  name, while AltGr+q types it perfectly in the active group. Every
+  candidate keycode is considered now, and every position within each one,
+  with the refusal standing only where no position is reachable and naming
+  the best diagnosis of the ones it found. Measured live on Mint under
+  Cinnamon, where the library offered keycode 48 at index 2 while keycode
+  24 carried the same keysym at the reachable index 4: before, a typed
+  refusal and an empty entry; after, the fixture logged
+  `ISO_Level3_Shift` and then the `ä`.
+
+- **A minimized window won the hit test, on X11, and `is_window_viewable`
+  called it visible.** Minimized windows stay listed by design, so a caller
+  can still restore them, and they keep answering their last geometry — so
+  `window_at` named an invisible window where a click would have reached the
+  one behind it, and `is_window_viewable` answered True for a window the
+  user had just minimized. Both now go through one predicate, and it reads
+  `WM_STATE == IconicState` and `_NET_WM_STATE_HIDDEN` *alongside* map
+  state, any one of which hides a window. Map state alone was not enough
+  and the measurement says why: a compositing manager need not unmap to
+  iconify, and Muffin — Mutter's fork, measured live on Mint — does not.
+  Mutter itself is inferred from that shared lineage rather than measured
+  separately, so on Cinnamon and, on that reading, GNOME, the largest X11
+  desktops, a map-state check never changes its answer. It was
+  measured inert there, with the A/B sides byte-identical and the original
+  bug still live, where a reparenting manager that does unmap (metacity,
+  measured) had been served correctly by map state all along.
+
+- **A search scope that had gone was reported as a backend that cannot
+  search, on Windows.** `UIA_E_ELEMENTNOTAVAILABLE` from a `FindAll` on a
+  closed container was classified as `CapabilityUnsupported`, which the
+  polling loop does not guard — so a `wait_until_gone(..., within=dialog)`
+  would have raised it at the moment the dialog closed, which is the
+  ordinary way that wait ends. A scope that has gone contains nothing now,
+  the rule already applied to a single element vanishing mid-walk, and the
+  classification is specific to that HRESULT: a genuine `E_FAIL` still
+  refuses. Honest about the reach: measured on Windows 10 19045 the crash
+  is *latent* rather than observed — a Win32 `#32770` dialog, a WPF window
+  and a UWP frame all answer `S_OK` with an empty or NULL array on a dead
+  container, whether closed gracefully or terminated, and the NULL is
+  already absorbed further in. The HRESULT is what UIA documents for the
+  case, and the branch is verified by injecting it.
+
+- **A failed window enumeration looked like an empty desktop, on Windows.**
+  `EnumWindows`' return value was discarded, so a failure during a
+  secure-desktop transition or logoff answered an empty list — which also
+  emptied the event subscription's seed and `wait_for_window`'s scan.
+  `screens()` one page up had already refused exactly this conflation.
+
+- **A packaged-application launch raised an exception no caller could
+  catch, on Windows.** `ActivateApplication`'s failure arrives as comtypes'
+  `COMError`, whose base is `Exception`, so the `except OSError` written to
+  turn it into the documented error could never fire, and the raw COM
+  failure escaped without the HRESULT context the docstring promised.
+
+- **A hit test after `close()` answered "nothing there" instead of
+  refusing, on Windows.** The typed refusal `close()` documents was raised
+  inside the same `try` that absorbs the element-vanished race, so a closed
+  backend reported an empty point where every search correctly raised. A
+  `Current*` property bound as a method was also called outside its guard,
+  which could put a raw `COMError` through an element read that documents a
+  default.
+
+- **A key the device never declared was silently dropped, on uinput.** The
+  virtual device declares one range of key codes and the name resolver
+  accepted any, so `press_key("F13")`, `"Break"`, `"Cancel"` and `"Help"`
+  reached the kernel as codes it ignores — nothing typed, nothing raised.
+  They are refused by name now. `"Menu"` was the same shape rather than a
+  second one: it derived the kernel's remote-control "show menu" key,
+  `KEY_MENU` (139), which is outside that declared range too — so it was
+  dropped like the rest rather than misdirected to another key. The physical
+  context-menu key beside the right Ctrl is `KEY_COMPOSE`, which
+  `send_keys("{MNU}")` has always reached by code and which `press_key`
+  resolves `"Menu"` to now: one spelling that silently did nothing, pressing
+  the key its name describes. Only `uinput` was affected — `x11` resolves
+  `XK_Menu`, `win32` maps it to `VK_APPS`, and the portal names it as a
+  keysym.
+
+- **One busy answer poisoned an element for good, on macOS.** This backend
+  classifies two error codes as worth asking again, but the attribute cache
+  latched every failure as permanently unsupported — so an element read while
+  its application was mid-handler kept answering the empty default for its
+  whole life, and a single failed action read cost it its `AXPress` route and
+  fell back to clicking by pointer. `visible` had the same shape: a geometry
+  read the application refused and one that genuinely publishes no rectangle
+  were the same empty answer, and both reported hidden, where `base.py`
+  promises the undecidable read answers True.
+
+- **A wedged application could make a scoped `element_at` answer "nothing
+  there".** The pid read folded a call timeout into an empty answer, after
+  which the application was skipped as simply not the one asked for — against
+  this module's stated invariant that a timeout never makes a wedged
+  application look healthy. Every other reader of that same call already
+  re-raised it.
+
+- **`choose()` on an editable combo box asked for a role spelling this
+  package itself does not use.** The entry child was matched against the
+  raw at-spi2 role string `text`, where every other search in that module
+  goes through the matcher carrying the editable-field shim — the very shim
+  that makes such a field answer `entry` from `Element.role`. So a node
+  pyguitest calls an entry was tested against `Role.TEXT`, and wherever the
+  raw spelling is not `text` the match failed and fell through to a
+  `combovalue` path that has nothing to click on Qt, leaking dogtail's own
+  `ActionNotSupported` — not a `PyGUITestError` at all. Measured on
+  at-spi2-core 2.62.2 with Qt 6.12, GTK 3.24 and GTK 4.24, the raw role is
+  `text` for all of them and nothing on that desktop publishes raw `entry`.
+  So on the desktops measured this is not only a spelling fix, and the
+  difference is worth stating: asking the matcher also *narrows* the match
+  to raw `text` plus the EDITABLE state and not MULTI_LINE, which is
+  exactly the set `Element.role` calls an entry — so a `text` child that
+  publishes no EDITABLE state is no longer written into, and falls through
+  to `combovalue` as a non-editable box always did. A real `QLineEdit` or
+  `GtkEntry` publishes EDITABLE, which is why the narrowing costs nothing
+  measured, and it is what makes `choose` agree with the role this package
+  reports for the same node. Separately, one unmappable role would have
+  switched off open-popup
+  detection altogether, since the overlay query asks for three roles
+  together and declined the whole set if any one was missing from the
+  installed typelib.
+
+- **`is_window_viewable` answered False for the focused window, on niri.**
+  The probe for "is niri populating tile positions on this workspace at all"
+  counted every window on it, and measured on niri 26.04 a *floating* window
+  always carries a `tile_pos_in_workspace_view` while a tiled one never
+  does — so one floating dialog anywhere on the workspace proved the field
+  was in use and sent every tiled window on it down the scrolled-away
+  branch. A fresh KaOS login is exactly that shape, its wallet dialog
+  floating on workspace 1, where the window `active_window()` named as
+  focused read as not viewable, which a focused window can never be. The
+  probe asks tiled windows only now — the population the field is null for.
+  Scored against a pixel oracle (five tiled windows across a 1280x800
+  logical output, scrolled to each extreme, judged by counting each window's
+  own color in a compositor screenshot) this reads 6 of 10 arrangements
+  correctly where counting floating windows read 4, and those 4 were right
+  only as a side effect of calling every on-screen tiled window hidden.
+  What **True** means there is now stated rather than implied: on niri 26.04
+  no tiled window reports a position in any arrangement, so the
+  tiled-sibling branch cannot fire at all and True means "not known to be
+  hidden" — False is only ever returned on evidence. `geometry()` refuses
+  outright for the same null, so "viewable True, geometry refused" is the
+  ordinary answer for a tiled niri window rather than a contradiction.
+
+- **Write operations answered inconsistently across compositors.** A stale
+  handle on niri was reported as a success, where sway, Hyprland, COSMIC and
+  GNOME all raise `WindowNotFound` — and measured on niri 26.04 the success
+  is universal: `FocusWindow`, `CloseWindow`, `SetWindowWidth` and
+  `SetWindowHeight`, every action this backend sends, all answer `Handled`
+  for a window id niri has never had, so a close of a window that was
+  already gone read as a close. (`MoveWindowToFloating` answers the same way
+  and is in the measurement, though nothing here sends it.) That is the
+  outcome sway's own code calls the one a
+  caller cannot afford to misread; the handle is checked against the live
+  list now. A refusal niri *does* report, and one on sway's command-line
+  fallback transport, each arrived as a bare `OSError` rather than a
+  `PyGUITestError`, and are typed too — an unrecognized refusal staying a
+  generic `PyGUITestError` rather than being misread as a stale handle.
+
+- **An X11 session could identify itself as whichever desktop the user had
+  open elsewhere.** 0.34.0's bus probe runs where the desktop-name variables
+  name nothing, but the user session bus is per-user rather than
+  per-session — so a second login owning `org.gnome.Shell`, from a fast user
+  switch or another tty, made an Xfce or MATE X11 session detect as Mutter
+  and compose backends belonging to someone else's session. The probe is
+  gated on Wayland evidence now. It also runs for a session that declares
+  itself Wayland without exporting a socket name, which previously landed on
+  "no compositor" while claiming to have one.
+
+- **`desktop_region()` was refused on every Linux composite.** It is the one
+  operation whose base-class implementation is a documented answer rather
+  than a refusal, and the composite demanded an override — so a call that
+  returns nothing on any single backend raised on a composed session,
+  blaming a member for lacking a method it legitimately inherits.
+
+- **Closing a session could leak the rest of its backends.** The composite
+  closed members in order and stopped at the first one that raised, leaving
+  later members — including an open `/dev/uinput` device and a live X
+  connection — attached for the life of the process. The same shape in
+  composition's own failure cleanup additionally replaced the real
+  `BackendUnavailable` with whatever the cleanup raised.
+
+- **The portal paste served the wrong thing, or nothing, in three ways.**
+  A payload larger than the pipe buffer failed outright, because the write
+  assumed a blocking descriptor where this module's own reader had measured
+  the portal's as non-blocking; a restore token passed without a persistence
+  mode was spent for nothing, losing a standing grant that the next run then
+  re-prompted for, which python-libei guards against by name; and the
+  service teardown could quit a main loop before it started running, losing
+  the quit and leaking a thread and a context per cycle.
+
+- **A portal response arriving in the same iteration as its timeout was
+  discarded.** GLib dispatches every ready source of an iteration, so a user
+  who clicked Allow right at the deadline had their answer recorded and then
+  thrown away as a timeout, with the session negotiation torn down.
+
+- **Keystrokes in the C1 range typed nothing, silently.** The Latin-1
+  fallback returned the codepoint as the keysym across 0x7F–0x9F, where the
+  two are not equal and the result names no key on any keymap — the same
+  failure the control-keysym table was added to fix for the newline.
+
+- **The portal transport refused most of the portable key vocabulary, and
+  that broke `send_keys` on the Wayland path it is recommended for.** Its
+  name table held 47 entries and resolved single characters, so `=` worked
+  and `equal` did not — and with it the whole keypad, every punctuation
+  keysym, and `F13`–`F24`. `send_keys` made it worse than `press_key`
+  alone: that call asks the shared table for a character's key *name* and
+  presses that, so `^(-)`, `{.}` and `%(=)` each raised `ValueError` on the
+  portal while working on X11, Windows and macOS. The table is now 139
+  names, derived where a rule exists rather than hand-listed — punctuation
+  from the character it names, `F1`–`F35` and `KP_0`–`KP_9` from their
+  first keysym — and bounded where derivation would invent: `F36` still
+  refuses, because one past `F35` is `Shift_L`. Every entry is now checked
+  against python-xlib's own table by a test, which is what makes the
+  module's hand-verified-once claim executable; writing it turned up that a
+  bare `from Xlib import XK` reports `ISO_Left_Tab` as `NoSymbol`, since
+  python-xlib auto-loads only two keysym groups, so the comparison goes
+  through the same loader the X11 backend uses. No existing value changed
+  and no single-character name was added, so `type_text` is untouched.
+  Measured after the fix, across the 119 names the recorder can emit: the
+  portal and Windows refuse none, uinput refuses fourteen (`F13`–`F24`,
+  `Cancel`, `Help` — codes outside the range its virtual device declares)
+  and macOS twelve, which are keys a Mac keyboard does not have.
+
+- **Discarding the pre-call event backlog could wedge, on KDE.** The loop
+  that clears what arrived before a `window_events`/`wait_for_window` call
+  ran while the context reported anything ready, and that context may be
+  one the application also drives — so a foreign source re-arming itself
+  immediately could hold it there indefinitely, inside the first read.
+  Bounded now, like every sibling loop in that file.
+
+- **A niri `wait_for_window` that matched in the opening snapshot left its
+  subscription to garbage collection** rather than releasing the socket or
+  the `niri msg event-stream` subprocess it had opened — the pattern its
+  three sibling backends were moved off in this same release.
+
+- **One window closing mid-enumeration killed the whole listing, on KWin.**
+  The per-window title read was unguarded while the application-id read
+  beside it absorbed exactly that failure, so `windows()` — and the hit test
+  built on it — failed wholesale instead of letting one window go untitled.
+
+- **Nothing verified that the KWin script had actually run.** Starting it
+  successfully is not the same as its running without throwing, so an API
+  rename in a future Plasma would leave `WINDOW_EVENTS` advertised and
+  permanently silent, with every wait burning its full timeout and no
+  diagnostic. The script now reports itself alive and the loader refuses
+  with a version-drift message when it does not. Construction therefore
+  waits up to two seconds for that hello, and a KWin whose scripting is
+  broken loses `WINDOW_EVENTS` at `connect()` instead of at every wait.
+
+- **A GNOME window-event wait could hear nothing at all, under a caller's
+  own GLib context.** Gio fixes which `MainContext` a signal subscription
+  dispatches on at subscribe time, and this backend ran its loop and its
+  timeout on the *global default* one — so a caller who had pushed a
+  thread-default context (this package pushes one around every asynchronous
+  AT-SPI action, and `portalrequest` does the same) got a loop that
+  dispatched none of these signals: a bounded wait returned no events and an
+  unbounded one never returned. Both the loop and the deadline source are
+  attached to the context the subscription actually dispatches on now, which
+  is the fix `kwinevents` already carried. **Latent, not observed**: the
+  pushes inside this package are scoped to the call that makes them, so
+  reaching it takes a caller holding a context of their own across the
+  wait.
+
+- **A raw library exception could escape the input-capture API, and a
+  failed release skipped the disable.** Only the activation wait wrapped
+  its errors, though the module states that a raw exception from the
+  underlying library is not part of this API — so a compositor closing the
+  session surfaced a type callers were told they need not catch.
+
+- **Smaller contract breaks.** `assert_focused`'s failure message dropped a
+  filter that was falsy, so `assert_focused(name="")` reported "expected
+  focus on any element" — the truthiness defect `_locator_text` was
+  corrected for in 0.30.0. The accessible-tree root raised `TypeError` for a
+  click route rather than the typed refusal every other call on it gives,
+  because its refusals omitted the parameter the element protocol declares.
+  A destroyed window leaked a raw Xlib error out of the cursor-shape read,
+  the one window-taking method without the typed-error discipline the others
+  share. A collected X protocol error was still printed to stderr, because
+  the per-request handler returned a falsy value and python-xlib reads that
+  as unhandled. And the fallback window walk listed every mapped child as a
+  toplevel, so one application window with a scrollbar listed twice and the
+  child won the hit test over its own parent.
+
+- **A minimize was a withdraw rather than an iconify, on X11.** Unmapping a
+  managed window is the ICCCM request to withdraw it, so a "minimized"
+  window dropped off the client list, the taskbar and `windows()` entirely —
+  leaving nothing able to restore it, against the listing rule that exists
+  so a caller still can. Measured on Muffin by hashing the panel strip:
+  withdrawn, it hashes byte-identical to a desktop where the window never
+  existed. Under a window manager it now sends the ICCCM iconify request,
+  and the restore sends EWMH `_NET_ACTIVE_WINDOW` rather than mapping the
+  window — because a manager that iconifies *without* unmapping, which is
+  what Mutter and Muffin do, leaves `MapWindow` a protocol no-op on a
+  window that is already mapped, so no request ever reaches it. Iconifying
+  alone would therefore have traded one defect for another: listed but
+  unrestorable, where before it was restorable but unlisted. The restore
+  refuses by name where the manager does not advertise that hint, the same
+  rule the other EWMH operations follow; with no manager at all, the
+  unmap/map pair stands unchanged.
+
+- **A sway `wait_for_window` could return a window that had already
+  closed.** A window that opened and closed between the subscribe and the
+  scan is in neither answer, and its `new` is then the first event the
+  stream hands over — so the call returned a `Window` whose very next use
+  failed. Measured on live headless sway 1.12: the wait answered
+  `Window('ProbeA2', app_id='foot')` in 0.1s and `geometry()` on it raised
+  `WindowNotFound`. A queued match is now checked against the window list
+  before it is returned, and the wait continues within its original
+  deadline — re-measured on the same session as `None` after the full
+  timeout for a window that closed, and the real window with valid
+  geometry for one that opened in the same gap and stayed. Two existing
+  tests for this method were vacuous in their own fixture's terms — their
+  tree never gained the window they said had appeared, which describes a
+  window that opened and closed again — and now model what sway does.
+
+- **A sway request on a connection carrying a subscription inherited the
+  subscription's read timeout.** The event generator recomputes a timeout
+  before each read and is then suspended at a yield with it still in
+  force, so a request made at the end of a bounded subscription raised
+  `TimeoutError` against a compositor that had answered perfectly well,
+  and on an unbounded subscription blocked forever — the exact gap the
+  default timeout exists to close. Requests set their own timeout now.
+
+- **Closing a sway event stream left the transport's payload stream
+  open.** The `swaymsg -t subscribe` child and the socket's streaming mode
+  were left to reference-counting finalization, which the code that primes
+  them says in its own docstring it does not rely on. Abandoning a
+  subscription whose socket had already been closed also printed
+  `Exception ignored while closing generator`, because the generator's
+  cleanup restored a timeout on a closed descriptor — which is the
+  ordinary release order, since the subscription socket is closed first.
+
+- **A spawned `swaymsg` was treated as a registered subscription.**
+  Registration happens when the child connects, after `Popen` returns, and
+  `swaymsg -t subscribe -m '["window"]'` prints nothing on success — so
+  there was no acknowledgement to wait for. It now subscribes to `tick`
+  alongside the caller's events and consumes the registration tick, which
+  measured on live sway 1.12 arrives in 0.9ms where the window-only
+  subscription stayed silent for the full 1.5s probe.
+
+- **A key released after a layout switch stayed down, on X11.** The
+  consequence of the refresh below, and found by review rather than by use:
+  `press_key` and `release_key` each resolved the name independently, so
+  once the connection could notice a `MappingNotify`, a release could be
+  sent to the keycode the keysym had *moved to* and leave the one actually
+  pressed held down. `send_keys` builds every chord out of these pairs, so
+  the key left down would routinely be a modifier — a stuck Control on the
+  caller's own desktop that nothing later would clear. Measured live on
+  Mint: press `z` under `us` (keycode 52), switch to `de` where `z` is
+  keycode 29, release — and the server's own keymap vector still reported
+  52 down. The press's keycode is recorded and used for its release now,
+  which the same probe reports as not down; a new press after the switch
+  still resolves to the new keycode, and a release with no recorded press
+  still resolves by name, since a caller clearing up has nothing better to
+  go on.
+
+- **A stale keymap could type the wrong characters, on X11.** python-xlib
+  builds its keysym-to-keycode cache when the connection opens and expects
+  clients to refresh it on a mapping change, which nothing did — so after a
+  mid-session layout switch the backend pressed the old layout's keycodes:
+  measured, `type_text("z")` typed `y` after `setxkbmap de`. The cache is
+  refreshed from the server's own notification now, measured at 0.001 ms
+  against the 0.016 ms `_resolve_char` costs around it — a twentieth of the
+  resolve it protects, and invisible against typing that runs at 33 us a
+  character.
 
 - **A Windows `wait(timeout=...)` could ask the kernel for one millisecond
   more than the caller gave it.** The deadline was computed as
@@ -22,6 +967,36 @@ All notable changes to pyguitest are recorded here. The format follows
   subtract to exactly zero, so the wait never exceeds the timeout asked for
   on any host — pinned by a regression test whose clock value provably
   inflated under the old arithmetic.
+
+### Changed
+
+- **`Screen.width` and `Screen.height` are documented as the unit the
+  backend's own `geometry()` works in**, rather than as physical pixels
+  outright: physical pixels still, on Windows, macOS and X11, and the
+  compositor's logical layout unit on a scaled Wayland session. That is what
+  every caller comparing the two actually needs, and what most backends
+  already answered. `scale` is unchanged, and on a scaled Wayland session
+  the physical size is `width * scale` — within a pixel at a fractional
+  scale, since the logical size is rounded. On Windows and macOS that
+  multiplication does *not* apply: `width` is already physical there and
+  `scale` is a DPI ratio, which a 72 DPI virtual display answers as 0.75.
+
+- **`detect()` no longer claims to make no D-Bus call.** It has made one
+  since 0.34.0 — a bounded, read-only name-ownership question, and now only
+  where a compositor provably exists — while the module's own contract said
+  otherwise.
+
+- **An undeclared key name is refused rather than ignored, on uinput.**
+  Callers relying on `press_key("F13")` quietly doing nothing on Linux will
+  now see `CapabilityUnsupported`. That is the point: it never pressed
+  anything.
+
+- **A `restore_token` passed with `persist_mode=PERSIST_NONE` is refused
+  rather than spent.** Constructing `PortalBackend` raises `ValueError` for
+  that pairing now, where it used to present the token, consume it,
+  and hand back None in its place — ending the grant it was meant to renew.
+  A caller who was relying on that combination was losing a standing
+  consent every run; pass a `persist_mode` alongside the token.
 
 ## [0.34.0] — 2026-12-04
 
@@ -8169,7 +9144,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
-[Unreleased]: https://github.com/ctrondlp/pyguitest/compare/v0.34.0...HEAD
+[0.35.0]: https://github.com/ctrondlp/pyguitest/compare/v0.34.0...v0.35.0
 [0.34.0]: https://github.com/ctrondlp/pyguitest/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/ctrondlp/pyguitest/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/ctrondlp/pyguitest/compare/v0.31.0...v0.32.0

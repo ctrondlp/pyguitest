@@ -485,6 +485,15 @@ def launch_app_id(
     """
     import comtypes  # noqa: PLC0415 -- lazy for comtypes_client's reason
 
+    # A COM method comtypes generates reports a failed HRESULT by raising
+    # COMError, whose base is Exception rather than OSError -- so an `except
+    # OSError` alone around the activation could never catch the refusal the
+    # docstring promises to translate, and the raw COMError escaped
+    # `start_app` untyped. getattr-hedged the way CoInitialize is below, so a
+    # comtypes without the name leaves the OSError arm standing on its own --
+    # the arm the oledll paths can still produce.
+    com_error = getattr(comtypes, "COMError", OSError)
+
     # RPC_E_CHANGED_MODE -- the thread already being in the other apartment
     # model -- is not an error for this use; the uia backend's
     # _initialize_com documents the same fact at length. getattr-guarded
@@ -514,7 +523,9 @@ def launch_app_id(
         before = _now_filetime()
         try:
             pid = manager.ActivateApplication(app_id, arguments, 0)
-        except OSError as exc:
+        except (OSError, com_error) as exc:
+            # COMError's str is its (hresult, text, details) triple, so the
+            # HRESULT the docstring promises is in the message either way.
             raise OSError(f"Windows refused to activate {app_id!r}: {exc}") from exc
         finally:
             # Released inside the try, so the interface pointer is gone

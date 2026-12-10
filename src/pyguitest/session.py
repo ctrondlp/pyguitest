@@ -4,10 +4,16 @@ Which mechanisms exist is not knowable at install time -- it depends on the
 session type, the compositor, the portal implementation, and group membership,
 all of which vary per login. Everything here is probed when the process starts.
 
-Probes are cheap and non-invasive: no dialog is raised, no device is opened, no
-D-Bus call is made. A probe reporting True means "worth attempting", not
-"permission granted" -- the portal consent dialog only appears when a capability
-is first exercised.
+Probes are cheap and non-invasive: no dialog is raised, no device is opened,
+and the one D-Bus exchange -- `_compositor_from_bus`, at most two `dbus-send`
+subprocesses asking the session bus the read-only NameHasOwner question, each
+bounded by the same timeout `gsettings get` is -- runs only where a compositor
+provably exists *and* no desktop-name variable is set at all, which is the
+shape an SSH shell leaves behind. A desktop this module's table does not
+recognize is answered `OTHER` without asking, because the session bus is
+per-user rather than per-session and could name another login's compositor.
+A probe reporting True means "worth attempting", not "permission granted" --
+the portal consent dialog only appears when a capability is first exercised.
 """
 
 from __future__ import annotations
@@ -1815,15 +1821,38 @@ def _compositor(env: Mapping[str, str], session_type: SessionType) -> Compositor
         # the socket file still composed without the niri backend and
         # reported `compositor other`, measured 2026-11-04.
         return Compositor.WLROOTS
-    # WAYLAND_DISPLAY being set proves a compositor is running even when
-    # none of the desktop-name variables identify which one -- NONE means
-    # "no compositor", which would be a contradiction here. Before settling
-    # for OTHER, ask the session bus: a compositor provably exists on this
-    # path, so an owned org.kde.KWin / org.gnome.Shell names it. The bare-X
-    # NONE branches above deliberately do NOT probe -- the session bus is
-    # per-user, not per-display, so a private Xvfb on a desktop box would
-    # misdetect as that desktop's compositor.
-    if haystack.strip() or env.get("WAYLAND_DISPLAY"):
+    if haystack.strip():
+        # A named desktop this table does not recognize -- Enlightenment,
+        # Weston, an Xfce/Cinnamon/MATE X11 login: a real compositor, just
+        # not an identified one, and the bus is deliberately NOT asked.
+        #
+        # It is per-*user*, not per-session, so an owned org.kde.KWin may
+        # well belong to a KDE session the same user has open on another tty
+        # (fast user switching) rather than to this one. Answering KWIN for
+        # an Enlightenment login is a confident *wrong* compositor, which is
+        # worse than an honest unknown: it selects a whole backend family
+        # that cannot talk to the compositor actually running. OTHER
+        # composes from what every session has.
+        #
+        # Declining here costs the probe nothing. Its motivating case is the
+        # SSH shell -- see `_compositor_from_bus` -- where the desktop-name
+        # variables are login-session decorations a shell does not inherit,
+        # leaving the haystack *empty*. A name that is present and merely
+        # unrecognized is evidence the environment named something, and the
+        # bus cannot improve on it without risking naming another session.
+        return Compositor.OTHER
+    # Nothing in the environment names a desktop at all, and yet a compositor
+    # is provably running: WAYLAND_DISPLAY is set, or the session classified
+    # WAYLAND from XDG_SESSION_TYPE alone -- the systemd-user-service shape
+    # where the type was imported into the environment but the socket name
+    # was not. NONE means "no compositor", which would be a contradiction on
+    # either. Only with that pair of facts -- a compositor exists, and the
+    # environment names nobody -- is the session bus asked, so an owned
+    # org.kde.KWin / org.gnome.Shell names it with nothing else competing
+    # for the answer. The bare-X NONE branches above do not probe for the
+    # same per-user reason: a private Xvfb would misdetect as the desktop's
+    # own compositor.
+    if env.get("WAYLAND_DISPLAY") or session_type is SessionType.WAYLAND:
         probed = _compositor_from_bus(env)
         if probed is not None:
             return probed

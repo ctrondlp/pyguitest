@@ -295,3 +295,7 @@ class TestSessionCleanupOverRealDBus(PortalDBusMockTestCase):
         self.assertEqual(self._session_close_calls(), 0)
         backend.close()
         self.assertEqual(self._session_close_calls(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
