@@ -90,9 +90,11 @@ leave it unfixed first.
 
 ## Verifying a change
 
-`./scripts/pre-commit-test.sh` is the authoritative gate — tests (pytest),
-ruff lint, ruff format check, and mypy, over `src tests examples scripts`.
-It mirrors `.github/workflows/ci.yml`, so a green run here is what CI means.
+`./scripts/pre-commit-test.sh` is the authoritative gate — the tests under
+coverage (holding the floor in `[tool.coverage.report]`), ruff lint, ruff
+format check, mypy, and shellcheck + actionlint over the scripts and
+workflows, over `src tests examples scripts`. It mirrors
+`.github/workflows/ci.yml`, so a green run here is what CI means.
 A bare `ruff format --check .` also flags pre-existing formatting in
 `docs/*.md` that the real gate does not check and does not care about —
 don't chase that.

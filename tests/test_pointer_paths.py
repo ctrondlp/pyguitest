@@ -6,6 +6,7 @@ because that is the whole difference between these and move_mouse().
 """
 
 import contextlib
+import itertools
 import time
 import unittest
 from unittest import mock
@@ -253,7 +254,7 @@ class TestEasing(unittest.TestCase):
         gui.backend.events.clear()
         gui.glide(100, 0, duration=0.1, rate=1000)
         moves = gui.backend.moves
-        gaps = {b - a for (a, _), (b, _) in zip(moves, moves[1:], strict=False)}
+        gaps = {b - a for (a, _), (b, _) in itertools.pairwise(moves)}
         self.assertEqual(gaps, {1})
 
     def test_an_ease_out_decelerates_into_the_target(self):

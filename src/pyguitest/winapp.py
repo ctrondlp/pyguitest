@@ -41,7 +41,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from .backends import _winapi
 
@@ -118,7 +118,7 @@ def _last_error() -> int:
     `session._last_error`; kept here rather than imported to leave this
     module's only intra-package dependency the one DLL accessor.
     """
-    import ctypes  # noqa: PLC0415
+    import ctypes
 
     getter = getattr(ctypes, "get_last_error", None)
     return 0 if getter is None else int(getter())
@@ -135,8 +135,8 @@ def _now_filetime() -> int:
     matters: a process created after this call can never read as older
     than it.
     """
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
+    import ctypes
+    from ctypes import wintypes
 
     now = wintypes.FILETIME()
     _winapi.kernel32().GetSystemTimeAsFileTime(ctypes.byref(now))
@@ -200,8 +200,8 @@ class PackagedAppProcess:
         a process gone between the open and this call -- and the caller
         treats that as "cannot tell" rather than as either answer.
         """
-        import ctypes  # noqa: PLC0415
-        from ctypes import wintypes  # noqa: PLC0415
+        import ctypes
+        from ctypes import wintypes
 
         created = wintypes.FILETIME()
         unused = (wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME())
@@ -226,7 +226,7 @@ class PackagedAppProcess:
         impossible with our rights -- is 0 reported, the same observed-gone
         answer the macOS path gives throughout.
         """
-        import ctypes  # noqa: PLC0415
+        import ctypes
 
         code = ctypes.c_uint32()
         if not self._k32.GetExitCodeProcess(self._handle, ctypes.byref(code)):
@@ -383,7 +383,7 @@ class PackagedAppProcess:
             if handle:
                 self._k32.CloseHandle(handle)
                 self._handle = 0
-        except Exception:  # noqa: BLE001 -- shutdown-time cleanup
+        except Exception:  # noqa: BLE001,S110 - - shutdown-time cleanup
             pass
 
     def communicate(
@@ -428,15 +428,15 @@ def _activation_manager_class() -> Any:
     global _activation_manager_cls
     if _activation_manager_cls is not None:
         return _activation_manager_cls
-    import ctypes  # noqa: PLC0415
-    from ctypes import POINTER, c_uint32  # noqa: PLC0415
-    from ctypes.wintypes import LPCWSTR  # noqa: PLC0415
+    import ctypes
+    from ctypes import POINTER, c_uint32
+    from ctypes.wintypes import LPCWSTR
 
-    import comtypes  # noqa: PLC0415 -- lazy for comtypes_client's reason
+    import comtypes
 
     class IApplicationActivationManager(comtypes.IUnknown):
         _iid_ = comtypes.GUID(_IID_IApplicationActivationManager)
-        _methods_ = [
+        _methods_: ClassVar = [
             comtypes.COMMETHOD(
                 [],
                 ctypes.HRESULT,  # type: ignore[attr-defined]
@@ -483,7 +483,7 @@ def launch_app_id(
     leaked-window shape `app.py` warns about, which no return value here
     can prevent once DCOM has launched it.
     """
-    import comtypes  # noqa: PLC0415 -- lazy for comtypes_client's reason
+    import comtypes
 
     # A COM method comtypes generates reports a failed HRESULT by raising
     # COMError, whose base is Exception rather than OSError -- so an `except

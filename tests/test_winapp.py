@@ -177,15 +177,15 @@ class _FakeKernel32:
         self.asked_ms = []
         self.terminations = 0
 
-    def WaitForSingleObject(self, _handle, ms):  # noqa: N802 -- Win32's spelling
+    def WaitForSingleObject(self, _handle, ms):
         self.asked_ms.append(ms)
         return self.waits.pop(0) if self.waits else winapp._WAIT_TIMEOUT
 
-    def GetExitCodeProcess(self, _handle, code):  # noqa: N802
+    def GetExitCodeProcess(self, _handle, code):
         code._obj.value = self.exit_code
         return 1
 
-    def TerminateProcess(self, _handle, _code):  # noqa: N802
+    def TerminateProcess(self, _handle, _code):
         self.terminations += 1
         return 1 if self.terminate_ok else 0
 
@@ -385,20 +385,20 @@ class _FakeComtypes:
         self.released = False
         self.activations = []
 
-    def GUID(self, text):  # noqa: N802 -- comtypes' own spelling
+    def GUID(self, text):
         return text
 
-    def CoInitialize(self):  # noqa: N802
+    def CoInitialize(self):
         if self.changed_mode:
             # RPC_E_CHANGED_MODE: this thread is already in an apartment, so
             # nothing was initialized and nothing is owed.
             raise OSError("RPC_E_CHANGED_MODE")
         self.initializes += 1
 
-    def CoUninitialize(self):  # noqa: N802
+    def CoUninitialize(self):
         self.uninitializes += 1
 
-    def CoCreateInstance(self, _clsid, interface=None, clsctx=None):  # noqa: N802
+    def CoCreateInstance(self, _clsid, interface=None, clsctx=None):
         return _FakeManager(self)
 
 
@@ -408,7 +408,7 @@ class _FakeManager:
     def __init__(self, comtypes):
         self._comtypes = comtypes
 
-    def ActivateApplication(self, app_id, arguments, options):  # noqa: N802
+    def ActivateApplication(self, app_id, arguments, options):
         self._comtypes.activations.append((app_id, arguments, options))
         return self._comtypes.pid
 

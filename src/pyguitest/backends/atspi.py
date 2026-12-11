@@ -152,7 +152,7 @@ def _gi_component():
     where this was found and confirmed live (PyGObject/at-spi2 2.56, Debian
     13).
     """
-    import gi  # noqa: PLC0415 - optional dep, see _pyatspi
+    import gi
 
     # `require_version` before the import, not after: without it
     # PyGObject loads the typelib unversioned and warns, and a *later*
@@ -173,7 +173,7 @@ def _gi_coord_types():
     For when `pyatspi` itself is what is unavailable (see `_pyatspi`), not
     just `queryComponent`: the values are the same underlying C enum's.
     """
-    import gi  # noqa: PLC0415 - optional dep, see _pyatspi
+    import gi
 
     # `require_version` before the import, not after: without it
     # PyGObject loads the typelib unversioned and warns, and a *later*
@@ -194,7 +194,7 @@ def _gi_atspi():
     Same `require_version`-before-import rule as the helpers above; see
     `_gi_component` for what breaks without it.
     """
-    import gi  # noqa: PLC0415 - optional dep, see _pyatspi
+    import gi
 
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi
@@ -210,7 +210,7 @@ def _gi_dbus():
     records dying with "metaclass conflict" when an unversioned `Atspi`
     got loaded first.
     """
-    import gi  # noqa: PLC0415 - optional dep, see _pyatspi
+    import gi
 
     gi.require_version("Atspi", "2.0")
     gi.require_version("Gio", "2.0")
@@ -641,10 +641,10 @@ def _dogtail():
 
                 dogtail_config.config.logDebugToStdOut = False
                 dogtail_config.config.logDebugToFile = False
-            except Exception:
+            except Exception:  # noqa: BLE001,S110 - best-effort; the failure is handled here, not propagated
                 pass
-            from dogtail import predicate, tree  # noqa: F401
-    except Exception:
+            from dogtail import predicate, tree
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return tree, predicate
 
@@ -714,7 +714,7 @@ class Element:
     remains reachable for anything this does not cover.
     """
 
-    __slots__ = ("node", "_session", "_role")
+    __slots__ = ("_role", "_session", "node")
 
     def __init__(self, node, session=None):
         """Wrap one dogtail node, and the session it was found through.
@@ -1060,7 +1060,7 @@ class Element:
         """
         try:
             _run_bounded(_LIVENESS_TIMEOUT, lambda: self.node.name)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return False
         return True
 
@@ -1339,7 +1339,7 @@ class Element:
                 # this desktop does not have. Tests pin the cause because
                 # without it a ponytail-less desktop reads as "no session".
                 raise refusal from error
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
                 # The session's pointer failed for a reason of its own --
                 # report dogtail's refusal, which is the one that describes
                 # the rung actually missing here.
@@ -3397,7 +3397,7 @@ class AtspiBackend(GUIBackend):
                     found.append((descended, window, placed_by, frame, overlay_hit))
             except BackendCallTimeout:
                 raise
-            except Exception:  # noqa: BLE001 - a frame gone mid-walk is not an error
+            except Exception:  # noqa: BLE001,S112 - a frame gone mid-walk is not an error
                 continue
         return found
 
@@ -3491,7 +3491,7 @@ class AtspiBackend(GUIBackend):
                 area = self._area(candidate)
             except BackendCallTimeout:
                 raise
-            except Exception:  # noqa: BLE001 - a popup gone mid-check is not an error
+            except Exception:  # noqa: BLE001,S112 - a popup gone mid-check is not an error
                 continue
             if best is None or area < best_area:
                 best, best_area = candidate, area
@@ -3544,7 +3544,7 @@ class AtspiBackend(GUIBackend):
                 found = _at_point(coords, child, x, y)
             except BackendCallTimeout:
                 raise
-            except Exception:  # noqa: BLE001 - try the next child instead
+            except Exception:  # noqa: BLE001,S112 - try the next child instead
                 continue
             if found is not None and self._covers(found, x, y, window):
                 return found
@@ -3861,7 +3861,7 @@ class AtspiBackend(GUIBackend):
                 )
             except BackendCallTimeout:
                 raise
-            except Exception:  # noqa: BLE001 - a dead application is not an error
+            except Exception:  # noqa: BLE001,S112 - a dead application is not an error
                 # Mirrors _hits_in's own guard: an application exiting
                 # between the app list and this read is ordinary, and
                 # taking the whole listing down with it would make every
@@ -3897,7 +3897,7 @@ class AtspiBackend(GUIBackend):
                 for frame in frames:
                     try:
                         role = getattr(frame, "roleName", "")
-                    except Exception:  # noqa: BLE001 - died mid-enumeration
+                    except Exception:  # noqa: BLE001,S112 - died mid-enumeration
                         continue
                     if role not in Role.WINDOW_ROLES:
                         continue
@@ -3990,7 +3990,7 @@ class AtspiBackend(GUIBackend):
         """
         try:
             import pyatspi
-        except Exception as exc:  # noqa: BLE001 - a broken distro package can fail besides ImportError; see above
+        except Exception as exc:
             raise CapabilityUnsupported(
                 capability,
                 self.name,

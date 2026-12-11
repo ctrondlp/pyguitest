@@ -1654,7 +1654,7 @@ class TestInput(Win32TestCase):
 
     def sent_events(self):
         """The `INPUT` array from the last call, as a list."""
-        count, events, size = self.sent
+        count, events, _size = self.sent
         self.assertEqual(count, len(events))
         return list(events)
 

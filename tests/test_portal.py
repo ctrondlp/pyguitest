@@ -428,7 +428,7 @@ class TestKeyboard(PortalTestCase):
         self.gui.release_key("a")
         method, args = self.connection.calls[0]
         self.assertEqual(method, "NotifyKeyboardKeysym")
-        session_handle, options, keysym, state = args
+        session_handle, _options, keysym, state = args
         self.assertEqual(session_handle, "/session/1")
         self.assertEqual(keysym, ord("a"))
         self.assertEqual(state, 1)

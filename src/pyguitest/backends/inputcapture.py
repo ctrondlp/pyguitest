@@ -49,12 +49,12 @@ def _portal():
     """
     try:
         from libei import portal
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     try:
         if not portal.is_available():
             return None
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return portal
 

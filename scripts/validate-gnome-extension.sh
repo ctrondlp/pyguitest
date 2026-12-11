@@ -8,6 +8,14 @@
 # Usage:  ./scripts/validate-gnome-extension.sh [--install]
 #           --install   copy the source tree over the installed copy first
 #                       (needs a logout/login afterwards to take effect)
+
+# SC2015 throughout: the `<step> && ok "..." || bad "..."` pattern is used on
+# purpose. `ok` only ever echoes, so it cannot fail and make `bad` run on a
+# successful step -- the hazard SC2015 warns about does not exist here, and
+# the one-line report-on-pass / report-on-fail reads better than if/else at
+# every probe. A whole-file disable, because it is one deliberate convention
+# and this directive sits before the first command so it applies file-wide.
+# shellcheck disable=SC2015
 set -uo pipefail
 
 UUID=pyguitest-window-control@pyguitest.local
@@ -91,6 +99,8 @@ else
   echo; echo "results: $pass passed, $fail failed"; exit 1
 fi
 
+# shellcheck disable=SC2043 # one method today, kept as a loop so adding the
+# next window-control method to probe is a one-word edit, not a re-indent.
 for m in ListWindows; do
   gdbus call --session --dest org.gnome.Shell --object-path "$OBJ" \
     --method "$IFACE.$m" >/dev/null 2>&1 \

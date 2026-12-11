@@ -5,7 +5,7 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
-## [0.35.0] — 2026-12-07
+## [0.35.0] — 2026-12-10
 
 A full cross-platform review of this package and the recorder, and a minor
 because a number of answers change: a hit test over an open menu names the
@@ -45,6 +45,13 @@ one; `docs/validation.md` has the round's own account, with the numbers.
   actually binds. `0` where the library is absent or too old to export the
   symbol, which every caller has an arithmetic fallback for. Added for the
   X11 typing fix below, and public because the question is useful on its own.
+- **`pyguitest debug` names the X11 AltGr width source** — `server XkbGetMap`,
+  `libxkbcommon (fallback)`, or `flattened core map (reduced guarantee)` — so
+  a bug report says whether the reduced-guarantee path (reachable only when
+  the server's XKB map *and* libxkbcommon are both unavailable, i.e. almost
+  never) could be live on that host; carried as `x11_altgr_widths` in `--json`
+  too. On that rare reduced-path host, `pyguitest doctor` now names
+  libxkbcommon as the thing to install to restore full accuracy.
 
 ### Changed
 
@@ -80,25 +87,32 @@ one; `docs/validation.md` has the round's own account, with the numbers.
   AltGr: `type_text("€")` pressed ISO_Level3_Shift and a key that, in `us`,
   produces `e` -- a silently wrong character, the one outcome this path
   exists to rule out. The per-key group widths the core map drops are read
-  from libxkbcommon now (`xkb.group_level_counts`, compiled once per layout
-  from the RMLVO in `_XKB_RULES_NAMES`), and a core index whose level the
+  back now, and **from the X server itself first**: an `XkbGetMap` for the
+  key types and sym maps, issued on a dedicated second connection and parsed
+  from the wire (`XKBproto.h`'s own layouts), gives the widths of the very
+  map every injected keystroke resolves against -- live, so a keymap loaded
+  straight through `xkbcomp` is honoured too, and with no library beyond the
+  X connection this backend already requires. A core index whose level the
   active group does not have is refused by name rather than typed under the
-  active group. Where libxkbcommon is absent or cannot compile the names,
-  the core map's own layout stands -- correct wherever the active group is
-  four levels wide, but not a full fix without the library: a two-level
-  active group with a wider sibling (plain `us` beside `de`, say) can still
-  mistype the sibling's AltGr character, because the flattened map alone
-  cannot tell whose AltGr sits at the index. libxkbcommon is what closes
-  that; without it the backend is no worse than before this change.
-  **Measured end to end on GhostBSD
-  26.1 / Xorg: `us,de` with `us` active now refuses `€` where it used to
-  press AltGr for it, while `us(intl),ru` and a lone `us(intl)` still type
-  `ä` with AltGr, unchanged.** The group itself is now read from
-  `XQueryPointer`'s state bits rather than `XkbGetState`: the latter needs
-  `XkbUseExtension`, which marks the connection XKB-aware, and an XKB-aware
-  connection stops receiving the core `MappingNotify` that the keysym and
-  width caches rely on to follow a mid-session layout switch -- so reading
-  the group that way had silently frozen both caches after the first call.
+  active group. libxkbcommon remains only as the fallback
+  (`xkb.group_level_counts`, compiling the RMLVO in `_XKB_RULES_NAMES`) for
+  a server whose XKB map cannot be fetched; where both fail, the core map's
+  own layout stands -- correct wherever the active group is four levels
+  wide, and reached essentially never now that the server is asked first.
+  The side connection matters: `XkbGetMap` needs `XkbUseExtension`, which
+  marks the issuing connection XKB-aware, and an XKB-aware connection stops
+  receiving the core `MappingNotify` the keysym and width caches rely on to
+  follow a mid-session layout switch -- reading `XkbGetState` on the primary
+  had silently frozen both caches after the first call this release, which
+  is also why the group itself is read from `XQueryPointer`'s state bits, a
+  core request. **Measured end to end on GhostBSD 26.1 / Xorg, with
+  libxkbcommon forced out to prove the server path carries it alone: `us,de`
+  with `us` active refuses `€` on the server's widths where it used to press
+  AltGr for it; `us(intl),ru` and a lone `us(intl)` still type `ä`; and a
+  mid-session `setxkbmap` still refreshes both caches, the widths following
+  the new map.** The wire parse itself was cross-checked against
+  libxkbcommon on two operating systems and four layouts: every entry both
+  produce agrees, and the parse consumes the reply to the exact byte.
 
   **A character bound under its Unicode keysym rather than its legacy one was
   refused.** Preferring the legacy keysym (0.35.0's own fix) is right for the

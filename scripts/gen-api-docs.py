@@ -967,7 +967,7 @@ def providers() -> dict[str, set[str]]:
     for info in pkgutil.iter_modules(backends_pkg.__path__):
         try:
             module = importlib.import_module(f"pyguitest.backends.{info.name}")
-        except Exception:  # a backend whose optional dependency is absent
+        except Exception:  # noqa: BLE001,S112 - a backend whose optional dependency is absent
             continue
         for name, cls in inspect.getmembers(module, inspect.isclass):
             if cls.__module__ != module.__name__ or not name.endswith("Backend"):
@@ -1427,7 +1427,7 @@ def forwarded_definition(attr: str):
     for info in pkgutil.iter_modules(backends_pkg.__path__):
         try:
             module = importlib.import_module(f"pyguitest.backends.{info.name}")
-        except Exception:
+        except Exception:  # noqa: BLE001,S112 - diagnostic script: report what failed and keep going
             continue
         for name, cls in inspect.getmembers(module, inspect.isclass):
             if cls.__module__ != module.__name__ or not name.endswith("Backend"):

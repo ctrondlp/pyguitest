@@ -76,6 +76,32 @@ class _BareBackend:
     name = "bare"
 
 
+class _FakeX11Backend:
+    """An x11 member exposing the AltGr width-source probe `debug` reads."""
+
+    name = "x11"
+
+    def __init__(self, widths):
+        self._widths = widths
+
+    def altgr_width_source(self):
+        return self._widths
+
+
+_SERVER_WIDTHS = {
+    "source": "server XkbGetMap",
+    "server_xkbgetmap": True,
+    "libxkbcommon": True,
+    "reduced_guarantee": False,
+}
+_REDUCED_WIDTHS = {
+    "source": "flattened core map (reduced guarantee)",
+    "server_xkbgetmap": False,
+    "libxkbcommon": False,
+    "reduced_guarantee": True,
+}
+
+
 class _FakeGui:
     def __init__(self, environment, backend=None):
         self.environment = environment
@@ -257,6 +283,27 @@ class TestDebugData(unittest.TestCase):
     def test_backend_report_is_none_when_the_backend_has_none(self):
         data = _debug_data(_FakeGui(_environment(), backend=_BareBackend()))
         self.assertIsNone(data["backend_report"])
+
+    def test_x11_altgr_widths_reported_for_an_x11_backend(self):
+        gui = _FakeGui(_environment(), backend=_FakeX11Backend(_SERVER_WIDTHS))
+        self.assertEqual(_debug_data(gui)["x11_altgr_widths"], _SERVER_WIDTHS)
+
+    def test_x11_altgr_widths_is_none_off_x11(self):
+        # The default fake backend is not named "x11", so the question does
+        # not arise and the field is absent (None), not a guessed answer.
+        self.assertIsNone(_debug_data(_FakeGui(_environment()))["x11_altgr_widths"])
+
+    def test_format_debug_names_the_altgr_width_source(self):
+        gui = _FakeGui(_environment(), backend=_FakeX11Backend(_SERVER_WIDTHS))
+        text = _format_debug(_debug_data(gui))
+        self.assertIn("altgr widths server XkbGetMap", text)
+        self.assertNotIn("reduced guarantee", text)
+
+    def test_format_debug_warns_when_the_reduced_altgr_path_is_live(self):
+        gui = _FakeGui(_environment(), backend=_FakeX11Backend(_REDUCED_WIDTHS))
+        text = _format_debug(_debug_data(gui))
+        self.assertIn("reduced guarantee", text)
+        self.assertIn("install libxkbcommon", text)
 
     def test_tool_groups_cover_every_kind_tools_py_defines(self):
         data = _debug_data(_FakeGui(_environment()))

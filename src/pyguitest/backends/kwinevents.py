@@ -209,7 +209,7 @@ def _gio():
 
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio, GLib
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return Gio, GLib
 
@@ -658,7 +658,7 @@ class KWinEventsBackend(GUIBackend):
                     -1,
                     None,
                 ).unpack()[0]
-            except Exception as refused:  # noqa: BLE001 - an older KWin
+            except Exception as refused:
                 if not _is_missing_method(refused) and "signature" not in str(refused):
                     raise
                 plugin[0] = script_path

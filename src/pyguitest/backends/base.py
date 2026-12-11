@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 import re
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, TypeVar
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import CapabilityUnsupported, ElementNotActionable
@@ -164,7 +164,7 @@ def fit_region(
 class Screen:
     """One output."""
 
-    __slots__ = ("index", "width", "height", "scale", "name")
+    __slots__ = ("height", "index", "name", "scale", "width")
 
     index: int
     """This output's position in the list `screens()` returned.
@@ -502,7 +502,7 @@ class Window:
     with a lifetime, and this mirrors that. `handle` is backend-private.
     """
 
-    __slots__ = ("handle", "backend", "title", "app_id", "pid")
+    __slots__ = ("app_id", "backend", "handle", "pid", "title")
 
     # Bare annotations: they add no class attribute, so they cannot clash
     # with __slots__, and they are where each field's documentation lives
@@ -1180,7 +1180,7 @@ class GUIBackend(ABC):
     # narrower question.
     keymap_safe = True
 
-    MODIFIER_KEYS = {
+    MODIFIER_KEYS: ClassVar = {
         "^": "Control_L",
         "%": "Alt_L",
         "+": "Shift_L",
@@ -1193,7 +1193,7 @@ class GUIBackend(ABC):
     tool adapters, which speak the same vocabulary. A backend with a different
     key-naming convention (uinput's evdev names) overrides this."""
 
-    KEY_ALIASES = {
+    KEY_ALIASES: ClassVar = {
         "BAC": "BackSpace",
         "BS": "BackSpace",
         "BKS": "BackSpace",

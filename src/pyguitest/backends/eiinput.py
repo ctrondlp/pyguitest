@@ -182,12 +182,12 @@ def _portal():
     """
     try:
         from libei import portal
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     try:
         if not portal.is_available():
             return None
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return portal
 
@@ -201,12 +201,12 @@ def _libei():
     """
     try:
         from libei import ei
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     try:
         if not ei.is_available():
             return None
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return ei
 
@@ -487,7 +487,7 @@ class LibeiBackend(GUIBackend):
             ):
                 text = buffer.read().decode("utf-8").rstrip("\x00")
             return _xkb.Keymap(text)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             # A keymap this cannot read is a reason to offer no keyboard,
             # never a reason to fail construction: the pointer half is
             # independently useful and already negotiated by this point.
@@ -550,7 +550,7 @@ class LibeiBackend(GUIBackend):
             if self._sender is not None:
                 try:
                     self._sender.new_ping()
-                except Exception:
+                except Exception:  # noqa: BLE001,S110 - best-effort; the failure is handled here, not propagated
                     pass
                 else:
                     self._ping_supported = True
@@ -692,7 +692,7 @@ class LibeiBackend(GUIBackend):
                 # and `pong` needs libei 1.4 to read at all.
                 try:
                     answered = answered or event.pong.id == ping.id
-                except Exception:
+                except Exception:  # noqa: BLE001,S112 - best-effort; the failure is handled here, not propagated
                     continue
             if answered:
                 return True

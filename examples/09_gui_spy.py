@@ -105,7 +105,7 @@ def _walk(element):
     yield element
     try:
         children = element.children
-    except Exception:
+    except Exception:  # noqa: BLE001 - example: report what failed and keep going
         return
     for child in children:
         yield from _walk(child)
@@ -138,7 +138,7 @@ def find_elements_at(gui, x, y):
     for element in _walk(gui.root_element()):
         try:
             geometry = gui.geometry(element)
-        except Exception:
+        except Exception:  # noqa: BLE001,S112 - example: report what failed and keep going
             continue
         if not _contains(geometry, x, y):
             continue

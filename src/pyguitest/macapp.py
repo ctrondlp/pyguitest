@@ -58,12 +58,12 @@ on spinning rust is slow, but half a minute of nothing is an answer."""
 
 def _bundle_executable(bundle: Path) -> str | None:
     """The bundle's CFBundleExecutable, or None where it cannot be read."""
-    import plistlib  # noqa: PLC0415 -- only a bundle launch pays for pyexpat
+    import plistlib
 
     try:
         with open(bundle / "Contents" / "Info.plist", "rb") as f:
             value = plistlib.load(f).get("CFBundleExecutable")
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return value if isinstance(value, str) else None
 
@@ -101,8 +101,8 @@ def _application_path(name: str) -> str | None:
     stays reachable.
     """
     try:
-        from AppKit import NSWorkspace  # noqa: PLC0415 -- lazy by design
-    except Exception:
+        from AppKit import NSWorkspace
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     found = NSWorkspace.sharedWorkspace().fullPathForApplication_(name)
     return str(found) if found else None
@@ -191,7 +191,7 @@ def _exit_watch(pid: int) -> Any | None:
     name to a type checker running on one.
     """
     try:
-        import select  # noqa: PLC0415 -- lazy: only a bundle launch needs it
+        import select
     except ImportError:  # pragma: no cover -- select is always built in
         return None
     kqueue = getattr(select, "kqueue", None)
@@ -312,7 +312,7 @@ class BundleProcess:
             if watch is not None:
                 watch.close()
                 self._exit_watch = None
-        except Exception:  # noqa: BLE001 -- shutdown-time cleanup
+        except Exception:  # noqa: BLE001,S110 - - shutdown-time cleanup
             pass
 
     def wait(self, timeout: float | None = None) -> int:
@@ -394,7 +394,7 @@ def _terminate_abandoned(application: Any) -> None:
     try:
         if not application.terminate():
             application.forceTerminate()
-    except Exception:  # noqa: BLE001 -- no caller left to raise to
+    except Exception:  # noqa: BLE001,S110 - - no caller left to raise to
         pass
 
 
@@ -438,11 +438,11 @@ def launch_bundle(
     if not Path(bundle).exists():
         raise FileNotFoundError(f"no such application bundle: {bundle!r}")
     # Lazy for _macapi's reason: only a bundle launch pays for AppKit.
-    from AppKit import (  # noqa: PLC0415
+    from AppKit import (
         NSWorkspace,
         NSWorkspaceOpenConfiguration,
     )
-    from Foundation import NSURL  # noqa: PLC0415
+    from Foundation import NSURL
 
     configuration = NSWorkspaceOpenConfiguration.configuration()
     configuration.setCreatesNewApplicationInstance_(True)

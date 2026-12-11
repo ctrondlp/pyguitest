@@ -336,16 +336,16 @@ class _Toplevel:
     """One window's accumulated properties, across its two protocol handles."""
 
     __slots__ = (
-        "title",
-        "app_id",
-        "identifier",
-        "states",
-        "local_geometry",
-        "geometry_output",
         "_outputs",
-        "outputs",
-        "cosmic",
+        "app_id",
         "closed",
+        "cosmic",
+        "geometry_output",
+        "identifier",
+        "local_geometry",
+        "outputs",
+        "states",
+        "title",
     )
 
     def __init__(self, outputs: dict[int, _Output] | None = None) -> None:
@@ -405,7 +405,7 @@ class _Output:
     sizing buffers and crops.
     """
 
-    __slots__ = ("x", "y", "width", "height", "scale", "name", "logical", "transform")
+    __slots__ = ("height", "logical", "name", "scale", "transform", "width", "x", "y")
 
     def __init__(self) -> None:
         self.x = 0
@@ -446,7 +446,7 @@ class _Output:
         `windows._quarter_turned` decides which transforms swap, and is the
         same rule `displayconfig.logical_monitors` applies to Mutter's.
         """
-        from .windows import _quarter_turned  # noqa: PLC0415 - avoids a cycle
+        from .windows import _quarter_turned
 
         if _quarter_turned(self.transform):
             return self.height, self.width

@@ -34,10 +34,10 @@ try:
     import gi as _gi_probe
 
     _gi_probe.require_version("Atspi", "2.0")
-    from gi.repository import Atspi as _RealAtspi  # noqa: F401
+    from gi.repository import Atspi as _RealAtspi
 
     _HAVE_ATSPI = True
-except Exception:
+except Exception:  # noqa: BLE001 - the failure is the test's own concern
     _HAVE_ATSPI = False
 
 _FAKE_SCREEN_COORDS = 0
@@ -5201,11 +5201,11 @@ class _FakeGLib:
             return context
 
     @staticmethod
-    def Variant(signature, values):  # noqa: N802 - GLib's own spelling
+    def Variant(signature, values):
         return ("variant", signature, values)
 
     @staticmethod
-    def VariantType(signature):  # noqa: N802 - GLib's own spelling
+    def VariantType(signature):
         return ("type", signature)
 
 

@@ -165,7 +165,7 @@ class TestProviderTableAgreesWithRuntime(unittest.TestCase):
                 continue
             try:
                 declared = cls(environment).capabilities
-            except Exception:  # noqa: BLE001 - not constructible here, skip it
+            except Exception:  # noqa: BLE001,S112 - not constructible here, skip it
                 continue
             checked += 1
             for capability in Capability:

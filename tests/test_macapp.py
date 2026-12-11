@@ -330,7 +330,7 @@ class _Launched:
         self.calls.append("terminate")
         return not self.declines
 
-    def forceTerminate(self) -> bool:  # noqa: N802 -- Cocoa's own spelling
+    def forceTerminate(self) -> bool:
         self.calls.append("forceTerminate")
         return True
 

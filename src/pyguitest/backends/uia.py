@@ -595,7 +595,7 @@ def _connection():
         automation = comtypes.CreateObject(
             _CLSID_CUIAUTOMATION, interface=client.IUIAutomation
         )
-    except Exception as exc:  # noqa: BLE001 - every failure here is the same
+    except Exception as exc:
         raise BackendUnavailable(
             f"COM refused to create CUIAutomation ({exc}); this session has no "
             "UI Automation provider, or COM is not usable in this process"
@@ -896,7 +896,7 @@ class Element:
     dogtail's Node carries its own API.
     """
 
-    __slots__ = ("node", "_backend", "_session", "_pattern_cache")
+    __slots__ = ("_backend", "_pattern_cache", "_session", "node")
 
     def __init__(self, node, backend, session=None):
         """Wrap one element, the backend that found it, and the session above it.
@@ -1327,7 +1327,7 @@ class Element:
         """
         try:
             self.node.SetFocus()
-        except Exception as exc:  # noqa: BLE001 - a provider that will not focus
+        except Exception as exc:
             raise self._backend._refuse(f"could not focus {self!r}", exc) from exc
 
     def set_text(self, text):
@@ -1348,7 +1348,7 @@ class Element:
             )
         try:
             pattern.SetValue(text)
-        except Exception as exc:  # noqa: BLE001 - a field that refuses the write
+        except Exception as exc:
             raise self._backend._refuse(
                 f"could not set the text of {self!r}", exc
             ) from exc
@@ -1680,7 +1680,7 @@ class UiaBackend(GUIBackend):
             return False
         try:
             getattr(pattern, method)()
-        except Exception as exc:  # noqa: BLE001 - the pattern refused the call
+        except Exception as exc:
             raise self._refuse(
                 f"the {action} pattern failed on this element", exc
             ) from exc
@@ -1730,7 +1730,7 @@ class UiaBackend(GUIBackend):
         """
         try:
             return self._uia().GetRootElement()
-        except Exception as exc:  # noqa: BLE001 - a core that will not answer
+        except Exception as exc:
             raise CapabilityUnsupported(
                 Capability.ELEMENT_TREE,
                 self.name,
@@ -1979,7 +1979,7 @@ class UiaBackend(GUIBackend):
         for part in parts[1:]:
             try:
                 combined = getattr(self._uia(), method)(combined, part)
-            except Exception as exc:  # noqa: BLE001 - a condition it will not make
+            except Exception as exc:
                 raise CapabilityUnsupported(
                     Capability.ELEMENT_TREE,
                     self.name,
@@ -2024,7 +2024,7 @@ class UiaBackend(GUIBackend):
             )
         try:
             found = node.FindAll(scope, condition)
-        except Exception as exc:  # noqa: BLE001 - a provider that will not search
+        except Exception as exc:
             if _element_gone(exc):
                 return []
             raise CapabilityUnsupported(
@@ -2058,7 +2058,7 @@ class UiaBackend(GUIBackend):
         for index in range(count):
             try:
                 element = _null_to_none(array.GetElement(index))
-            except Exception:  # noqa: BLE001 - an element gone mid-walk
+            except Exception:  # noqa: BLE001,S112 - an element gone mid-walk
                 continue
             if element is not None:
                 found.append(element)

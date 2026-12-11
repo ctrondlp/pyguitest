@@ -102,6 +102,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from typing import ClassVar
 
 from .. import png as _png
 from ..capabilities import Capability, CapabilitySet
@@ -859,7 +860,7 @@ class Win32Backend(GUIBackend):
 
     name = "win32"
 
-    KEY_ALIASES = {
+    KEY_ALIASES: ClassVar = {
         **GUIBackend.KEY_ALIASES,
         **{
             long_name: GUIBackend.KEY_ALIASES[short]

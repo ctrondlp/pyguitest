@@ -477,7 +477,7 @@ class SwaySocket:
                         self._abandon(SUBSCRIBE)
                         return False
                     self._sock.settimeout(remaining)
-                message_type, body = self._read()
+                message_type, _body = self._read()
                 if message_type & EVENT_FLAG:
                     # Dropped, not kept. sway answers in order, so anything
                     # arriving *before* this SUBSCRIBE's acknowledgement was

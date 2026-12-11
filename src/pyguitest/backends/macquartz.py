@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import importlib
 import time
+from typing import ClassVar
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, CapabilityUnsupported
@@ -569,7 +570,7 @@ class MacquartzBackend(GUIBackend):
 
     name = "macquartz"
 
-    MODIFIER_KEYS = {
+    MODIFIER_KEYS: ClassVar = {
         "^": "control",
         "%": "option",
         "+": "shift",
@@ -584,7 +585,7 @@ class MacquartzBackend(GUIBackend):
     rule ADR 004 §7 applies to four other spellings here.
     """
 
-    KEY_ALIASES = {
+    KEY_ALIASES: ClassVar = {
         "BAC": "delete",
         "BS": "delete",
         "BKS": "delete",
