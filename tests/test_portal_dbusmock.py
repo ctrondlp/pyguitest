@@ -226,7 +226,7 @@ class PortalDBusMockTestCase(_TestCaseBase):
         self.mock_process.terminate()
         try:
             self.mock_process.wait(timeout=2)
-        except Exception:
+        except Exception:  # noqa: BLE001 - the failure is the test's own concern
             self.mock_process.kill()
 
     def _wire_step(self, method, in_sig, request_path, code, results):

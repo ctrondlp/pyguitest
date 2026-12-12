@@ -63,7 +63,7 @@ def gio():
 
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio, GLib
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return Gio, GLib
 

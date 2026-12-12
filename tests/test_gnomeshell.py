@@ -1382,7 +1382,7 @@ class TestSafeWrite(unittest.TestCase):
         # own URL rather than the working directory -- confirmed by running
         # it from /, /tmp and $HOME. Passing one would imply a dependency
         # that is not there.
-        done = subprocess.run(  # noqa: S603
+        done = subprocess.run(
             ["gjs", "-m", str(self.SCRIPT)],
             capture_output=True,
             text=True,

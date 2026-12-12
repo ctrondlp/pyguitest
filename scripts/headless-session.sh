@@ -248,6 +248,7 @@ fi
 
 SHELL_PID=""
 
+# shellcheck disable=SC2329 # installed as an EXIT/INT trap, invoked by the shell
 cleanup() {
     local status=$?
     # Before the compositor, and inside the trap rather than after the command:
@@ -272,7 +273,7 @@ cleanup() {
     rm -f "$SOCKET" "$SOCKET.lock"
     ((LOG_IS_TEMP)) && rm -f "$LOG"
     [[ ${OWN_RUNTIME:-0} == 1 ]] && rm -rf "$XDG_RUNTIME_DIR"
-    return $status
+    return "$status"
 }
 trap cleanup EXIT
 
@@ -282,7 +283,9 @@ trap cleanup EXIT
 X_SOCKETS_BEFORE=""
 X_AUTH_BEFORE=""
 if ((EXPORT_X11)); then
+    # shellcheck disable=SC2012 # /tmp/.X11-unix holds only :N sockets, no odd names
     X_SOCKETS_BEFORE="$(ls /tmp/.X11-unix 2>/dev/null | tr '\n' ' ')"
+    # shellcheck disable=SC2012 # a glob of a known auth-file prefix, no odd names
     X_AUTH_BEFORE="$(ls -d "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth* 2>/dev/null |
                      tr '\n' ' ')"
 fi
@@ -374,6 +377,7 @@ find_inner_x11() {
         return 1
     fi
 
+    # shellcheck disable=SC2012 # /tmp/.X11-unix holds only :N sockets, no odd names
     now="$(ls /tmp/.X11-unix 2>/dev/null | tr '\n' ' ')"
     first_socket=""
     for new_socket in $now; do

@@ -2329,7 +2329,7 @@ class Session:
 
         path: list[tuple[int, int]] = []
         aimed_past: tuple[int, int] | None = None
-        for index, (a, b) in enumerate(zip(corners, corners[1:], strict=False)):
+        for index, (a, b) in enumerate(itertools.pairwise(corners)):
             aim = b
             if overshoot and index == len(legs) - 1 and legs[-1]:
                 # The last leg aims *past* the target and is then corrected
@@ -3151,7 +3151,7 @@ class Session:
                         ranked.append((Role.WINDOW_ROLES.index(role), node))
                     if depth == 1:
                         below.extend(node.children)
-                except Exception:  # noqa: BLE001 - a node that died mid-walk
+                except Exception:  # noqa: BLE001,S112 - a node that died mid-walk
                     continue
             level = below
         ranked.sort(key=lambda pair: pair[0])
@@ -3433,7 +3433,7 @@ class Session:
                 if current == last:
                     break
                 last = current
-        except Exception:
+        except Exception:  # noqa: BLE001,S110 - best-effort; the failure is handled here, not propagated
             pass
         for attempt in range(attempts):
             try:
@@ -3446,7 +3446,7 @@ class Session:
                 # identical refusals. This is the case the capability test
                 # below covers.
                 return False
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
                 # Any other failure is *this attempt* failing rather than the
                 # operation being unavailable -- a compositor that dropped
                 # the request, a BackendCallTimeout from a window-manager
@@ -3635,7 +3635,7 @@ class Session:
                 try:
                     if element.visible:
                         still_here.append(element)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001,S112 - skip an unreadable item and carry on
                     # A node that cannot even answer whether it is visible
                     # is not one a caller is waiting to see disappear.
                     # Treating the read failing as "gone" rather than
@@ -4758,7 +4758,7 @@ class Session:
             try:
                 if application.pid == window.pid:
                     return application
-            except Exception:  # noqa: BLE001 - a node that died mid-walk
+            except Exception:  # noqa: BLE001,S112 - a node that died mid-walk
                 continue
         return None
 

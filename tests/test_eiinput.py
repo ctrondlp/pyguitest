@@ -1157,7 +1157,7 @@ def _real_portal():
     """The installed libei.portal, or None. Never fails the import."""
     try:
         from libei import portal
-    except Exception:
+    except Exception:  # noqa: BLE001 - the failure is the test's own concern
         return None
     return portal
 

@@ -97,7 +97,7 @@ Add `--json` if you'd rather attach a file than paste text.
 ## Setting up
 
 ```sh
-pip install -e '.[dev]'      # editable, plus pytest, ruff and mypy
+pip install -e '.[dev]'      # editable, plus pytest, ruff, mypy and coverage
 pre-commit install
 ```
 

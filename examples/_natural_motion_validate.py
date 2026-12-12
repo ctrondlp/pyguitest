@@ -44,6 +44,7 @@ Exit status 0 when every check passed, 1 when any failed, 2 for a setup problem
 
 from __future__ import annotations
 
+import itertools
 import math
 import sys
 import threading
@@ -111,7 +112,7 @@ def speed_bands(events):
     milliseconds, so this is delivery time rather than emitting time.
     """
     samples = []
-    for (t0, x0, y0), (t1, x1, y1) in zip(events, events[1:], strict=False):
+    for (t0, x0, y0), (t1, x1, y1) in itertools.pairwise(events):
         dt = (t1 - t0) & 0xFFFFFFFF  # a 32-bit millisecond counter, so it wraps
         if dt <= 0:
             continue
@@ -229,7 +230,7 @@ class MotionProbe:
         try:
             self.window.destroy()
             self.display.close()
-        except Exception:  # noqa: BLE001 - teardown is never the finding
+        except Exception:  # noqa: BLE001,S110 - teardown is never the finding
             pass
         return False
 

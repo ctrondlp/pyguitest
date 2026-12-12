@@ -164,7 +164,7 @@ _FAMILIES = {
 class Hint:
     """One missing piece, and how to install it."""
 
-    __slots__ = ("component", "why", "command", "installable", "packages")
+    __slots__ = ("command", "component", "installable", "packages", "why")
 
     def __init__(
         self,

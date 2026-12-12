@@ -799,12 +799,12 @@ class Element:
     """
 
     __slots__ = (
-        "node",
+        "_actions",
+        "_attributes",
         "_backend",
         "_session",
-        "_attributes",
         "_unsupported",
-        "_actions",
+        "node",
     )
 
     def __init__(self, node, backend, session=None):
@@ -2139,10 +2139,10 @@ class MacosBackend(GUIBackend):
             if self._quartz.CGDisplayIsMain(display):
                 bounds = self._quartz.CGDisplayBounds(display)
                 return (
-                    int(round(bounds.origin.x)),
-                    int(round(bounds.origin.y)),
-                    int(round(bounds.size.width)),
-                    int(round(bounds.size.height)),
+                    round(bounds.origin.x),
+                    round(bounds.origin.y),
+                    round(bounds.size.width),
+                    round(bounds.size.height),
                 )
         return None
 
@@ -2306,10 +2306,10 @@ class MacosBackend(GUIBackend):
         if not bounds:
             return None
         return (
-            int(round(bounds.get("X", 0.0))),
-            int(round(bounds.get("Y", 0.0))),
-            int(round(bounds.get("Width", 0.0))),
-            int(round(bounds.get("Height", 0.0))),
+            round(bounds.get("X", 0.0)),
+            round(bounds.get("Y", 0.0)),
+            round(bounds.get("Width", 0.0)),
+            round(bounds.get("Height", 0.0)),
         )
 
     @staticmethod
@@ -2741,7 +2741,7 @@ class MacosBackend(GUIBackend):
             # The plain string, as every other action this backend performs
             # is spelled -- PyObjC's kAXPressAction *is* the str "AXPress".
             pressed = self._ax.AXUIElementPerformAction(button, "AXPress")
-        except Exception as exc:  # noqa: BLE001 - a binding that refused
+        except Exception as exc:
             raise CapabilityUnsupported(
                 Capability.WINDOW_CLOSE,
                 self.name,
@@ -3458,7 +3458,7 @@ class MacosBackend(GUIBackend):
                         appkit.NSApplicationActivateAllWindows
                     ):
                         return True
-                except Exception:  # noqa: BLE001 - an activation AppKit refused
+                except Exception:  # noqa: BLE001,S110 - an activation AppKit refused
                     pass
         app = self._ax.AXUIElementCreateApplication(pid)
         return not self._set(app, self._ax.kAXFrontmostAttribute, True)
@@ -3543,10 +3543,10 @@ class MacosBackend(GUIBackend):
             return (None, point_undecidable or size_undecidable)
         return (
             (
-                int(round(point[0])),
-                int(round(point[1])),
-                int(round(size[0])),
-                int(round(size[1])),
+                round(point[0]),
+                round(point[1]),
+                round(size[0]),
+                round(size[1]),
             ),
             False,
         )
@@ -3611,7 +3611,7 @@ class MacosBackend(GUIBackend):
         """
         try:
             err = self._ax.AXUIElementPerformAction(node, action)
-        except Exception as exc:  # noqa: BLE001 - an action that will not perform
+        except Exception as exc:
             raise CapabilityUnsupported(
                 Capability.ELEMENT_ACTION,
                 self.name,

@@ -1260,7 +1260,7 @@ class TestWindows(X11TestCase):
         self.assertEqual(message.client_type, "_NET_MOVERESIZE_WINDOW")
         fmt, values = message.data
         self.assertEqual(fmt, 32)
-        flags, x, y, width, height = values
+        flags, x, y, _width, _height = values
         self.assertEqual((x, y), (50, 60))
         # Only x and y were requested -- width/height's presence bits (10, 11)
         # must stay clear so the window manager leaves the size alone.
@@ -1278,7 +1278,7 @@ class TestWindows(X11TestCase):
         self.gui.resize_window(window, 500, 400)
 
         message, _mask = _ROOT.sent_events[0]
-        flags, x, y, width, height = message.data[1]
+        flags, _x, _y, width, height = message.data[1]
         self.assertEqual((width, height), (500, 400))
         self.assertFalse(flags & (1 << 8))  # x absent
         self.assertFalse(flags & (1 << 9))  # y absent
@@ -2087,7 +2087,7 @@ class TestClientDrawnShadow(X11TestCase):
         window = self._shadowed()
         self.gui.move_window(window, 100, 200)
         message, _mask = _ROOT.sent_events[0]
-        flags, x, y, width, height = message.data[1]
+        flags, x, y, _width, _height = message.data[1]
         self.assertEqual((x, y), (70, 176))
         self.assertTrue(flags & (1 << 8) and flags & (1 << 9))
         self.assertFalse(flags & (1 << 10) or flags & (1 << 11))
@@ -2100,7 +2100,7 @@ class TestClientDrawnShadow(X11TestCase):
         window = self._shadowed()
         self.gui.resize_window(window, 500, 400)
         message, _mask = _ROOT.sent_events[0]
-        flags, x, y, width, height = message.data[1]
+        flags, _x, _y, width, height = message.data[1]
         self.assertEqual((width, height), (560, 465))
         self.assertFalse(flags & (1 << 8) or flags & (1 << 9))
         self.assertTrue(flags & (1 << 10) and flags & (1 << 11))
@@ -2292,6 +2292,446 @@ class TestInput(X11TestCase):
         self.gui._display.switch_layout({24: [0x71, 0x51]})  # queues a MappingNotify
         self.gui.type_text("q")
         self.assertEqual(len(calls), 2, "a keymap change must re-read the widths")
+
+    def test_a_pointer_mapping_notify_does_not_bump_the_generation(self):
+        # A MappingPointer carries the MappingNotify type but leaves the
+        # keyboard map untouched -- so it must not count toward the keymap
+        # generation, or one stray pointer remap during a resolve could raise a
+        # keymap-churn refusal for a character whose map never moved.
+        before = self.gui._keymap_generation
+        # request 2 = MappingPointer.
+        self.gui._display.events_queued.append(
+            types.SimpleNamespace(type=34, request=2, first_keycode=8, count=1)
+        )
+        self.gui._refresh_keymap()
+        self.assertEqual(
+            self.gui._keymap_generation, before, "a pointer remap bumped the generation"
+        )
+        # A keyboard mapping (request 1) still does.
+        self.gui._display.events_queued.append(
+            types.SimpleNamespace(type=34, request=1, first_keycode=8, count=248)
+        )
+        self.gui._refresh_keymap()
+        self.assertEqual(self.gui._keymap_generation, before + 1)
+
+    def test_the_server_map_outranks_the_libxkbcommon_compile(self):
+        """The widths come from the X server itself where they can.
+
+        The server's `XkbGetMap` answer is the live map every injected
+        keystroke resolves against, and it needs no library beyond the X
+        connection -- the whole point, after a round in which correctness
+        quietly rested on libxkbcommon being installed. When it answers,
+        the RMLVO is not even read.
+        """
+        with mock.patch.object(
+            self.gui, "_server_level_counts", return_value={(24, 0): 4}
+        ):
+            with mock.patch.object(self.gui, "_rule_names") as names:
+                self.gui._keymap_generation += 1
+                self.assertEqual(self.gui._level_counts(), {(24, 0): 4})
+        names.assert_not_called()
+
+    def test_a_failed_server_fetch_falls_back_to_the_compile(self):
+        # A server whose XKB map cannot be fetched still gets widths where
+        # libxkbcommon can compile the recorded RMLVO.
+        with mock.patch.object(self.gui, "_server_level_counts", return_value=None):
+            with mock.patch(
+                "pyguitest.xkb.group_level_counts", return_value={(24, 0): 2}
+            ):
+                self.gui._keymap_generation += 1
+                self.assertEqual(self.gui._level_counts(), {(24, 0): 2})
+
+    def test_a_server_map_is_not_reused_once_the_server_stops_answering(self):
+        # The cache key for a server-derived dict is a sentinel no RMLVO can
+        # equal, so a later fallback recomputes instead of mistaking the old
+        # server map for its own cache -- even when the RMLVO is unreadable
+        # and both sides of the comparison would otherwise be None.
+        with mock.patch.object(
+            self.gui, "_server_level_counts", return_value={(24, 0): 4}
+        ):
+            self.gui._keymap_generation += 1
+            self.assertEqual(self.gui._level_counts(), {(24, 0): 4})
+        with mock.patch.object(self.gui, "_server_level_counts", return_value=None):
+            with mock.patch.object(self.gui, "_rule_names", return_value=None):
+                self.gui._keymap_generation += 1
+                self.assertIsNone(
+                    self.gui._level_counts(), "a stale server map survived"
+                )
+
+    def test_missing_xkb_request_machinery_is_recorded_once(self):
+        # The fake Xlib has no `Xlib.protocol.rq`, so `_xkb_map_requests()`
+        # returns None and `_xkb_connection` records the side connection as
+        # permanently unavailable *before opening any display* -- a property of
+        # the installed library, not the server, so it is asked once and a
+        # later keymap change does not reopen. (A server that HAS the machinery
+        # but no XKEYBOARD is the separate query_extension->None case, covered
+        # by `test_a_server_without_xkeyboard_is_recorded_permanently`.)
+        with mock.patch.object(self.gui._display_mod, "Display") as opener:
+            self.assertIsNone(self.gui._xkb_connection())
+            self.assertTrue(self.gui._xkb_connection_unavailable)
+            self.assertIsNone(self.gui._xkb_connection())
+        opener.assert_not_called()
+
+    def test_a_failed_xkb_setup_closes_the_side_display(self):
+        # The side display is opened before anything can fail, and it is not
+        # stored until setup succeeds -- so the failure path has to close it
+        # itself, or nothing ever would.
+        opened = []
+        real = self.gui._display_mod.Display
+
+        def capture(name=None):
+            side = real(name)
+            opened.append(side)
+            return side
+
+        # The fake Xlib has no `Xlib.protocol`, so the request builder is
+        # stubbed to get past it -- the subject here is the display's
+        # lifetime, and query_extension's bool answer fails setup anyway.
+        with mock.patch.object(
+            self.module, "_xkb_map_requests", return_value=(None, None)
+        ):
+            with mock.patch.object(
+                self.gui._display_mod, "Display", side_effect=capture
+            ):
+                self.assertIsNone(self.gui._xkb_connection())
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed, "the failed side display leaked")
+
+    def test_a_declined_xkb_version_is_unavailable_not_an_error(self):
+        # XkbUseExtension can decline in a normal reply (`supported` 0)
+        # rather than an X error; that is the same "cannot provide it" as a
+        # missing extension, and the side display still must not leak.
+        class DecliningUse:
+            def __init__(self, **kw):
+                self.supported = 0
+
+        side = types.SimpleNamespace(
+            display=object(),
+            closed=False,
+            query_extension=lambda name: types.SimpleNamespace(major_opcode=135),
+        )
+        side.close = lambda: setattr(side, "closed", True)
+        with mock.patch.object(self.gui._display_mod, "Display", return_value=side):
+            with mock.patch.object(
+                self.module,
+                "_xkb_map_requests",
+                return_value=(DecliningUse, object),
+            ):
+                self.assertIsNone(self.gui._xkb_connection())
+        self.assertTrue(self.gui._xkb_connection_unavailable)
+        self.assertTrue(side.closed, "the declined side display leaked")
+
+    def test_the_side_connection_uses_the_resolved_display_name(self):
+        # The primary resolved a concrete name at open; the side connection
+        # must reuse exactly that, not re-resolve $DISPLAY -- which can have
+        # been rewritten since, pointing the two connections at different
+        # servers whose widths and keymaps have nothing to do with each other.
+        with mock.patch.object(
+            FakeDisplay, "get_display_name", create=True, return_value=":9.0"
+        ):
+            gui = self.module.X11Backend()
+            self.assertEqual(gui._display_name, ":9.0")
+            with mock.patch.object(
+                self.module, "_xkb_map_requests", return_value=(None, None)
+            ):
+                with mock.patch.object(gui._display_mod, "Display") as side:
+                    side.return_value = types.SimpleNamespace(
+                        display=object(),
+                        close=lambda: None,
+                        query_extension=lambda name: None,
+                    )
+                    gui._xkb_connection()
+            side.assert_called_once_with(":9.0")
+
+    def test_a_failed_server_map_fetch_drops_the_side_connection(self):
+        # A request failing on an established connection most likely means
+        # the connection died; it is dropped so the next keymap change
+        # reopens fresh, rather than pinning the fallback until restart.
+        class Boom:
+            def __init__(self, **kw):
+                raise OSError("connection reset")
+
+        side = types.SimpleNamespace(closed=False, display=object())
+        side.close = lambda: setattr(side, "closed", True)
+        self.gui._xkb_connection_state = (side, 135, Boom)
+        self.assertIsNone(self.gui._server_level_counts())
+        self.assertIsNone(self.gui._xkb_connection_state, "dead connection kept")
+        self.assertTrue(side.closed)
+        self.assertFalse(
+            self.gui._xkb_connection_unavailable,
+            "a dead connection must not be mistaken for a server with no XKB",
+        )
+
+    def test_a_transient_side_connection_failure_is_retried_next_time(self):
+        # Failing to open a *second* X connection can be a momentary resource
+        # limit, not a server without XKB -- so it must not pin the fallback
+        # for the whole process. The permanent flag stays clear and the next
+        # attempt reopens, unlike a confirmed-absent extension.
+        with mock.patch.object(
+            self.module, "_xkb_map_requests", return_value=(object, object)
+        ):
+            with mock.patch.object(
+                self.gui._display_mod, "Display", side_effect=OSError("too many files")
+            ) as opener:
+                self.assertIsNone(self.gui._xkb_connection())
+                self.assertFalse(
+                    self.gui._xkb_connection_unavailable,
+                    "a transient open failure was recorded as permanent",
+                )
+                self.assertIsNone(self.gui._xkb_connection())
+                self.assertEqual(
+                    opener.call_count, 2, "a transient failure was not retried"
+                )
+
+    def test_a_server_without_xkeyboard_is_recorded_permanently(self):
+        # python-xlib returns None for an absent extension; that is a fact a
+        # running server cannot change, so it is asked exactly once and the
+        # side display is not leaked.
+        side = types.SimpleNamespace(
+            display=object(),
+            closed=False,
+            query_extension=lambda name: None,
+        )
+        side.close = lambda: setattr(side, "closed", True)
+        with mock.patch.object(
+            self.module, "_xkb_map_requests", return_value=(object, object)
+        ):
+            with mock.patch.object(
+                self.gui._display_mod, "Display", return_value=side
+            ) as opener:
+                self.assertIsNone(self.gui._xkb_connection())
+                self.assertTrue(self.gui._xkb_connection_unavailable)
+                self.assertTrue(side.closed, "the absent-extension display leaked")
+                self.assertIsNone(self.gui._xkb_connection())
+                opener.assert_called_once()
+
+    def test_a_keymap_change_during_resolution_reruns_it(self):
+        """A map swap between the two reads discards the pairing.
+
+        The row and the widths are two separate server reads; a keymap
+        replaced between them must not pair old rows with new widths, so
+        the resolution reruns on the new map.
+        """
+        checks = []
+        real = self.gui._refresh_keymap
+
+        def refresh():
+            real()
+            checks.append(1)
+            if len(checks) == 2:  # the post-resolution check of attempt one
+                self.gui._keymap_generation += 1
+
+        self.gui._refresh_keymap = refresh
+        keycode, _modifiers = self.gui._resolve_char("a")
+        self.assertEqual(keycode, 38)
+        # initial drain + stale check + clean check: the rerun happened.
+        self.assertGreaterEqual(len(checks), 3)
+
+    def test_a_keymap_churning_through_every_attempt_is_refused(self):
+        # No safe answer exists against a map that changes faster than a
+        # character can be resolved; after three attempts that is said
+        # plainly rather than typed hopefully.
+        real = self.gui._refresh_keymap
+
+        def churn():
+            real()
+            self.gui._keymap_generation += 1
+
+        self.gui._refresh_keymap = churn
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            self.gui._resolve_char("a")
+        self.assertIn("keymap changed during", str(caught.exception))
+
+    def test_a_refusal_against_a_changed_map_is_retried_not_propagated(self):
+        """A refusal reached against a map since replaced is not the answer.
+
+        The staleness recheck covered a successful resolution but not a
+        refusal: `_resolve_char_once` can raise CapabilityUnsupported after
+        the map moved out from under it -- a `us`->`de` swap dropping the
+        keysym from the row the attempt read -- and that refusal is against a
+        map that is already gone. It must rerun against the new map, not stop
+        typing a character the new map can type.
+        """
+        calls = []
+
+        def once(_char):
+            calls.append("once")
+            if len(calls) == 1:
+                # The map moves during the first attempt, then the attempt
+                # refuses against the row it had already read.
+                self.gui._keymap_generation += 1
+                raise CapabilityUnsupported(
+                    Capability.TEXT_ENTRY, self.gui.name, "gone with the old map"
+                )
+            return (38, [])
+
+        with mock.patch.object(self.gui, "_resolve_char_once", side_effect=once):
+            keycode, _mods = self.gui._resolve_char("z")
+        self.assertEqual(keycode, 38)
+        self.assertEqual(len(calls), 2, "the stale refusal was not retried")
+
+    def test_a_refusal_under_a_stable_map_keeps_its_own_diagnosis(self):
+        # A genuine refusal -- the map never moved -- propagates unchanged,
+        # not rewritten into the "keymap changed" churn message.
+        def once(_char):
+            raise CapabilityUnsupported(
+                Capability.TEXT_ENTRY, self.gui.name, "no key carries this character"
+            )
+
+        with mock.patch.object(self.gui, "_resolve_char_once", side_effect=once):
+            with self.assertRaises(CapabilityUnsupported) as caught:
+                self.gui._resolve_char("☃")
+        self.assertIn("no key carries this character", str(caught.exception))
+        self.assertNotIn("keymap changed during", str(caught.exception))
+
+    def test_a_map_change_mid_resolution_re_reads_the_pinned_group(self):
+        """A replacement can move the active group out from under the pin.
+
+        The group pin holds one reading for the whole call. A keymap
+        replacement mid-call can also reset the active group (setxkbmap drops
+        it to 0); a rerun must read the group the server moved to, or it
+        resolves the retry against the wrong group's levels -- the silently
+        wrong character the recheck exists to prevent.
+        """
+        self.gui._pinned_group = (1, self.module.time.monotonic())
+        self.gui._read_active_group = lambda: 0  # the server moved to group 0
+        calls = []
+
+        def once(_char):
+            calls.append("once")
+            if len(calls) == 1:
+                # First result is reached against a map that then changes,
+                # so it is discarded and the group must be re-read.
+                self.gui._keymap_generation += 1
+            return (38, [])
+
+        with mock.patch.object(self.gui, "_resolve_char_once", side_effect=once):
+            self.gui._resolve_char("z")
+        self.assertEqual(
+            self.gui._pinned_group[0], 0, "the pin kept the stale group across a rerun"
+        )
+
+    def test_a_map_change_in_the_initial_drain_repins_the_group(self):
+        # A keymap replacement seen by `_resolve_char`'s FIRST drain -- before
+        # the loop's generation baseline -- can reset the active group out from
+        # under the pin the public call set. It must be re-read then too, not
+        # only on a change observed mid-attempt. A queued MappingNotify is
+        # drained by that first `_refresh_keymap`, which bumps the generation.
+        self.gui._pinned_group = (1, self.module.time.monotonic())
+        self.gui._read_active_group = lambda: 0  # the replacement moved it to 0
+        self.gui._display.switch_layout({24: [0x71, 0x51]})  # queue the notify
+        self.gui._resolve_char("q")
+        self.assertEqual(
+            self.gui._pinned_group[0], 0, "the initial-drain map change did not repin"
+        )
+
+    def test_a_transient_width_fetch_failure_is_not_cached_for_the_generation(self):
+        # A transient server width-fetch drop (extension NOT confirmed absent)
+        # must not poison the generation: the next character retries rather than
+        # typing width-blind until the layout changes.
+        self.gui._xkb_connection_unavailable = False
+        self.gui._rule_names = lambda: None  # no RMLVO -> libxkbcommon gives None too
+        with mock.patch.object(
+            self.gui, "_server_level_counts", return_value=None
+        ) as fetch:
+            self.assertIsNone(self.gui._level_counts())
+            self.assertNotEqual(
+                self.gui._level_counts_generation,
+                self.gui._keymap_generation,
+                "a transient failure was committed for the generation",
+            )
+            self.gui._level_counts()  # next character
+            self.assertEqual(fetch.call_count, 2, "transient failure was not retried")
+
+    def test_a_confirmed_absent_extension_is_cached_for_the_generation(self):
+        # A confirmed-absent extension is definitive: the fallback answer is
+        # committed for the generation and not re-fetched per character.
+        self.gui._xkb_connection_unavailable = True
+        self.gui._rule_names = lambda: None
+        with mock.patch.object(
+            self.gui, "_server_level_counts", return_value=None
+        ) as fetch:
+            self.gui._level_counts()
+            self.assertEqual(
+                self.gui._level_counts_generation,
+                self.gui._keymap_generation,
+                "a confirmed-absent extension was not cached for the generation",
+            )
+            self.gui._level_counts()  # same generation
+            self.assertEqual(
+                fetch.call_count, 1, "confirmed-absent re-fetched per char"
+            )
+
+    def test_altgr_width_source_names_the_live_source(self):
+        # The diagnostic `debug`/`doctor` read: server widths present -> server;
+        # absent but libxkbcommon present -> libxkbcommon; neither -> the
+        # reduced-guarantee flattened-core-map fallback.
+        with mock.patch.object(
+            self.gui, "_server_level_counts", return_value={(24, 0): 4}
+        ):
+            got = self.gui.altgr_width_source()
+        self.assertEqual(got["source"], "server XkbGetMap")
+        self.assertTrue(got["server_xkbgetmap"])
+        self.assertFalse(got["reduced_guarantee"])
+
+        with mock.patch.object(self.gui, "_server_level_counts", return_value=None):
+            with mock.patch("pyguitest.xkb.available", return_value=True):
+                got = self.gui.altgr_width_source()
+            self.assertIn("libxkbcommon", got["source"])
+            self.assertFalse(got["reduced_guarantee"])
+
+            with mock.patch("pyguitest.xkb.available", return_value=False):
+                got = self.gui.altgr_width_source()
+            self.assertTrue(got["reduced_guarantee"])
+            self.assertIn("reduced guarantee", got["source"])
+
+    def test_the_xkb_map_wire_parse_reads_the_measured_layout(self):
+        """The byte layout from XKBproto.h, pinned entry for entry.
+
+        A types section of two types -- two levels with one map entry, four
+        levels with two map entries *and* a preserve block, which is the
+        variable part that would silently skew every later offset if the
+        stride were wrong -- then a syms section of two keys whose type
+        indices cross-reference them. Validated against the live wire on
+        Fedora 45 and GhostBSD 26.1 (us, us(intl), us,de, us,ru): the parse
+        consumed the real replies to the exact byte and agreed with
+        libxkbcommon everywhere both had an answer.
+        """
+        types = b"".join(
+            [
+                # type 0: numLevels=2, 1 map entry, no preserve
+                struct.pack("=BBHBBBB", 0, 0, 0, 2, 1, 0, 0) + b"\0" * 8,
+                # type 1: numLevels=4, 2 map entries, preserve -> 2 mods descs
+                struct.pack("=BBHBBBB", 0, 0, 0, 4, 2, 1, 0) + b"\0" * 16 + b"\0" * 8,
+            ]
+        )
+        syms = b"".join(
+            [
+                # keycode 10: groups [type1, type0], 2 groups. Xorg pads the
+                # sym array to width x groups -- 4 x 2 = 8 slots here, not
+                # the 4 + 2 the two types actually hold -- so the fixture
+                # carries the padded count a real reply does, and a parser
+                # skipping by anything but nSyms lands mid-structure.
+                struct.pack("=BBBBBBH", 1, 0, 0, 0, 2, 4, 8) + b"\0" * 32,
+                # keycode 11: group [type0], 1 group, 2 syms
+                struct.pack("=BBBBBBH", 0, 7, 7, 7, 1, 2, 2) + b"\0" * 8,
+            ]
+        )
+        widths = self.module._parse_xkb_map_widths(
+            types + syms, n_types=2, first_key_sym=10, n_key_syms=2
+        )
+        self.assertEqual(widths, {(10, 0): 4, (10, 1): 2, (11, 0): 2})
+
+    def test_the_xkb_map_wire_parse_skips_an_unknown_type_index(self):
+        # One two-level type, and a key whose second group names type 5 --
+        # not in the reply. That group gets no width (unknown, so the
+        # resolver's fallback applies) rather than a wrong one or a crash.
+        types = struct.pack("=BBHBBBB", 0, 0, 0, 2, 0, 0, 0)
+        syms = struct.pack("=BBBBBBH", 0, 5, 0, 0, 2, 2, 2) + b"\0" * 8
+        widths = self.module._parse_xkb_map_widths(
+            types + syms, n_types=1, first_key_sym=24, n_key_syms=1
+        )
+        self.assertEqual(widths, {(24, 0): 2})
 
     def test_a_character_in_another_keyboard_group_is_refused_by_name(self):
         # The other half of the same flattening. Index 2 and 3 are keyboard

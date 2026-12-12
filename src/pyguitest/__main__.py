@@ -146,6 +146,19 @@ def _doctor() -> int:
                 extension_state=_extension_state(gui.environment),
             )
         )
+        widths = _x11_altgr_widths(gui)
+        if widths and widths["reduced_guarantee"]:
+            # doctor is "what to install": only speaks here when the reduced
+            # path is actually the one left -- neither the server's XKB map
+            # nor libxkbcommon available, essentially never on a real X11
+            # session -- in which case libxkbcommon is the thing to install.
+            print()
+            print(
+                "libxkbcommon -- neither the X server's XKB map nor "
+                "libxkbcommon\n  is available, so AltGr characters on an "
+                "asymmetric multi-layout\n  keyboard can mistype; installing "
+                "libxkbcommon restores full accuracy"
+            )
     return 0
 
 
@@ -262,6 +275,10 @@ def _debug_data(gui) -> dict:
         "capabilities_report": gui.capabilities.report(),
         "backend_report": backend_report() if callable(backend_report) else None,
         "focus_tracking": _focus_tracking(gui),
+        # X11 only: which source supplies the per-key AltGr group widths, and
+        # so whether the reduced-guarantee flattened-core-map fallback could be
+        # reached here. None off X11. See _x11_altgr_widths.
+        "x11_altgr_widths": _x11_altgr_widths(gui),
         # Reported on every desktop, not only where a hint fires for it.
         # `doctor` warns about this on KDE alone, because that is the only
         # place it was observed to break anything (see hints.py) -- but the
@@ -281,6 +298,26 @@ def _debug_data(gui) -> dict:
         # session.assistive_technology_enabled.
         "assistive_technology": assistive_technology_enabled(),
     }
+
+
+def _x11_altgr_widths(gui) -> dict | None:
+    """The X11 AltGr width source on this host, or None off X11.
+
+    Names whether the reduced-guarantee fallback -- the flattened core map,
+    reached only when BOTH the X server's XKB map and libxkbcommon are
+    unavailable -- could be live here. See x11.X11Backend.altgr_width_source.
+    None when the active backend is not X11 (the question does not arise) or
+    the probe cannot run.
+    """
+    members = getattr(gui.backend, "members", [gui.backend])
+    member = next((m for m in members if getattr(m, "name", None) == "x11"), None)
+    probe = getattr(member, "altgr_width_source", None)
+    if not callable(probe):
+        return None
+    try:
+        return probe()
+    except Exception:  # noqa: BLE001 -- diagnostics never fail the report
+        return None
 
 
 def _focus_tracking(gui) -> bool | None:
@@ -439,6 +476,18 @@ def _format_debug(data: dict) -> str:
                 None: "toolkit-accessibility not readable (no PyGObject, or no "
                 "GNOME schemas installed)",
             }[data["toolkit_accessibility"]]
+        )
+    widths = data.get("x11_altgr_widths")
+    if widths:
+        lines.append(
+            "altgr widths "
+            + widths["source"]
+            + (
+                " -- an asymmetric multi-layout keyboard (a narrow us beside a "
+                "wider de) may mistype AltGr; install libxkbcommon to restore it"
+                if widths["reduced_guarantee"]
+                else ""
+            )
         )
     if data["backend_report"]:
         lines.append("")

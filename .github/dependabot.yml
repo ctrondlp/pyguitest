@@ -1,0 +1,17 @@
+# Watches the GitHub Actions this repo's workflows run and opens a PR when
+# one of them releases. The publish job can mint a PyPI credential via OIDC
+# (Trusted Publishing), so the actions it executes deserve the same scrutiny
+# a dependency bump gets -- and these are deliberately version-tag pins, not
+# hash pins, so this watcher is what keeps them current and reviewed.
+#
+# Scoped to Actions only: the runtime has no pinned dependencies worth
+# tracking here, and the dev extra is floor-pinned in pyproject.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      # Monday morning, so a bump lands at the start of a week, not during
+      # a release.
+      day: monday

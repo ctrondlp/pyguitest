@@ -833,7 +833,7 @@ class TestScaledOutputRegions(unittest.TestCase):
         # its coordinates: region (10, 20, 30, 40) is buffer rectangle
         # (20, 40, 60, 80), and the caller gets that physical crop -- the
         # honest pixels the buffer holds, not a resample.
-        backend, conn = self._backend({1: _output(0, 0, 1920, 1080, scale=2)})
+        backend, _conn = self._backend({1: _output(0, 0, 1920, 1080, scale=2)})
         with mock.patch(
             "pyguitest.backends.cosmic._crop_bgra", wraps=_crop_bgra
         ) as crop:

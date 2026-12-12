@@ -51,7 +51,7 @@ def attempt(label, drawable, x, y, w, h, fmt=X.ZPixmap, mask=0xFFFFFFFF):
             f"OK   {label:<42} depth={r.depth} bytes={len(data)} (stride={stride:.2f})"
         )
         return True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - diagnostic script: report what failed and keep going
         print(f"FAIL {label:<42} {type(exc).__name__}: {exc}")
         return False
 
@@ -74,11 +74,11 @@ for child in root.query_tree().children:
     try:
         a = child.get_attributes()
         cg = child.get_geometry()
-    except Exception:
+    except Exception:  # noqa: BLE001,S112 - diagnostic script: report what failed and keep going
         continue
     try:
         cls = child.get_wm_class()
-    except Exception:
+    except Exception:  # noqa: BLE001 - diagnostic script: report what failed and keep going
         cls = None
     print(
         f"     id=0x{child.id:<9x} {cg.width:>5}x{cg.height:<5} depth={cg.depth:<3} "
@@ -111,5 +111,5 @@ for i in range(d.screen_count()):
         sg = s.root.get_geometry()
         ok = attempt(f"screen {i} root 1x1", s.root, 0, 0, 1, 1)
         print(f"     screen {i} root=0x{s.root.id:x} {sg.width}x{sg.height} ok={ok}")
-    except Exception:
+    except Exception:  # noqa: BLE001 - diagnostic script: report what failed and keep going
         traceback.print_exc()

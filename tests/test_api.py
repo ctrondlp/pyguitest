@@ -4383,7 +4383,7 @@ class TestPublicExports(unittest.TestCase):
         ):
             try:
                 mod = importlib.import_module(mod_info.name)
-            except Exception:  # noqa: BLE001 - a backend whose deps are absent
+            except Exception:  # noqa: BLE001,S112 - a backend whose deps are absent
                 continue
             for name, obj in vars(mod).items():
                 if (

@@ -22,6 +22,7 @@ import contextlib
 import os
 import time
 import warnings
+from typing import ClassVar
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import (
@@ -40,7 +41,7 @@ def _evdev():
     """Import python-evdev, or return None when it is absent."""
     try:
         from evdev import AbsInfo, UInput, ecodes
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return UInput, AbsInfo, ecodes
 
@@ -193,7 +194,7 @@ class UinputBackend(GUIBackend):
     name = "uinput"
     keymap_safe = False
 
-    MODIFIER_KEYS = {
+    MODIFIER_KEYS: ClassVar = {
         "^": "LEFTCTRL",
         "%": "LEFTALT",
         "+": "LEFTSHIFT",
@@ -203,7 +204,7 @@ class UinputBackend(GUIBackend):
     """send_keys()'s modifiers, in evdev names. `&` (AltGr) is conventionally
     the right Alt key rather than a distinct keysym, unlike on X11."""
 
-    KEY_ALIASES = {
+    KEY_ALIASES: ClassVar = {
         "BAC": "BACKSPACE", "BS": "BACKSPACE", "BKS": "BACKSPACE",
         "CAP": "CAPSLOCK", "DEL": "DELETE", "DOWN": "DOWN",
         "END": "END", "ENT": "ENTER", "ESC": "ESC",
@@ -374,7 +375,7 @@ class UinputBackend(GUIBackend):
 
     # -- pointer -----------------------------------------------------------
 
-    _BUTTONS = {1: "BTN_LEFT", 2: "BTN_MIDDLE", 3: "BTN_RIGHT"}
+    _BUTTONS: ClassVar = {1: "BTN_LEFT", 2: "BTN_MIDDLE", 3: "BTN_RIGHT"}
 
     def _button(self, button):
         """Translate an X11-style button number to its evdev code."""

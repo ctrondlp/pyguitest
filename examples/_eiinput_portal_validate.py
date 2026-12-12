@@ -138,7 +138,7 @@ def preflight(command: list[str]) -> bool:
 
     try:
         from libei import portal
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - example: report what failed and keep going
         check(False, f"import libei.portal -- {exc}")
         return False
     check(True, "libei.portal imports")
@@ -147,7 +147,7 @@ def preflight(command: list[str]) -> bool:
         import libei
 
         version = getattr(libei, "__version__", "unknown")
-    except Exception:
+    except Exception:  # noqa: BLE001 - example: report what failed and keep going
         version = "unknown"
     print(f"        python-libei {version}")
 
@@ -162,7 +162,7 @@ def preflight(command: list[str]) -> bool:
         eiinput.LibeiBackend(restore_token="not-a-real-token", persist_mode=0)
     except ValueError:
         check(True, "a restore_token with persist_mode=NONE is refused (no D-Bus)")
-    except Exception as exc:  # pragma: no cover - live-only path
+    except Exception as exc:  # pragma: no cover  # noqa: BLE001 - live-only path
         check(False, f"expected ValueError from the persist guard, got {exc!r}")
     else:  # pragma: no cover - live-only path
         check(False, "the persist guard did not fire -- a token would be spent")
@@ -308,7 +308,7 @@ def frame_names(gui):
     """
     try:
         return {e.node for e in gui.elements(role="frame")}
-    except Exception:
+    except Exception:  # noqa: BLE001 - example: report what failed and keep going
         return set()
 
 
@@ -369,7 +369,7 @@ def find_text_element(gui, frame):
     for role in ("text", "document text", "document frame", "entry"):
         try:
             return gui.element(role=role, within=frame)
-        except Exception:
+        except Exception:  # noqa: BLE001,S112 - example: report what failed and keep going
             continue
     roles = sorted({e.role for e in gui.elements(within=frame)})
     print(f"        no text-like element; roles present: {', '.join(roles) or 'none'}")
@@ -410,14 +410,14 @@ def pointer_target(gui, before) -> tuple[tuple[int, int], bool]:
             if width > 2 * HOT_CORNER and height > 2 * HOT_CORNER:
                 return (x + width // 2, y + height // 2), True
             print(f"        window extents ({x}, {y}, {width}, {height}) are unusable")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - example: report what failed and keep going
             print(f"        geometry unavailable: {exc}")
     try:
         screen = gui.screens()[0]
         candidate = (screen.width // 2, screen.height // 2)
         print(f"        no window rectangle; using the screen centre {candidate}")
         return candidate, False
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - example: report what failed and keep going
         print(f"        no screen size either ({exc}); using {BLIND_POINT}")
         return BLIND_POINT, False
 
@@ -469,7 +469,7 @@ def focus_editor(gui, window, before, attempts: int = 2) -> bool:
     for attempt in range(attempts):
         try:
             gui.activate_window(window)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - example: report what failed and keep going
             print(f"        activate_window failed: {exc}")
         if gui.wait_until(
             lambda: is_active(gui, window, before), timeout=3.0, interval=0.25

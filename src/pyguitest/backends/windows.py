@@ -1620,7 +1620,7 @@ class KdotoolBackend(_WindowBackend):
         """
         try:
             return (self._runner(["kdotool", "getwindowname", handle]) or "").strip()
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return ""
 
     def _lines(self, argv):
@@ -1742,7 +1742,7 @@ class KdotoolBackend(_WindowBackend):
             return (
                 self._runner(["kdotool", "getwindowclassname", handle]) or ""
             ).strip()
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return ""
 
 

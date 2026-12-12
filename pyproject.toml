@@ -221,6 +221,14 @@ macos = ["pyobjc-framework-ApplicationServices; sys_platform == 'darwin'",
                                    # the same capability as `screencapture`,
                                    # which ships with the OS.
 dev   = ["pytest>=7", "ruff>=0.6", "mypy>=1.11",
+         # Here and not only in CI because the floor in
+         # [tool.coverage.report] is part of the gate scripts/pre-commit-test.sh
+         # runs, and a floor nobody can reproduce locally is a floor that gets
+         # raised blind. The [toml] extra is what lets coverage read that
+         # config on 3.10. shellcheck and actionlint stay out of this extra
+         # (CI pins them in the lint job) so a wheel missing for one platform
+         # cannot break the suite everywhere to gate two Linux-only files.
+         "coverage[toml]>=7.0",
          "python-dbusmock>=0.30"]  # tests/test_portal_dbusmock.py: PortalBackend
                                    # against a real, private D-Bus session bus.
                                    # Also needs dbus-python and real PyGObject
@@ -279,6 +287,20 @@ select = [
     "RET",      # return consistency
     "ARG",      # unused arguments
     "C901",     # cyclomatic complexity
+    # The failure mode this library has actually shipped: an exception
+    # swallowed into "this desktop cannot do that". Every backend is
+    # probe-and-degrade, so a blind `except` is often exactly right -- at a
+    # thread boundary, around an accessible object that can go stale, over a
+    # D-Bus call that may time out -- and most such catches already carry a
+    # `# noqa: BLE001 - <reason>`. What was missing is the gate that makes a
+    # NEW blind except argue for itself in the same breath as its neighbours.
+    "BLE",      # blind except
+    # The narrower silent-swallow shapes, enabled for the same reason: a
+    # bare `except: pass` / `except: continue` that records nothing is the
+    # one thing a probe-and-degrade library must not add without a word.
+    "S110",     # try-except-pass
+    "S112",     # try-except-continue
+    "RUF",      # ruff's own rules; RUF100 below keeps every noqa honest
 ]
 ignore = [
     "D203",    # incompatible with D211; keep no blank line before class docstring
@@ -286,6 +308,14 @@ ignore = [
     "D401",    # properties read better as noun phrases than imperatives
     "B027",    # GUIBackend.close is an intentional optional hook, not abstract
     "D105",    # __enter__/__exit__ and friends document themselves
+    # Declined on the merits for the whole tree, not left to per-site
+    # directives, because the judgment is about the tree and not ten lines.
+    "RUF005",  # explicit `a + [x] + b` reads plainer than the `[*a, x, *b]`
+               # splat, and the intermediate list it warns about is nothing
+               # in a generator that emits each line once
+    "RUF022",  # `__all__` is grouped to carry information -- a base exception
+               # before its subclasses, families together -- which sorting
+               # would destroy
 ]
 
 [tool.ruff.lint.mccabe]
@@ -315,11 +345,40 @@ convention = "pep257"
     "B018",                        # bare attribute access asserts a raise
     "SIM117",                      # nested with-blocks read better in tests
     "D100", "D101", "D102", "D103", "D104", "D107",
+    # A fake's class-level dict/list is a fixture, not a subclass-override
+    # contract -- the thing RUF012's ClassVar annotation documents. Requiring
+    # the annotation on every stand-in's attribute table is noise here.
+    "RUF012",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# A deprecation is an error: this is how a Python 3.15/3.16 removal gets
+# found here, before a user's interpreter finds it. One ignore, and it is
+# not ours: PyGObject 3.58's gi/events.py touches asyncio APIs slated for
+# removal in 3.16, and `gi` is what the atspi, portal and kwinevents
+# backends import -- so the warnings come only from the two test modules
+# that import it. Module-scoped and dated on purpose; a blanket
+# ignore::DeprecationWarning would hide this package's own future removals.
+# Remove this when PyGObject ships a fix, and re-check those three backends.
+filterwarnings = [
+    "error::DeprecationWarning",
+    "default::DeprecationWarning:gi.events",
+]
+
+# What `coverage run -m pytest` measures: the package under src/, not the
+# test files. CI's test job and scripts/pre-commit-test.sh both run the
+# suite through this.
+[tool.coverage.run]
+source = ["src"]
+
+[tool.coverage.report]
+# A decay guard, not a target: it exists to catch a module arriving with no
+# tests at all, so it sits below the measured number (89% on 2026-12-10)
+# with room for an ordinary refactor to dip without going red. Raise it when
+# the gap has been comfortable for a while; never meet it by excluding files.
+fail_under = 85
 
 
 [tool.mypy]

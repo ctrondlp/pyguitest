@@ -142,6 +142,7 @@ fi
 
 SWAY_PID=""
 
+# shellcheck disable=SC2329 # installed as an EXIT/INT trap, invoked by the shell
 cleanup() {
     local status=$?
     if [[ -n $SWAY_PID ]] && kill -0 "$SWAY_PID" 2>/dev/null; then
@@ -156,7 +157,7 @@ cleanup() {
     [[ -n ${SWAYSOCK:-} ]] && rm -f "$SWAYSOCK"
     ((LOG_IS_TEMP)) && rm -f "$LOG"
     ((OWN_RUNTIME)) && rm -rf "$XDG_RUNTIME_DIR"
-    return $status
+    return "$status"
 }
 trap cleanup EXIT
 

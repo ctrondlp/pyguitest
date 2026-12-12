@@ -107,8 +107,20 @@ unset _python
 
 # name|command. Run from the repository root, via eval, so the quoting here
 # is ordinary shell quoting.
+# SC2054: the commas shellcheck sees are inside the comments in this array,
+# not element separators -- it mis-tokenizes a comment within an array literal.
+# shellcheck disable=SC2054
 CHECKS=(
-    "tests|$PYTHON -m pytest -q"
+    # Under coverage so the `coverage` check below gates on the floor in
+    # pyproject's [tool.coverage.report]. The data file lands at the root
+    # as a gitignored .coverage -- which is what `coverage report` reads.
+    "tests|$PYTHON -m coverage run -m pytest -q"
+    "coverage|$PYTHON -m coverage report"
+    # shellcheck and actionlint are optional tools, not pip deps, so they
+    # carry a guard: a machine without them reports SKIP, the same contract
+    # --full's build check has, rather than failing the whole gate.
+    "shell|shellcheck scripts/*.sh|needs_shellcheck|shellcheck"
+    "actions|actionlint|needs_actionlint|actionlint"
     "ruff|$RUFF check src tests examples scripts"
     # `docs` is here because CI checks it: ruff formats the python blocks
     # inside the markdown, and a snippet reformatted there fails the same
@@ -196,6 +208,7 @@ command -v "$PYTHON" >/dev/null || missing+=("$PYTHON")
 command -v "$RUFF" >/dev/null || missing+=("$RUFF")
 "$PYTHON" -c 'import pytest' 2>/dev/null || missing+=("pytest (for $PYTHON)")
 "$PYTHON" -c 'import mypy' 2>/dev/null || missing+=("mypy (for $PYTHON)")
+"$PYTHON" -c 'import coverage' 2>/dev/null || missing+=("coverage (for $PYTHON)")
 if ((${#missing[@]})); then
     printf '%spre-commit-test.sh: not installed:%s %s\n' "$RED" "$RESET" "${missing[*]}" >&2
     echo "install with: pip install --user pytest ruff mypy" >&2
@@ -228,14 +241,17 @@ LOGDIR="$(mktemp -d "${TMPDIR:-/tmp}/pyguitest-checks.XXXXXX")"
 # version banner decides whether the name found is really ImageMagick. Nothing
 # reaches this check that the suite's own setUp would not have selected a
 # moment later, and a name collision cannot claim a check ran.
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 _says_imagemagick() {
     local path
     path="$(command -v "$1" 2>/dev/null)" || return 1
     [[ $("$path" -version 2>/dev/null) == *ImageMagick* ]]
 }
 
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 needs_imagemagick() { _says_imagemagick compare || _says_imagemagick magick; }
 
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 needs_portal() {
     "$PYTHON" -c 'import dbus, dbusmock, gi' 2>/dev/null || return 1
     # dbusmock starts a *private* bus per test case whether or not this shell
@@ -251,13 +267,20 @@ needs_portal() {
     [[ ${DBUS_SESSION_BUS_ADDRESS:-} ]] || command -v dbus-run-session >/dev/null
 }
 
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 needs_build() { "$PYTHON" -c 'import build, twine' 2>/dev/null; }
+
+# shellcheck disable=SC2329 # invoked by name from the CHECKS table, via "$guard"
+needs_shellcheck() { command -v shellcheck >/dev/null 2>&1; }
+# shellcheck disable=SC2329 # invoked by name from the CHECKS table, via "$guard"
+needs_actionlint() { command -v actionlint >/dev/null 2>&1; }
 
 # Run a suite that skips *itself* when its backend is missing, and fail if it
 # did. Skipping is right on a laptop and wrong here: CI's imagemagick and
 # portal jobs exist for the case where nothing was installed for them, and a
 # green run that silently proved nothing is worse than a red one. This is
 # CI's `grep -q skipped`, adapted to a script that cannot use `::error::`.
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 must_not_skip() {
     local out status=0
     out="$("$@" 2>&1)" || status=$?
@@ -274,11 +297,13 @@ must_not_skip() {
 # tests/__init__.py, and 3.14 refuses to resolve the name -- a
 # ModuleNotFoundError that reads like a missing file rather than a bad
 # invocation. Both jobs in CI use -p for the same reason.
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 check_imagemagick() {
     must_not_skip env PYTHONPATH=src "$PYTHON" -m unittest discover \
         -s tests -p test_imagesearch.py -v
 }
 
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 check_portal() {
     local -a runner=("$PYTHON")
     [[ ${DBUS_SESSION_BUS_ADDRESS:-} ]] || runner=(dbus-run-session -- "$PYTHON")
@@ -289,6 +314,7 @@ check_portal() {
 # CI's build job, minus the artifact upload. Everything happens in temporary
 # directories rather than in dist/, so a release artifact already sitting in
 # the tree is neither clobbered nor mistaken for this run's output.
+# shellcheck disable=SC2329 # invoked by name from a CHECKS table, via "$guard"/"$cmd"
 check_build() {
     local dist outer status=0
     dist="$(mktemp -d "${TMPDIR:-/tmp}/pyguitest-build.XXXXXX")" || return 1

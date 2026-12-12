@@ -53,7 +53,7 @@ def _gio():
 
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return Gio
 
@@ -165,7 +165,7 @@ def layout_size():
     """
     try:
         monitors = logical_monitors(read())
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     if not monitors:
         return None

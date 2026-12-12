@@ -34,9 +34,10 @@ gets you everywhere else.
 
 import contextlib
 import os
+import struct
 import tempfile
 import time
-from typing import Literal
+from typing import ClassVar, Literal
 
 from .. import png as _png
 from ..capabilities import Capability, CapabilitySet
@@ -120,7 +121,7 @@ def _xlib():
         from Xlib import XK, X, display
         from Xlib.ext import xtest
         from Xlib.protocol import event
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     for group in _KEYSYM_GROUPS:
         with contextlib.suppress(Exception):
@@ -169,6 +170,164 @@ XKB reuses bits 13-14 of the 16-bit core state for the group index
 that state in its `mask` field. So the active group is readable with a core
 request and no XKB one -- which is the whole point: see `_read_active_group`
 for why issuing `XkbUseExtension` here would break the keymap refresh."""
+
+_XKB_USE_CORE_KBD = 0x0100
+"""XkbUseCoreKbd: the device spec meaning "the core keyboard"."""
+
+_MAPPING_POINTER = 2
+"""`MappingNotify.request` for a pointer-button remap (vs 0 modifier, 1
+keyboard). The protocol integer rather than `X.MappingPointer` so the keymap
+drain does not depend on that attribute existing; see `_refresh_keymap`."""
+
+
+def _xkb_map_requests():
+    """`XkbUseExtension` and `XkbGetMap`, declared against `Xlib.protocol.rq`.
+
+    python-xlib 0.33 ships no XKB extension module, so the two requests the
+    per-key group widths need are declared here, the same way the shipped
+    extensions are written. Field layouts are byte-for-byte from
+    `XKBproto.h`'s `xkbGetMapReq` (28 bytes) and `xkbGetMapReply` (40-byte
+    header); the variable sections after the header come back raw through
+    `rq.Binary` and are taken apart by `_parse_xkb_map_widths`, because their
+    shape depends on per-entry counts no `rq.Struct` can express.
+
+    Built lazily and cached by the caller rather than at import, because
+    `rq.Struct` construction needs Xlib imported and this module is
+    importable on a machine with no python-xlib at all.
+    """
+    xlib = _xlib()
+    if xlib is None:
+        return None
+    try:
+        from Xlib.protocol import rq
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+        return None
+
+    class UseExtension(rq.ReplyRequest):
+        _request = rq.Struct(
+            rq.Card8("opcode"),
+            rq.Opcode(0),
+            rq.RequestLength(),
+            rq.Card16("wanted_major"),
+            rq.Card16("wanted_minor"),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Card8("supported"),
+            rq.Card16("sequence_number"),
+            rq.ReplyLength(),
+            rq.Card16("server_major"),
+            rq.Card16("server_minor"),
+            rq.Pad(20),
+        )
+
+    class GetMap(rq.ReplyRequest):
+        _request = rq.Struct(
+            rq.Card8("opcode"),
+            rq.Opcode(8),
+            rq.RequestLength(),
+            rq.Card16("device_spec"),
+            rq.Card16("full"),
+            rq.Card16("partial"),
+            rq.Card8("first_type"),
+            rq.Card8("n_types"),
+            rq.Card8("first_key_sym"),
+            rq.Card8("n_key_syms"),
+            rq.Card8("first_key_act"),
+            rq.Card8("n_key_acts"),
+            rq.Card8("first_key_behavior"),
+            rq.Card8("n_key_behaviors"),
+            rq.Card16("virtual_mods"),
+            rq.Card8("first_key_explicit"),
+            rq.Card8("n_key_explicit"),
+            rq.Card8("first_mod_map_key"),
+            rq.Card8("n_mod_map_keys"),
+            rq.Card8("first_vmod_map_key"),
+            rq.Card8("n_vmod_map_keys"),
+            rq.Pad(2),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Card8("device_id"),
+            rq.Card16("sequence_number"),
+            rq.ReplyLength(),
+            rq.Pad(2),
+            rq.Card8("min_key_code"),
+            rq.Card8("max_key_code"),
+            rq.Card16("present"),
+            rq.Card8("first_type"),
+            rq.Card8("n_types"),
+            rq.Card8("total_types"),
+            rq.Card8("first_key_sym"),
+            rq.Card16("total_syms"),
+            rq.Card8("n_key_syms"),
+            rq.Card8("first_key_act"),
+            rq.Card16("total_acts"),
+            rq.Card8("n_key_acts"),
+            rq.Card8("first_key_behavior"),
+            rq.Card8("n_key_behaviors"),
+            rq.Card8("total_key_behaviors"),
+            rq.Card8("first_key_explicit"),
+            rq.Card8("n_key_explicit"),
+            rq.Card8("total_key_explicit"),
+            rq.Card8("first_mod_map_key"),
+            rq.Card8("n_mod_map_keys"),
+            rq.Card8("total_mod_map_keys"),
+            rq.Card8("first_vmod_map_key"),
+            rq.Card8("n_vmod_map_keys"),
+            rq.Card8("total_vmod_map_keys"),
+            rq.Pad(1),
+            rq.Card16("virtual_mods"),
+            rq.Binary("data"),
+        )
+
+    return UseExtension, GetMap
+
+
+def _parse_xkb_map_widths(data, n_types, first_key_sym, n_key_syms):
+    """`{(keycode, group): levels}` out of an XkbGetMap reply's raw sections.
+
+    `data` is the bytes after the 40-byte reply header, for a request whose
+    `full` mask asked for exactly key types and key syms -- so the sections
+    arrive in mask-bit order: the types, then the sym maps. Per
+    `XKBproto.h`: a type is an 8-byte `xkbKeyTypeWireDesc` (its `numLevels`
+    is the width this whole exercise is for) followed by `nMapEntries`
+    8-byte map entries and, when `preserve` is set, `nMapEntries` 4-byte
+    mods descriptors; a sym map is an 8-byte `xkbSymMapWireDesc` -- the four
+    per-group key-type indices, the group count in `groupInfo`'s low nibble
+    -- followed by `nSyms` 4-byte keysyms, which are skipped: the widths are
+    the point, the flattened syms are already read elsewhere.
+
+    A key's group width is the `numLevels` of the type its `ktIndex[group]`
+    names. Validated against libxkbcommon's `group_level_counts` on Fedora
+    45 and GhostBSD 26.1 across `us`, `us(intl)`, `us,de` and `us,ru`: every
+    entry both produce agrees, the parse consumes the sections to the exact
+    byte, and the one difference is a sym-less key the server defines and
+    the RMLVO compile omits -- the server being *more* complete, which is
+    the reason to ask it first.
+
+    Native byte order throughout: python-xlib always connects in the
+    client's own order, so the raw sections arrive in it too.
+    """
+    offset = 0
+    type_levels = []
+    for _ in range(n_types):
+        (_mask, _real, _virtual, num_levels, n_map, preserve, _pad) = (
+            struct.unpack_from("=BBHBBBB", data, offset)
+        )
+        offset += 8 + n_map * 8 + (n_map * 4 if preserve else 0)
+        type_levels.append(num_levels)
+    widths = {}
+    for i in range(n_key_syms):
+        kt0, kt1, kt2, kt3, group_info, _width, n_syms = struct.unpack_from(
+            "=BBBBBBH", data, offset
+        )
+        offset += 8 + n_syms * 4
+        keycode = first_key_sym + i
+        for group, kt_index in enumerate((kt0, kt1, kt2, kt3)[: group_info & 0x0F]):
+            if kt_index < len(type_levels):
+                widths[(keycode, group)] = type_levels[kt_index]
+    return widths
 
 
 # The operations carried out by a window manager rather than by the X server,
@@ -314,9 +473,32 @@ class X11Backend(GUIBackend):
         if not self._display.query_extension("XTEST"):
             self._display.close()
             raise BackendUnavailable("the X server has no XTEST extension")
+        # The name the primary connection actually resolved to, kept so
+        # `_xkb_connection` opens its side connection to the *same server*.
+        # Asked of the live connection rather than copied from the argument:
+        # the argument is usually None ("use $DISPLAY"), and $DISPLAY can be
+        # rewritten under a long-lived process -- a side connection resolved
+        # later would then reach a different server, and widths read there
+        # would authorize keys injected here. The argument stays as the
+        # fallback for a display object that cannot say (a test stub).
+        try:
+            self._display_name = self._display.get_display_name()
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+            self._display_name = display_name
+        # The XKB side connection: (display, major opcode, GetMap class)
+        # once it has been opened and XkbUseExtension accepted, None before
+        # the first use. The "tried and cannot" case is the separate flag so
+        # a server without XKB is asked exactly once.
+        self._xkb_connection_state: tuple | None = None
+        self._xkb_connection_unavailable = False
 
     def close(self):
-        """Close the X display connection."""
+        """Close the X display connection, and the XKB side connection."""
+        if self._xkb_connection_state is not None:
+            side, _opcode, _get_map = self._xkb_connection_state
+            with contextlib.suppress(Exception):
+                side.close()
+            self._xkb_connection_state = None
         self._display.close()
 
     @property
@@ -472,7 +654,7 @@ class X11Backend(GUIBackend):
             # answers None, and both mean the manager is not there any more.
             handle = self._display.create_resource_object("window", owner.value[0])
             confirm = handle.get_full_property(atom, self._X.AnyPropertyType)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return False
         if confirm is None or not confirm.value:
             return False
@@ -584,7 +766,7 @@ class X11Backend(GUIBackend):
             width, height = screen.width_in_pixels, screen.height_in_pixels
             try:
                 geometry = screen.root.get_geometry()
-            except Exception:
+            except Exception:  # noqa: BLE001,S110 - best-effort; the failure is handled here, not propagated
                 pass
             else:
                 width, height = geometry.width, geometry.height
@@ -679,9 +861,16 @@ class X11Backend(GUIBackend):
                     self._display.refresh_keyboard_mapping(event)
                     # A keymap change is the one thing that moves the layout,
                     # so the cached per-key group widths are recomputed after
-                    # it and not before; see `_level_counts`.
-                    self._keymap_generation += 1
-        except Exception:
+                    # it and not before; see `_level_counts`. A *pointer*
+                    # remap carries the same event type but leaves the keyboard
+                    # map untouched -- counting it would let one stray
+                    # `MappingPointer` arriving during a resolve attempt raise
+                    # a keymap-churn refusal for a character whose map never
+                    # moved -- so the pointer mapping is refreshed but does not
+                    # bump the generation. Keyboard and modifier mappings do.
+                    if getattr(event, "request", None) != _MAPPING_POINTER:
+                        self._keymap_generation += 1
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return
 
     def _keycode(self, key):
@@ -859,11 +1048,11 @@ class X11Backend(GUIBackend):
         if self._xkb_present is None:
             try:
                 self._xkb_present = bool(self._display.query_extension("XKEYBOARD"))
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
                 self._xkb_present = False
         return self._xkb_present
 
-    _CORE_GROUP1_LEVELS = {
+    _CORE_GROUP1_LEVELS: ClassVar = {
         0: (False, False),
         1: (True, False),
         4: (False, True),
@@ -889,7 +1078,7 @@ class X11Backend(GUIBackend):
     shift level, matched neither of its two cases, and typed the character
     at index 0 with no modifiers at all."""
 
-    _CORE_LEGACY_GROUP2_LEVELS = {
+    _CORE_LEGACY_GROUP2_LEVELS: ClassVar = {
         2: (False, True),
         3: (True, True),
     }
@@ -919,7 +1108,7 @@ class X11Backend(GUIBackend):
             if prop is None or not prop.value:
                 return None
             fields = bytes(prop.value).split(b"\x00")
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return None
         if len(fields) < 5:
             return None
@@ -936,48 +1125,254 @@ class X11Backend(GUIBackend):
             return ()
         return tuple(name for name in names[2].split(",") if name)
 
+    def _xkb_connection(self):
+        """(display, opcode, GetMap) for XKB requests, on their own connection.
+
+        None where the server or the machinery cannot provide it.
+        A connection of its own, never `self._display`, and that is the whole
+        design: `XkbUseExtension` -- which the protocol requires before any
+        other XKB request -- marks the issuing connection XKB-aware, and an
+        XKB-aware connection stops receiving the core `MappingNotify` that
+        `_refresh_keymap` and this module's caches depend on to follow a
+        layout switch (measured; see `_read_active_group`). Issued here, the
+        side connection goes XKB-aware and nothing is lost: nobody drains
+        events from it. Measured on GhostBSD 26.1 / Xorg that the primary
+        keeps refreshing while a second, XKB-initialized connection exists.
+
+        Opened once and kept; a failure is recorded so a server without
+        XKEYBOARD is asked exactly once rather than per keymap change.
+        """
+        if self._xkb_connection_unavailable:
+            return None
+        if self._xkb_connection_state is None:
+            built = _xkb_map_requests()
+            if built is None:
+                # No XKB request machinery in this python-xlib: a property of
+                # the installed library, not of the server, so it cannot clear
+                # for the life of the process -- record it and ask once.
+                self._xkb_connection_unavailable = True
+                return None
+            use_extension, get_map = built
+            try:
+                side = self._display_mod.Display(self._display_name)
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+                # Opening a second connection failed. That can be transient (a
+                # momentary descriptor or resource limit), so it is NOT
+                # recorded as permanent: a later `MappingNotify` reopens and
+                # asks again rather than pinning the fallback for the whole
+                # process over a hiccup. Only a *confirmed* missing or declined
+                # extension (below) sets the once-only flag.
+                return None
+            try:
+                info = side.query_extension("XKEYBOARD")
+                if info is None:
+                    # python-xlib returns None for an absent extension. The
+                    # server has no XKEYBOARD at all -- a fact that does not
+                    # change under a running server -- so the once-only flag
+                    # is right here.
+                    with contextlib.suppress(Exception):
+                        side.close()
+                    self._xkb_connection_unavailable = True
+                    return None
+                opcode = info.major_opcode
+                accepted = use_extension(
+                    display=side.display,
+                    opcode=opcode,
+                    wanted_major=1,
+                    wanted_minor=0,
+                )
+                # A server can decline the version in a normal reply rather
+                # than an error; a declined version is the same confirmed
+                # "cannot provide it" as a missing extension, so it too is
+                # recorded permanently.
+                if not accepted.supported:
+                    with contextlib.suppress(Exception):
+                        side.close()
+                    self._xkb_connection_unavailable = True
+                    return None
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+                # The connection opened and then setup failed for some other
+                # reason -- most likely it died mid-handshake. Close it rather
+                # than leak it (it was never stored, so `close()` would
+                # otherwise never see it) and treat it as transient: unlike a
+                # confirmed-absent extension this can clear, so the next
+                # keymap change reopens and asks again.
+                with contextlib.suppress(Exception):
+                    side.close()
+                return None
+            self._xkb_connection_state = (side, opcode, get_map)
+        return self._xkb_connection_state
+
+    def _server_level_counts(self):
+        """`{(keycode, group): levels}` from the server's own keymap, or None.
+
+        `XkbGetMap` for the key types and sym maps, parsed by
+        `_parse_xkb_map_widths`. This is the live map the server will resolve
+        every injected keystroke against -- not a reconstruction -- so it is
+        right even for a keymap loaded straight through `xkbcomp`, which
+        updates no `_XKB_RULES_NAMES` for a reconstruction to read. And it
+        needs nothing beyond the X connection this backend already has:
+        no libxkbcommon.
+
+        The reply is waited for with python-xlib's ordinary wait -- a
+        `select` with no timeout, exactly what every request on the primary
+        connection already uses, and against the *same* server the resolve
+        that calls this is already asking (`get_keyboard_mapping` and the
+        pointer read). A server that stopped answering would therefore
+        already hang that primary path; this side request adds no wait the
+        caller did not already have, so it is not separately bounded. A
+        connection that drops rather than hangs raises, and the handler below
+        discards the side connection and falls back.
+        """
+        connection = self._xkb_connection()
+        if connection is None:
+            return None
+        side, opcode, get_map = connection
+        try:
+            reply = get_map(
+                display=side.display,
+                opcode=opcode,
+                device_spec=_XKB_USE_CORE_KBD,
+                full=0x0003,  # XkbKeyTypesMask | XkbKeySymsMask
+                partial=0,
+                first_type=0,
+                n_types=0,
+                first_key_sym=0,
+                n_key_syms=0,
+                first_key_act=0,
+                n_key_acts=0,
+                first_key_behavior=0,
+                n_key_behaviors=0,
+                virtual_mods=0,
+                first_key_explicit=0,
+                n_key_explicit=0,
+                first_mod_map_key=0,
+                n_mod_map_keys=0,
+                first_vmod_map_key=0,
+                n_vmod_map_keys=0,
+            )
+            return _parse_xkb_map_widths(
+                bytes(reply.data),
+                reply.n_types,
+                reply.first_key_sym,
+                reply.n_key_syms,
+            )
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+            # A request that failed on an established connection most likely
+            # means the connection died. Drop it so the next keymap change
+            # reopens a fresh one and asks again, instead of pinning the
+            # fallback path until the process restarts; the once-only flag
+            # stays reserved for a server that has no XKB at all.
+            self._xkb_connection_state = None
+            with contextlib.suppress(Exception):
+                side.close()
+            return None
+
     def _level_counts(self):
-        """`{(keycode, group): levels}` for the current layout, or None.
+        """`{(keycode, group): levels}` for the current keymap, or None.
 
-        The authoritative per-key group widths, from libxkbcommon via
-        `xkb.group_level_counts`, which the flattened core map cannot supply
-        -- see there, and `_level_modifiers` for why a width decides whether a
-        core index belongs to the active group.
+        The authoritative per-key group widths the flattened core map cannot
+        supply -- see `_parse_xkb_map_widths`, and `_level_modifiers` for why
+        a width decides whether a core index belongs to the active group.
 
-        Computed from `_XKB_RULES_NAMES` and cached until the keymap changes:
-        `_refresh_keymap` bumps `_keymap_generation` on a keyboard
-        `MappingNotify`, and only a move there re-reads the property and
-        recompiles. So the common path -- character after character under one
-        layout -- spends no round trip here at all, which is the whole point
-        of not reading the rules property per character. The RMLVO is still
-        compared, so a notify that left the names unchanged reuses the dict.
+        **The server itself is asked first** (`_server_level_counts`): its
+        answer is the live map every injected keystroke is resolved against,
+        and it needs no library beyond the X connection -- which is the
+        point, after a round where correctness quietly rested on libxkbcommon
+        being installed. libxkbcommon stays as the fallback, compiling the
+        RMLVO in `_XKB_RULES_NAMES`, for a server whose XKB map cannot be
+        fetched; and where both fail the caller keeps the core map's own
+        layout, correct wherever the active group is four levels wide.
 
-        None where the names cannot be read or libxkbcommon cannot compile
-        them; the caller falls back to the core map's own layout. The widths
-        come from the RMLVO the desktop recorded, not from the live keymap,
-        so a map loaded straight through `xkbcomp` -- which does not update
-        `_XKB_RULES_NAMES` -- can leave them describing the previous layout.
-        That can only make `_active_group_owns` refuse a character the live
-        map could type, never type a wrong one: the resolver acts only on a
-        keysym the live map actually carries at the index, and the width
-        merely gates refuse-versus-type. A visible refusal is the safe
-        failure, and the silent mistype this check exists to stop needs
-        `setxkbmap`, which keeps the names current.
+        Cached until the keymap changes: `_refresh_keymap` bumps
+        `_keymap_generation` on a keyboard `MappingNotify`, and only a move
+        there re-fetches. So the common path -- character after character
+        under one layout -- spends no round trip here at all. The one change
+        that invalidation cannot see is an `XkbSetMap` limited to the key
+        *types* alone, which alters widths without a core `MappingNotify`;
+        no setxkbmap, xkbcomp or desktop layout switch issues one -- they
+        replace the map whole -- so it is stated here rather than paid for
+        with an XKB event pump of its own.
         """
         if self._level_counts_generation != self._keymap_generation:
-            self._level_counts_generation = self._keymap_generation
-            names = self._rule_names()
-            if names != self._level_counts_key:
-                from .. import xkb
+            counts = self._server_level_counts()
+            # A server read returning None is a *transient* drop (the side
+            # connection died mid-request and was closed) unless the extension
+            # is confirmed absent -- `_server_level_counts` only ever returns
+            # None for one of those two, and the once-only flag tells them
+            # apart.
+            server_transient = counts is None and not self._xkb_connection_unavailable
+            if counts is not None:
+                # A sentinel no RMLVO tuple (and no absent-RMLVO None) can
+                # equal, so a later fall back to the compile path can never
+                # mistake this server-derived cache for its own and keep it.
+                self._level_counts_key = ("<server map>",)
+                self._level_counts_value = counts
+            else:
+                names = self._rule_names()
+                if names != self._level_counts_key:
+                    from .. import xkb
 
-                self._level_counts_key = names
-                try:
-                    self._level_counts_value = (
-                        None if names is None else xkb.group_level_counts(names)
-                    )
-                except Exception:
-                    self._level_counts_value = None
+                    self._level_counts_key = names
+                    try:
+                        self._level_counts_value = (
+                            None if names is None else xkb.group_level_counts(names)
+                        )
+                    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+                        self._level_counts_value = None
+            # Commit the answer for this generation -- UNLESS the only reason
+            # there are no widths is a transient server drop and the
+            # libxkbcommon fallback produced nothing either. Leaving the marker
+            # un-advanced makes the next character reopen and retry, so a
+            # momentary blip recovers on the very next keystroke instead of
+            # caching "no widths" for the whole generation and typing
+            # width-blind -- which on a two-group map could press AltGr for a
+            # character the inactive group cannot produce. The last known
+            # widths stand until it recovers; a side connection that never
+            # recovers costs a reopen per character, acceptable because a
+            # server that has stopped answering a second connection while the
+            # primary still works is not a state `type_text` survives on the
+            # primary either.
+            if not (server_transient and self._level_counts_value is None):
+                self._level_counts_generation = self._keymap_generation
         return self._level_counts_value
+
+    def altgr_width_source(self):
+        """Which source supplies per-key AltGr group widths here, for `debug`.
+
+        The resolver asks three sources in order -- the X server's own XKB map
+        (`_server_level_counts`), then libxkbcommon, then the flattened core
+        map -- and only the last can silently mistype an AltGr character on an
+        asymmetric multi-layout keyboard (the *reduced guarantee*; see
+        `_active_group_owns`). `pyguitest debug` calls this to name which is
+        live, and `doctor` to advise installing libxkbcommon when the reduced
+        path is the only one left. A live probe, not a cached read: it issues
+        the real `XkbGetMap` (reusing the side connection) and checks
+        libxkbcommon, so the answer reflects this machine. Never raises -- a
+        diagnostic that failed its own report would be the worse outcome.
+        """
+        from .. import xkb
+
+        try:
+            server = self._server_level_counts() is not None
+        except Exception:  # noqa: BLE001 - a diagnostic must not raise
+            server = False
+        try:
+            libxkbcommon = xkb.available()
+        except Exception:  # noqa: BLE001 - a diagnostic must not raise
+            libxkbcommon = False
+        if server:
+            source = "server XkbGetMap"
+        elif libxkbcommon:
+            source = "libxkbcommon (fallback)"
+        else:
+            source = "flattened core map (reduced guarantee)"
+        return {
+            "source": source,
+            "server_xkbgetmap": server,
+            "libxkbcommon": libxkbcommon,
+            "reduced_guarantee": not server and not libxkbcommon,
+        }
 
     def _unreachable_level(self, char, index):
         """Why `char`, found at core keymap `index`, cannot be typed.
@@ -1098,7 +1493,7 @@ class X11Backend(GUIBackend):
         """
         try:
             mask = self._display.screen().root.query_pointer().mask
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return 0
         return (mask >> _GROUP_STATE_SHIFT) & _GROUP_STATE_MASK
 
@@ -1184,26 +1579,48 @@ class X11Backend(GUIBackend):
         a different character than `€`, the one thing `_resolve_char` promises
         never to do. Confirmed live on GhostBSD 26.1 / Xorg.
 
-        libxkbcommon's per-key width is the authority the flattened map is
-        not: the level number is `2*level3 + shift`, and the active group owns
-        it only if the group has that many levels. True where the width is
-        unknown -- no libxkbcommon, or the names did not compile -- which
-        leaves the core map's own layout in force. That fallback is correct
-        wherever the active group is four levels wide (a `us(intl)` desktop,
-        any `us(intl)`-first pairing), because then index 4 and 5 really are
-        its own AltGr -- the common case for AltGr characters, whose primary
-        layout almost always has a third level. The limit, stated rather than
-        refused away: on a *two-level* active group with a *wider sibling*
-        (plain `us` beside `de`), index 4 and 5 can carry the sibling's AltGr,
-        and without a width this returns True and the resolver presses AltGr
-        for it -- so that narrow case can mistype without libxkbcommon. It is
-        not refused instead, because refusing an unknown AltGr would deny the
-        far more common four-level-primary multi-layout desktop its own AltGr
-        characters, which the flattened map cannot tell apart from the narrow
-        case; libxkbcommon is what distinguishes them, and is present on
-        essentially every modern X11 session. The cost when present is one
-        cached keymap compile per layout, not one per character; see
-        `_level_counts`.
+        The per-key width is the authority the flattened map is not: the
+        level number is `2*level3 + shift`, and the active group owns it only
+        if the group has that many levels. The widths come from the X
+        server's own keymap (`_server_level_counts`, an `XkbGetMap` on a
+        side connection -- nothing beyond the X connection this backend
+        already requires), or from libxkbcommon as the fallback; see
+        `_level_counts` for the order and the caching.
+
+        True where the width is unknown -- no fetchable XKB map *and* no
+        libxkbcommon -- which leaves the core map's own layout in force. That
+        fallback is correct wherever the active group is four levels wide (a
+        `us(intl)` desktop, any `us(intl)`-first pairing), because then index
+        4 and 5 really are its own AltGr -- the common case for AltGr
+        characters, whose primary layout almost always has a third level.
+        The limit, stated rather than refused away: on a *two-level* active
+        group, index 4 and 5 can carry something that is not its AltGr at
+        all -- a wider sibling's AltGr (plain `us` beside `de`), or, with
+        three two-level groups, the third group's own base pair, which
+        `XkbGetCoreMap` appends right after the first two groups' base
+        pairs. Without a width this returns True and the resolver presses
+        AltGr for it -- so those narrow cases can mistype when every width
+        source is gone. It is not refused instead,
+        because refusing an unknown AltGr would deny the far more common
+        four-level-primary multi-layout desktop its own AltGr characters,
+        which the flattened map cannot tell apart from the narrow case. With
+        the server itself now the first source, reaching that fallback takes
+        an X server whose XKB map cannot be fetched *and* no libxkbcommon --
+        essentially never, where it used to take only the missing library.
+
+        A second limit the width cannot close, stated for the same reason:
+        the width confirms the active group *has* the level a core index
+        claims, but not which modifiers reach it. The level is read as
+        `2*level3 + shift` and pressed as Shift and ISO_Level3_Shift
+        (`_press_modifiers`) -- the standard two- and four-level key types
+        every stock layout uses. A hand-written XKB key type that reached,
+        say, level 3 with Control instead would pass this width check and
+        then be mistyped, because the chord is assumed, not read from the
+        type's own modifier map. No `setxkbmap`-shipped layout does this; the
+        close is to parse each type's map entries (`_parse_xkb_map_widths`
+        already reads the per-group type indices and skips those entries) and
+        derive the real chord, left for when a real map needs it rather than
+        carried speculatively.
         """
         counts = self._level_counts()
         if counts is None:
@@ -1234,7 +1651,7 @@ class X11Backend(GUIBackend):
         """
         try:
             pairs = list(self._display.keysym_to_keycodes(keysym))
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             pairs = []
         keycodes = []
         for keycode, _index in pairs:
@@ -1287,8 +1704,85 @@ class X11Backend(GUIBackend):
         So does a character with no keycode at all, and one whose keysym
         left every candidate keycode between the cache read and the live
         one.
+
+        A successful resolution is checked for staleness before it is
+        trusted: the core rows and the group widths are two separate server
+        reads, so a keymap replaced *between* them -- an `xkbcomp` racing a
+        single character -- could pair an old row with new widths and
+        authorize an index the new map gives to another group. After
+        resolving, the event queue is drained once more; if a keyboard
+        `MappingNotify` arrived during the attempt, the result is discarded
+        and the resolution reruns against the new map, which also refetches
+        the widths. Three attempts, then a refusal: a keymap churning faster
+        than a character can be resolved has no safe answer. The recheck is
+        one non-blocking `pending_events` pass on the common path -- the
+        same 0.001 ms `_refresh_keymap` always costs.
         """
+        # The group pin (`_pin_group`, entered by the public call before this
+        # runs) already read the active group. If this first drain observes a
+        # keymap replacement, that replacement can have reset the active group
+        # out from under the pin -- so re-read it before the attempts begin.
+        # This is the repin the loop does on a mid-attempt change, applied to
+        # the change that lands *before* the loop's first generation baseline.
+        generation = self._keymap_generation
         self._refresh_keymap()
+        if self._keymap_generation != generation:
+            self._repin_group_after_map_change()
+        for _attempt in range(3):
+            generation = self._keymap_generation
+            try:
+                resolved = self._resolve_char_once(char)
+            except CapabilityUnsupported:
+                # A refusal is only trustworthy if the map held still while it
+                # was reached. A keymap replaced mid-resolution -- an xkbcomp
+                # racing a single character -- can drop the keysym from the
+                # row the attempt read before the new map's row is seen,
+                # refusing against a map that is already gone: on a `us`->`de`
+                # replacement the old keycode can lose `z` between the cache
+                # read and the live one. Re-read the generation; if it moved,
+                # the refusal was stale, so resolve afresh against the new map
+                # (re-reading the pinned group, which a replacement can also
+                # have moved). Only a refusal reached under an unchanged map
+                # is the real answer.
+                self._refresh_keymap()
+                if self._keymap_generation == generation:
+                    raise
+                self._repin_group_after_map_change()
+                continue
+            self._refresh_keymap()
+            if self._keymap_generation == generation:
+                return resolved
+            # The result was reached against a map since replaced: its group
+            # widths and core rows may no longer agree, and the replacement
+            # can also have moved the active group out from under the pin (a
+            # `ru,us`->`us,ru` swap leaves the pin naming the wrong group).
+            # Re-read the group and resolve again.
+            self._repin_group_after_map_change()
+        raise CapabilityUnsupported(
+            Capability.TEXT_ENTRY,
+            self.name,
+            f"{char!r} cannot be resolved safely: the keymap changed during "
+            "three successive resolution attempts",
+        )
+
+    def _repin_group_after_map_change(self):
+        """Re-read the pinned active group after a keymap replacement.
+
+        The group pin (`_pin_group`) holds one group reading for a whole
+        public typing call, so the common character-after-character path
+        spends no round trip per character. A keymap replacement mid-call --
+        the only thing that bumps `_keymap_generation` -- can also reset the
+        active group (setxkbmap drops it to 0), which would leave the pin
+        naming a group the server has moved past and a retry resolving against
+        the wrong group's levels. Re-read it so the next attempt uses the
+        group now in force. A paced call holds no pin and `_active_group`
+        already reads fresh, so there is nothing to do.
+        """
+        if self._pinned_group is not None:
+            self._pinned_group = (self._read_active_group(), time.monotonic())
+
+    def _resolve_char_once(self, char):
+        """One resolution pass against the keymap as it stands; see above."""
         # Each keysym spelling the character may be bound under, tried in
         # turn: `keysym_to_keycode` matches the one the map actually holds,
         # and a legacy and a Unicode form do not both appear on one map.
@@ -1495,7 +1989,7 @@ class X11Backend(GUIBackend):
             yield current
             try:
                 children = current.query_tree().children
-            except Exception:
+            except Exception:  # noqa: BLE001,S112 - best-effort; the failure is handled here, not propagated
                 continue
             # Reversed so pop() (LIFO) still visits children left-to-right,
             # matching the original recursive traversal's order.
@@ -1526,7 +2020,7 @@ class X11Backend(GUIBackend):
                 self._display.create_resource_object("window", wid)
                 for wid in prop.value
             ]
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return None
 
     def _wm_state_client(self, window):
@@ -1555,7 +2049,7 @@ class X11Backend(GUIBackend):
             try:
                 if candidate.get_full_property(atom, self._X.AnyPropertyType):
                     return candidate
-            except Exception:
+            except Exception:  # noqa: BLE001,S112 - best-effort; the failure is handled here, not propagated
                 continue
         return None
 
@@ -1587,7 +2081,7 @@ class X11Backend(GUIBackend):
         """
         try:
             children = root.query_tree().children
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return []
         candidates = []
         for child in children:
@@ -1604,7 +2098,7 @@ class X11Backend(GUIBackend):
         """
         try:
             return window.get_wm_name() or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return None
 
     def windows(self):
@@ -1693,7 +2187,7 @@ class X11Backend(GUIBackend):
         """
         try:
             attributes = window.get_attributes()
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return True
         if getattr(attributes, "override_redirect", False):
             return False
@@ -1713,7 +2207,7 @@ class X11Backend(GUIBackend):
         """
         try:
             pair = window.get_wm_class()
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return ""
         return (pair[-1] or "") if pair else ""
 
@@ -1723,7 +2217,7 @@ class X11Backend(GUIBackend):
             atom = self._display.intern_atom("_NET_WM_PID")
             prop = window.get_full_property(atom, self._X.AnyPropertyType)
             return prop.value[0] if prop else None
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return None
 
     def _handle(self, window):
@@ -1890,7 +2384,7 @@ class X11Backend(GUIBackend):
                         _ACTIVATE_MESSAGE,
                     )
                 }
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
                 return False
         return all(self._wm_atoms.get(name) in advertised for name in messages)
 
@@ -1922,7 +2416,7 @@ class X11Backend(GUIBackend):
                 self._display.intern_atom("_NET_SUPPORTED"), self._X.AnyPropertyType
             )
             self._advertised[screen] = None if prop is None else set(prop.value)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             self._advertised[screen] = None
         self._advertised_at[screen] = now
         return self._advertised[screen]
@@ -1951,7 +2445,7 @@ class X11Backend(GUIBackend):
         try:
             atom = self._display.intern_atom("_GTK_FRAME_EXTENTS")
             prop = handle.get_full_property(atom, self._X.AnyPropertyType)
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return None
         if prop is None or len(prop.value) < 4:
             return None
@@ -2504,7 +2998,7 @@ class X11Backend(GUIBackend):
         """
         try:
             tree = window.query_tree()
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return window
         root = tree.root
         if root is None or window == root:
@@ -2530,14 +3024,14 @@ class X11Backend(GUIBackend):
                 # reparents, so the no-manager case is unchanged.
                 return self._wm_state_client(current) or current
             parent = tree.parent
-            if parent is None or parent == root and listed is not None:
+            if parent is None or (parent == root and listed is not None):
                 # Reached the top without finding it on the manager's list:
                 # not a managed window, so there is nothing truer to report
                 # than the window focus is actually on.
                 return window
             try:
                 tree = parent.query_tree()
-            except Exception:
+            except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
                 return window
             current = parent
         return window
@@ -2661,7 +3155,7 @@ class X11Backend(GUIBackend):
             state = handle.get_full_property(
                 self._atom("WM_STATE"), self._X.AnyPropertyType
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             state = None
         if state is not None and list(state.value)[:1] == [self._ICONIC_STATE]:
             return True
@@ -2669,7 +3163,7 @@ class X11Backend(GUIBackend):
             states = handle.get_full_property(
                 self._atom("_NET_WM_STATE"), self._X.AnyPropertyType
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return False
         return states is not None and self._atom(_HIDDEN_STATE) in set(states.value)
 
@@ -2767,7 +3261,7 @@ class X11Backend(GUIBackend):
     # B, G, R, X and MSBFirst as X, R, G, B, so which bytes to drop and
     # whether to swap is all that differs.
     _DIRECT_MASKS = (0xFF0000, 0x00FF00, 0x0000FF)
-    _DIRECT_LAYOUTS = {
+    _DIRECT_LAYOUTS: ClassVar = {
         (4, False): "BGRX",
         (4, True): "XRGB",
         (3, False): "BGR",
@@ -2990,7 +3484,7 @@ class X11Backend(GUIBackend):
             try:
                 if self._hidden(handle):
                     continue
-            except Exception:
+            except Exception:  # noqa: BLE001,S112 - best-effort; the failure is handled here, not propagated
                 continue
             try:
                 wx, wy, width, height = self.geometry(window)

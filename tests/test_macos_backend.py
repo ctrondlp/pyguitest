@@ -1247,7 +1247,7 @@ class TestWindowWrites(BackendTestCase):
             everything=self.everything_windows(),
             applications=self.applications(),
         )
-        self.terminal = [w for w in self.backend.windows() if w.handle == 48][0]
+        self.terminal = next(w for w in self.backend.windows() if w.handle == 48)
         self.node = self.ax.applications[690].windows[0]
 
     def test_moving_a_window_writes_its_ax_position(self):
@@ -1770,7 +1770,7 @@ class TestWindowWrites(BackendTestCase):
         document. Re-reading first, the handle's rectangle is doc4's new one
         and the write reaches doc4.
         """
-        doc4 = [w for w in self.backend.windows() if w.handle == 268][0]
+        doc4 = next(w for w in self.backend.windows() if w.handle == 268)
         doc4_node, doc3_node = self.ax.applications[2829].windows[:2]
         self.quartz.onscreen[1] = window(268, 2829, "TextEdit", (600, 400, 673, 439))
         self.quartz.onscreen[2] = window(265, 2829, "TextEdit", (205, 145, 673, 439))
@@ -2124,7 +2124,7 @@ class TestWindowWrites(BackendTestCase):
         caught the sibling coming forward. Re-read first, the raise reaches
         doc4.
         """
-        doc4 = [w for w in self.backend.windows() if w.handle == 268][0]
+        doc4 = next(w for w in self.backend.windows() if w.handle == 268)
         doc4_node, doc3_node = self.ax.applications[2829].windows[:2]
         doc4_node.actions.append("AXRaise")
         doc3_node.actions.append("AXRaise")
@@ -2149,7 +2149,7 @@ class TestWindowWrites(BackendTestCase):
         a single attempt. So it is a plain `PyGUITestError` naming AX's
         answer and the window that did come forward.
         """
-        doc3 = [w for w in self.backend.windows() if w.handle == 265][0]
+        doc3 = next(w for w in self.backend.windows() if w.handle == 265)
         doc3_node = self.ax.applications[2829].windows[1]
         doc3_node.actions.append("AXRaise")
         self.ax.action_error = -25204
@@ -2173,7 +2173,7 @@ class TestWindowWrites(BackendTestCase):
         activations. Here the server still lists 265 behind 268 after the
         raise, and the activation is nonetheless reported as done.
         """
-        doc3 = [w for w in self.backend.windows() if w.handle == 265][0]
+        doc3 = next(w for w in self.backend.windows() if w.handle == 265)
         doc3_node = self.ax.applications[2829].windows[1]
         doc3_node.actions.append("AXRaise")
         with mock.patch.dict(sys.modules, {"AppKit": self._appkit_that_activates()}):

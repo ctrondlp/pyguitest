@@ -69,7 +69,7 @@ def _gio():
 
         gi.require_version("Gio", "2.0")
         from gi.repository import Gio, GLib
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
     return Gio, GLib
 
@@ -92,7 +92,7 @@ class _EventSubscription:
     pump thread for the same reason.
     """
 
-    __slots__ = ("connection", "match", "context", "loop", "queue")
+    __slots__ = ("connection", "context", "loop", "match", "queue")
 
     def __init__(self, connection, match, context, loop, queue):
         """Record the match and everything the stream reads it through."""
@@ -201,7 +201,7 @@ class GnomeShellBackend(GUIBackend):
         """
         try:
             ok, note = self._call("CaptureWindow", "(us)", (0, ""))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             # Overwhelmingly the commonest cause is a shell still running
             # an older copy of the extension: on Wayland gnome-shell
             # cannot be restarted in place, so copying the files and
@@ -234,7 +234,7 @@ class GnomeShellBackend(GUIBackend):
         """
         try:
             self._call("CloseWindow", "(u)", (0,))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return False, (
                 f"the running extension has no CloseWindow method ({exc}). "
                 "If you have just installed or updated the extension, "
@@ -253,7 +253,7 @@ class GnomeShellBackend(GUIBackend):
         """
         try:
             self._call("MaximizeWindow", "(ub)", (0, False))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return False, (
                 f"the running extension has no MaximizeWindow method ({exc}). "
                 "If you have just installed or updated the extension, "
