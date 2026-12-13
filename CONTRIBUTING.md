@@ -329,6 +329,34 @@ paths are split at exactly that version: `_captureLegacy` uses an API
 Mutter 51 removed. CI and a current desktop therefore exercise different
 code, and each can only check its own.
 
+### Checking the next interpreter before it ships
+
+The suite treats a `DeprecationWarning` as an error precisely so a future
+removal is found here rather than on a user's machine, and the one ignore in
+`pyproject.toml` explains itself. When an unreleased Python matters enough to
+check — the asyncio event-loop-policy removal was the case that earned this
+paragraph — building it is an afternoon's work and settles the question
+outright:
+
+```sh
+curl -O https://www.python.org/ftp/python/3.16.0/Python-3.16.0a2.tar.xz
+tar xf Python-3.16.0a2.tar.xz && cd Python-3.16.0a2
+./configure --prefix="$PWD/../py316" --with-ensurepip=install && make -j"$(nproc)" && make install
+```
+
+Three things to know, each of which costs a cycle to rediscover. A workstation
+without `openssl-devel` builds an interpreter with **no `ssl`**, so pip cannot
+reach PyPI from it — download what you need with the system interpreter first
+and install with `--no-index --find-links`. PyGObject declares a hard
+`pycairo` dependency even with `-Dpycairo=disabled`, so install it
+`--no-deps` where cairo's headers are absent. And `--no-build-isolation`
+makes meson-python look for a `meson` **executable**, so put the venv's `bin`
+on `PATH`.
+
+Measured on 2026-12-13 against **3.16.0a2** with PyGObject 3.58.1 compiled for
+it: the full suite passes, and the gi paths the atspi, portal and kwinevents
+backends use are unaffected by the asyncio removal.
+
 ## Documentation is tested too
 
 `tests/test_docs.py` checks the prose against the code: every extra declared
