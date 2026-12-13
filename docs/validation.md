@@ -2157,6 +2157,19 @@ is the doctor's first line of advice on that platform, not a regression.
   `UinputBackend` on both KWin and GNOME — above, and in the tier-6 caveat
   below, where a commanded move was read back off a real X client 1px out
   from rounding. That readback is the proof the pointer physically moved.
+- **`desktop_region()` on KWin and the wlroots compositors.** `locate_image`
+  reads this rectangle to map a capture's pixels back to screen coordinates,
+  so a backend answering `None` on a *scaled* session returns a match off by
+  that session's scale. `win32` and `macos` have always answered; `gnomeshell`
+  and `cosmic` answer as of 2026-12-13 — Mutter normalises its layout to
+  (0, 0), and COSMIC's outputs carry logical origins the protocol agrees on,
+  so both have an honest rectangle to give. **`kscreen` (KWin) and the
+  `windows` group's wlroots members (sway, Hyprland, niri) still do not**:
+  each knows every output's size but not where the outputs sit relative to
+  one another, and `Screen` carries no origin, so a rectangle there would be
+  a guess about layout. Named here rather than invented. `x11` is not on this
+  list by design — an X root starts at (0, 0) and X11 has no scale, so the
+  default's identity reading is already correct there.
 - **`portal`, the input half.** Its CreateSession/SelectDevices/Start
   negotiation has been run against a real xdg-desktop-portal (1.22.1) and
   completes; the keyboard, pointer and scroll methods past that point have

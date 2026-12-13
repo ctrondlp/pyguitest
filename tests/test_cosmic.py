@@ -1054,6 +1054,39 @@ class TestFractionalScale(unittest.TestCase):
         self.assertEqual((screen.width, screen.height), self.LOGICAL)
         self.assertAlmostEqual(screen.scale, 1.5, places=2)
 
+    def test_desktop_region_is_the_logical_bounding_box_of_every_output(self):
+        # What locate_image maps a match back through. Answering None here on
+        # a scaled session made it read a device-pixel capture as logical
+        # units, so a match came back off by the scale.
+        conn = mock.Mock(
+            _outputs={
+                1: _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL),
+                2: _output(
+                    self.LOGICAL[0], 0, *self.MODE, scale=2, logical=self.LOGICAL
+                ),
+            }
+        )
+        region = CosmicBackend(conn).desktop_region()
+        self.assertEqual(region, (0, 0, self.LOGICAL[0] * 2, self.LOGICAL[1]))
+
+    def test_desktop_region_starts_at_the_smallest_output_origin(self):
+        # Nothing in the protocol promises the layout is normalised to
+        # (0, 0) the way Mutter's is, so the corner is measured, not assumed.
+        conn = mock.Mock(
+            _outputs={
+                1: _output(-1920, -200, 1920, 1080),
+                2: _output(0, 0, 1920, 1080),
+            }
+        )
+        self.assertEqual(
+            CosmicBackend(conn).desktop_region(), (-1920, -200, 3840, 1280)
+        )
+
+    def test_desktop_region_is_none_before_any_output_is_advertised(self):
+        # No rectangle to describe; the identity reading the default leaves
+        # in place beats a guessed one.
+        self.assertIsNone(CosmicBackend(mock.Mock(_outputs={})).desktop_region())
+
     def test_a_region_at_a_fractional_scale_crops_inside_the_buffer(self):
         # The payoff, and the reason this is not just a cosmetic size fix:
         # a crop is computed against the logical extent, so an output

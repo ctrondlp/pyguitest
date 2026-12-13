@@ -5,6 +5,45 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.36.1] — 2026-12-13
+
+### Fixed
+
+- **`locate_image` is no longer off by the scale on GNOME and COSMIC.** It maps
+  a match back through `desktop_region()`, and every Linux backend answered
+  `None` — "the capture starts at (0, 0) at one pixel per logical unit" — which
+  is exactly what a scaled Wayland session is not: a whole-desktop capture
+  there is `scale` pixels per unit, so a match came back off by that factor and
+  a `within=window` search cropped its haystack to a logical rectangle read as
+  image pixels. The base class had named this as owed rather than guessed at,
+  because closing it needs an origin and `Screen` carries none. Two backends
+  have one: `gnomeshell` answers the logical layout `displayconfig.layout_size`
+  already measures, from the (0, 0) corner Mutter normalises to, and `cosmic`
+  the bounding box of its outputs' own logical origins — `wl_output.geometry`'s,
+  which its xdg-output handler records as agreeing with
+  `xdg_output.logical_position` — measured from the smallest corner rather than
+  an assumed one, since nothing in that protocol promises normalisation.
+  `capture(region=...)` was never affected; it derives the scale from the image
+  and the logical envelope instead.
+
+  **Live on both compositors.** On COSMIC at **200%**: `desktop_region()`
+  answers `(0, 0, 640, 400)` for a 1280x800 panel, against the base class's
+  `None` — so the ratio `locate_image` derives is 2 where it used to assume 1 —
+  and at 100% both readings agree, which is the identity the default gave.
+  Cross-checked against `cosmic-randr`'s own mode and scale, with the box's
+  scale restored afterwards. On GNOME: Mutter's one logical monitor at
+  `(0, 0, 1280, 800)`, `layout_size()` `(1280, 800)`, and `desktop_region()`
+  the same rectangle, with `gnomeshell` live in the composed session. GNOME's
+  *scaled* case rests on `layout_size`'s own arithmetic, which earlier rounds
+  drove at 150% and 200%, rather than on a fresh scaled run — that box has no
+  command-line way to set one.
+
+  **Still owed, and now named in `docs/validation.md`:** `kscreen` (KWin) and
+  the `windows` group's wlroots members, each of which knows every output's
+  size but not where the outputs sit. `x11` is deliberately not on that list:
+  an X root starts at (0, 0) and X11 has no scale, so the default's identity
+  reading is already right there.
+
 ## [0.36.0] — 2026-12-13
 
 ### Fixed
@@ -9238,6 +9277,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.36.1]: https://github.com/ctrondlp/pyguitest/compare/v0.36.0...v0.36.1
 [0.36.0]: https://github.com/ctrondlp/pyguitest/compare/v0.35.1...v0.36.0
 [0.35.1]: https://github.com/ctrondlp/pyguitest/compare/v0.35.0...v0.35.1
 [0.35.0]: https://github.com/ctrondlp/pyguitest/compare/v0.34.0...v0.35.0

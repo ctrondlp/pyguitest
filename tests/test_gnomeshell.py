@@ -749,6 +749,45 @@ class TestScreens(unittest.TestCase):
         self.assertEqual(screen.scale, 1.0)
         self.assertEqual(screen.index, 0)
 
+    def test_desktop_region_is_the_logical_layout_from_its_normalised_corner(self):
+        # What locate_image maps a match back through: answering None on a
+        # scaled session made it read a device-pixel capture as logical
+        # units, bringing a match back off by the scale. Mutter normalises
+        # the layout to (0, 0), which is why the corner is not measured.
+        gui = self._gui(
+            monitors=[_monitor("DP-1", [_mode(2560, 1600, True)])],
+            logical=[_logical(["DP-1"], scale=2.0)],
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 1280, 800))
+
+    def test_desktop_region_spans_every_logical_monitor(self):
+        gui = self._gui(
+            monitors=[
+                _monitor("DP-1", [_mode(1920, 1080, True)]),
+                _monitor("DP-2", [_mode(1920, 1080, True)]),
+            ],
+            logical=[
+                _logical(["DP-1"]),
+                _logical(["DP-2"], x=1920, primary=False),
+            ],
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 3840, 1080))
+
+    def test_desktop_region_is_none_when_the_layout_cannot_be_read(self):
+        # No PyGObject, no session bus, a reply this cannot unpack: the
+        # identity reading stays rather than a guessed rectangle.
+        gui = self._gui()
+        # patch.object, not a bare assignment with an addCleanup that reads
+        # the attribute *after* replacing it -- that restores the stand-in
+        # and leaks "no layout" into every later test in this class, which
+        # is exactly what it did before this comment existed.
+        patcher = mock.patch.object(
+            self.module.displayconfig, "layout_size", lambda: None
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertIsNone(gui.desktop_region())
+
     def test_a_fractional_scale_gives_the_logical_size(self):
         # The whole reason this reads logical monitors: under logical
         # layout mode the monitor occupies mode/scale units of the space
