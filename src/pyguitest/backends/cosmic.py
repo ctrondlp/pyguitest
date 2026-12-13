@@ -1243,6 +1243,41 @@ class CosmicBackend(_WindowBackend):
             for index, output in enumerate(self._conn._outputs.values())
         ]
 
+    def desktop_region(self) -> tuple[int, int, int, int] | None:
+        """Every output's logical rectangle, merged into one bounding box.
+
+        See `GUIBackend.desktop_region`, whose default -- None, meaning
+        "capture starts at (0, 0) at one pixel per logical unit" -- is wrong
+        on a scaled session and was named there as owed. A whole-desktop
+        capture on COSMIC is device pixels, `scale` of them per logical
+        unit, so `locate_image` reading that identity brought a match back
+        off by exactly that factor. The logical rectangle answered here is
+        what lets it derive the ratio from the image's own size.
+
+        The corner is the smallest output origin rather than an assumed
+        (0, 0): those origins are `wl_output.geometry`'s, which
+        `_handle_xdg_output` records as agreeing with
+        `xdg_output.logical_position`, and nothing in the protocol promises
+        the layout is normalised to the corner the way Mutter's is. On the
+        ordinary single-output desktop both readings are the same number.
+
+        None when no output has been advertised -- there is no rectangle to
+        describe then, and a guessed one would be worse than the identity
+        reading the default leaves in place.
+        """
+        self.require(Capability.SCREEN_INFO)
+        outputs = list(self._conn._outputs.values())
+        if not outputs:
+            return None
+        left = min(output.x for output in outputs)
+        top = min(output.y for output in outputs)
+        return (
+            left,
+            top,
+            max(output.x + output.logical_width for output in outputs) - left,
+            max(output.y + output.logical_height for output in outputs) - top,
+        )
+
     def window_events(self, timeout=None):
         """Yield WindowEvents as COSMIC pushes them.
 

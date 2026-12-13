@@ -402,6 +402,34 @@ class GnomeShellBackend(GUIBackend):
             )
         ]
 
+    def desktop_region(self):
+        """The whole logical layout, which a desktop capture covers at `scale`.
+
+        See `GUIBackend.desktop_region`, whose default -- None, meaning
+        "capture starts at (0, 0) at one pixel per logical unit" -- is wrong
+        on a scaled session and was named there as owed. A whole-desktop
+        capture here is the layout in *device* pixels, so `locate_image`
+        reading that identity brought a match back off by the output's
+        scale. Answering the layout's own logical rectangle is what lets it
+        derive the real ratio: the image's size against this width and
+        height.
+
+        Origin (0, 0) rather than the smallest monitor corner, because
+        Mutter normalises the layout to that corner -- the same property
+        `displayconfig.layout_size`, which owns this arithmetic, measures
+        from. None wherever that cannot be read (no PyGObject, no session
+        bus, a reply this cannot unpack), which leaves the identity reading
+        in place rather than guessing a rectangle.
+
+        Unscaled sessions answer their own size here and are unaffected: at
+        scale 1 the logical rectangle and the captured image agree, which is
+        the identity the default already gave.
+        """
+        size = displayconfig.layout_size()
+        if size is None:
+            return None
+        return (0, 0, size[0], size[1])
+
     def _list_windows(self, timeout_ms=None):
         """The extension's raw window tuples.
 

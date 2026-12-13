@@ -1594,19 +1594,27 @@ class GUIBackend(ABC):
         primary, and macOS the main display in points, which a Retina capture
         covers at two pixels each.
 
-        **A scaled Wayland session answers None and should not.** Only
-        `win32` and `macos` override this, so every Linux backend takes the
-        default -- and on a scaled COSMIC or KWin desktop a whole-screen
-        capture really is `scale` pixels per logical unit, which makes that
-        identity reading wrong rather than merely absent. `locate_image` is
-        the one path that reads it, so a match there comes back off by
-        `scale`, and a `within=window` search crops its haystack to a
-        logical rectangle read as image pixels. `capture(region=...)` is
-        unaffected: it derives the scale from the image and the logical
-        envelope instead (see `capture.capture_scale`), which is what this
-        release fixed. Closing it here needs an origin as well as a size,
-        and `Screen` carries no origin -- so it is named in
-        `docs/validation.md` as owed rather than guessed at.
+        **A scaled Wayland session answering None is wrong, not merely
+        silent**, because a whole-screen capture there really is `scale`
+        pixels per logical unit: `locate_image` -- the one path that reads
+        this -- brings a match back off by that factor, and a
+        `within=window` search crops its haystack to a logical rectangle
+        read as image pixels. `capture(region=...)` was never affected; it
+        derives the scale from the image and the logical envelope instead
+        (see `capture.capture_scale`).
+
+        Four backends answer: `win32` its virtual desktop, `macos` the main
+        display in points, `gnomeshell` the logical layout Mutter
+        normalises to (0, 0), and `cosmic` the bounding box of its outputs'
+        own logical origins. **Still owed: `kscreen` (KWin) and the
+        `windows` group's wlroots members (sway, Hyprland, niri)** -- each
+        has the size but needs an origin, and `Screen` carries none, so
+        `docs/validation.md` names them rather than guessing.
+
+        `x11` deliberately does not override it: an X root starts at (0, 0)
+        and X11 has no notion of a scale, so the default's identity reading
+        is already the right answer there -- an override would restate it
+        less directly.
         """
         return None
 
