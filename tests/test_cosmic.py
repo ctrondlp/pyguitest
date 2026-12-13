@@ -1061,7 +1061,9 @@ class TestFractionalScale(unittest.TestCase):
         conn = mock.Mock(
             _outputs={
                 1: _output(0, 0, *self.MODE, scale=2, logical=self.LOGICAL),
-                2: _output(self.LOGICAL[0], 0, *self.MODE, scale=2, logical=self.LOGICAL),
+                2: _output(
+                    self.LOGICAL[0], 0, *self.MODE, scale=2, logical=self.LOGICAL
+                ),
             }
         )
         region = CosmicBackend(conn).desktop_region()
