@@ -5,6 +5,45 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.35.1] — 2026-12-13
+
+### Fixed
+
+- **`eiinput` declines instead of raising a bare `RuntimeError` on a libei
+  that cannot create a context.** libei 1.3.901 and 1.4.0 segfault when an ei
+  context is torn down before its handshake completes — measured against the
+  one Debian 13 ships — so python-libei 0.8.5 refuses to create one. That
+  refusal is a `RuntimeError`, and this package's session composition
+  understands only `BackendUnavailable`: a deliberate
+  `connect(backend="eiinput")` propagated it as itself rather than taking the
+  backend out of the running the way every other missing piece does. The
+  backend now asks `ei.unusable_reason()` *before* negotiating a portal
+  session — a user should not be asked to approve input injection for a
+  backend that cannot work afterwards — and translates what
+  `Sender.create_for_fd()` raises, `ei.Error` included, into
+  `BackendUnavailable` carrying the reason. The `eiinput` extra's floor moves
+  to python-libei 0.8.5 for the probe; an older binding has no opinion to
+  report, and no refusal either, which is the problem the floor removes.
+
+### Added
+
+- **`debug` reports which libei is loaded, and `doctor` says when it rules
+  `eiinput` out.** The same shape as the `altgr widths` line: `debug` prints
+  the version python-libei read and, where it applies, the full refusal;
+  `doctor` speaks only when the condition is live here, and says what it
+  costs rather than naming a package that would not help — the fixed libei is
+  1.5.0 and an affected distribution does not have one to install.
+
+### Fixed (development)
+
+- **The gate script's tag check no longer fires on a dirty tree.** It
+  compares the packaged version with HEAD's tag, which describes what was
+  built only when nothing is uncommitted — and preparing a release leaves
+  exactly that: a bumped `__version__` sitting on the previous release's tag.
+  It failed this release's own preparation. CI, which the check exists for,
+  builds a clean checkout, so the protection is unchanged where it matters.
+  The same one-line fix went into python-libei's copy of the script.
+
 ## [0.35.0] — 2026-12-10
 
 A full cross-platform review of this package and the recorder, and a minor
@@ -9158,6 +9197,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.35.1]: https://github.com/ctrondlp/pyguitest/compare/v0.35.0...v0.35.1
 [0.35.0]: https://github.com/ctrondlp/pyguitest/compare/v0.34.0...v0.35.0
 [0.34.0]: https://github.com/ctrondlp/pyguitest/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/ctrondlp/pyguitest/compare/v0.32.0...v0.33.0

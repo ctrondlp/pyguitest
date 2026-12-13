@@ -211,6 +211,25 @@ def _libei():
     return ei
 
 
+def _libei_refusal(ei):
+    """Why python-libei will not create a context here, or None.
+
+    `ei.unusable_reason()` is python-libei 0.8.5+, which is the floor this
+    extra declares -- the getattr is for an environment where the bindings
+    were installed separately and are older. Before 0.8.5 there is no probe
+    to ask; before 0.8.4 there is no refusal either, and on libei
+    1.3.901/1.4.0 such a binding hands back a context that segfaults the
+    process on teardown. Nothing here can detect that for it.
+    """
+    probe = getattr(ei, "unusable_reason", None)
+    if probe is None:
+        return None
+    try:
+        return probe()
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+        return None
+
+
 def available():
     """Whether PyGObject and python-libei (with its native library) are usable."""
     return _portal() is not None and _libei() is not None
@@ -293,6 +312,17 @@ class LibeiBackend(GUIBackend):
         if device is None:
             try:
                 if sender is None:
+                    # Asked before the portal, because negotiating raises a
+                    # consent dialog: a user should not be asked to approve
+                    # input injection for a backend that cannot create a
+                    # context afterwards. Only this branch creates one -- an
+                    # injected sender or device was built by the caller, who
+                    # met (or did not) the same refusal themselves.
+                    refusal = _libei_refusal(ei)
+                    if refusal is not None:
+                        raise BackendUnavailable(
+                            f"python-libei will not create a context here: {refusal}"
+                        )
                     # The portal (and so PyGObject, and so the session bus)
                     # is only needed to negotiate; an injected sender or
                     # device means there is nothing to negotiate, so nothing
@@ -320,9 +350,21 @@ class LibeiBackend(GUIBackend):
                     # since-reused fd number belonging to something else,
                     # which is far worse than leaking one fd while a
                     # construction is already failing.
-                    self._sender = ei.Sender.create_for_fd(
-                        self._session.eis_fd, name="pyguitest"
-                    )
+                    try:
+                        self._sender = ei.Sender.create_for_fd(
+                            self._session.eis_fd, name="pyguitest"
+                        )
+                    except (RuntimeError, ei.Error) as exc:
+                        # python-libei's own vocabulary for "this cannot
+                        # work here" is RuntimeError (a refused context, a
+                        # library too old to export a function) and
+                        # ei.Error (libei rejected the fd). Both mean the
+                        # same thing to a session composing backends, and
+                        # neither reaches `connect()` usefully as itself --
+                        # the composition only knows BackendUnavailable.
+                        raise BackendUnavailable(
+                            f"libei would not take the portal's EIS fd: {exc}"
+                        ) from exc
                 self._device, self._keyboard = self._wait_for_devices()
                 self._keymap = self._compile_keymap(self._keyboard)
             except BaseException:
