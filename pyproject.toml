@@ -134,8 +134,19 @@ atspi = ["dogtail>=2.0"]        # element automation. NB: dogtail declares no
 x11   = ["python-xlib>=0.33"]   # X11 backend, incl. FreeBSD/Solaris
 uinput = ["evdev>=1.9"]         # last-resort input where no tool is installed
 eiinput = ["python-libei[portal]>=0.8.5"]
-                                   # libei input backend (opt-in). 0.5.2 is
-                                   # the floor because
+                                   # libei input backend (opt-in). 0.8.5 is
+                                   # the floor: `ei.unusable_reason()` is the
+                                   # probe this backend asks before it
+                                   # negotiates anything, and what that
+                                   # reports -- libei 1.3.901 and 1.4.0
+                                   # segfault on a context torn down before
+                                   # its handshake completes -- is refused
+                                   # from 0.8.4 on. An older binding has
+                                   # neither the probe nor the refusal, and
+                                   # takes the process down on those two
+                                   # libei releases. The rest of this note is
+                                   # the history of how the floor got here.
+                                   # 0.5.2 was the floor because
                                    # InputCaptureSession.wait_for_activation()
                                    # subscribed to `Activated` with the
                                    # session handle as the D-Bus object path

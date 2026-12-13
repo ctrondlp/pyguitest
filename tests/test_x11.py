@@ -15,6 +15,7 @@ import types
 import unittest
 from unittest import mock
 
+from pyguitest.backends.base import Screen
 from pyguitest.capabilities import Capability, Tier
 from pyguitest.errors import (
     BackendUnavailable,
@@ -3951,6 +3952,53 @@ class TestCapture(X11TestCase):
         self.gui._display.root._geom = (0, 0, 1280, 720)
         screen = self.gui.screens()[0]
         self.assertEqual((screen.width, screen.height), (1280, 720))
+
+    def test_screens_report_each_randr_monitor_not_the_x_screen_holding_them(self):
+        # The defect this closes: two monitors are one X screen with two
+        # outputs inside it, so iterating screen_count() answered "one
+        # screen" of their combined size -- true about the protocol and
+        # useless about the desk.
+        monitors = [
+            Screen(index=0, width=1280, height=1024, name="DP-1"),
+            Screen(index=1, width=1280, height=1024, name="DP-2"),
+        ]
+        self.gui._randr_monitors = lambda root, start: [
+            Screen(index=start + i, width=m.width, height=m.height, name=m.name)
+            for i, m in enumerate(monitors)
+        ]
+        screens = self.gui.screens()
+        self.assertEqual([(s.width, s.height) for s in screens], [(1280, 1024)] * 2)
+        self.assertEqual([s.name for s in screens], ["DP-1", "DP-2"])
+        self.assertEqual([s.index for s in screens], [0, 1])
+
+    def test_screens_fall_back_to_the_x_screen_when_randr_cannot_answer(self):
+        # No extension, a python-xlib without get_monitors, or a server that
+        # errors on the request: the X screen is still an answer, and a
+        # purely informational call should not raise over it.
+        self.gui._randr_monitors = lambda root, start: []
+        screens = self.gui.screens()
+        self.assertEqual([s.name for s in screens], ["screen0"])
+        self.assertEqual((screens[0].width, screens[0].height), (1920, 1080))
+
+    def test_every_root_is_asked_and_the_indexes_stay_contiguous(self):
+        # A `:0.1` second X screen has a root of its own: asking RandR about
+        # only the default one would drop it from the list. Here the first
+        # root reports two monitors and the second reports none, so the
+        # fallback entry has to continue the numbering rather than restart.
+        self.gui._display.extra_roots = [self.gui._display.root]
+
+        def monitors(root, start):
+            if start == 0:
+                return [
+                    Screen(index=0, width=800, height=600, name="HDMI-1"),
+                    Screen(index=1, width=800, height=600, name="HDMI-2"),
+                ]
+            return []
+
+        self.gui._randr_monitors = monitors
+        screens = self.gui.screens()
+        self.assertEqual([s.name for s in screens], ["HDMI-1", "HDMI-2", "screen1"])
+        self.assertEqual([s.index for s in screens], [0, 1, 2])
 
     def test_screens_fall_back_to_the_setup_size_if_the_root_is_unreadable(self):
         # A stale size still beats no answer for a purely informational call.
