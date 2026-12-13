@@ -367,12 +367,27 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 # A deprecation is an error: this is how a Python 3.15/3.16 removal gets
 # found here, before a user's interpreter finds it. One ignore, and it is
-# not ours: PyGObject 3.58's gi/events.py touches asyncio APIs slated for
-# removal in 3.16, and `gi` is what the atspi, portal and kwinevents
-# backends import -- so the warnings come only from the two test modules
-# that import it. Module-scoped and dated on purpose; a blanket
-# ignore::DeprecationWarning would hide this package's own future removals.
-# Remove this when PyGObject ships a fix, and re-check those three backends.
+# not ours: PyGObject 3.58's gi/events.py *probes* for the asyncio event-loop
+# policy APIs with `getattr(asyncio, name, <fallback>)`, and on 3.14/3.15 the
+# probe itself is what warns -- asyncio's module __getattr__ raises the
+# warning with `remove=(3, 16)` before handing the attribute back. gi.events
+# is imported lazily, by MainContext.iteration() (via gi/_ossighelper.py), so
+# the warnings reach only the two test modules that iterate a GLib context.
+#
+# What it is NOT is a sign those backends break on 3.16. Measured 2026-12-13
+# against a locally built CPython **3.16.0a2** with PyGObject 3.58.1 compiled
+# for it: all three attributes are gone there, every probe falls back
+# (GLibEventLoopPolicy simply subclasses `object`), `import gi`,
+# MainContext.iteration() and MainLoop run/quit all work, and this whole
+# suite passes with no ignore needed -- there is nothing left to warn about
+# once the attributes are removed. The window where the ignore matters is
+# 3.14/3.15 only.
+#
+# Module-scoped on purpose; a blanket ignore::DeprecationWarning would hide
+# this package's own future removals. Remove this line when PyGObject
+# silences its own probe (its `warnings.catch_warnings()` block there never
+# calls simplefilter, so the suppression it documents does not happen) or
+# when the floor interpreter reaches 3.16.
 filterwarnings = [
     "error::DeprecationWarning",
     "default::DeprecationWarning:gi.events",
