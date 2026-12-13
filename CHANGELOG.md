@@ -5,6 +5,47 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.36.0] — 2026-12-13
+
+### Fixed
+
+- **`screens()` on X11 reports each monitor, not the X screen holding them
+  all.** Two monitors are, on all but the rarest setups, *one* X screen with
+  two outputs inside it — so iterating `screen_count()` answered "one screen"
+  of their combined size, which is true about the protocol and useless about
+  the desk: a caller centring anything on those numbers aimed at the seam
+  between the panels. Each root is now asked RandR 1.5's `GetMonitors` first
+  — the same list `xrandr --listmonitors` prints, including the virtual
+  monitors a `--setmonitor` defines, with live sizes rather than the
+  connection-setup record — and its answer replaces that root's single entry.
+  Per root, not once for the default one, so a `:0.1` second X screen is not
+  dropped; the indexes stay contiguous across the two sources; and the X
+  screen remains the answer wherever RandR cannot give one (no extension, a
+  python-xlib without `get_monitors`, a server that errors), since a purely
+  informational call should not start raising. Proven on an `Xvfb` with two
+  monitors defined over the wire: three monitors reported where the server
+  reports three, and the *same server* answers one 2560x1024 screen with the
+  RandR path disabled — the control that makes the pass load-bearing. The
+  monitor's name comes from its atom (`DP-1`), falling back to a positional
+  label, and `scale` stays 1.0 because X11 publishes no per-monitor scale. Two
+  internal readers key on "exactly one screen" and therefore step aside on a
+  multi-head X11 desktop, as they already did on every multi-output Wayland
+  session: the off-screen bounds check for element gestures, and the
+  composite's envelope hint for region cropping. Neither costs anything here
+  — an X11 capture is one pixel per logical unit, so the hint's absence
+  leaves the crop identical — and `desktop_region()`, which the composite's
+  own docstring names as the thing that would close this, is where the
+  whole-desktop rectangle belongs now that `screens()` answers per monitor.
+
+### Documented
+
+- **The `eiinput` extra's floor note said 0.5.2 while the pin said 0.8.5.**
+  The version moved with 0.35.1's refusal-translation work and the paragraph
+  under it did not, leaving a comment that explained a floor three releases
+  stale. It now opens with why 0.8.5 is the floor — `ei.unusable_reason()`,
+  and the crash it reports — and keeps the older reasoning as the history it
+  is.
+
 ## [0.35.1] — 2026-12-13
 
 ### Fixed
@@ -9197,6 +9238,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.36.0]: https://github.com/ctrondlp/pyguitest/compare/v0.35.1...v0.36.0
 [0.35.1]: https://github.com/ctrondlp/pyguitest/compare/v0.35.0...v0.35.1
 [0.35.0]: https://github.com/ctrondlp/pyguitest/compare/v0.34.0...v0.35.0
 [0.34.0]: https://github.com/ctrondlp/pyguitest/compare/v0.33.0...v0.34.0

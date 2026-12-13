@@ -129,6 +129,21 @@ def _xlib():
     return X, XK, display, xtest, event
 
 
+def _randr():
+    """Import python-xlib's RandR extension, or return None.
+
+    Loaded apart from `_xlib()` so that a python-xlib without it costs this
+    backend its monitor enumeration and nothing else: every other thing the
+    library does here is unaffected, and `screens()` has an answer either
+    way. `get_monitors` is RandR 1.5 and arrived in python-xlib 0.28.
+    """
+    try:
+        from Xlib.ext import randr
+    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+        return None
+    return randr
+
+
 def available():
     """Whether the library this backend needs is importable."""
     return _xlib() is not None
@@ -740,10 +755,61 @@ class X11Backend(GUIBackend):
 
     # -- screens -----------------------------------------------------------
 
-    def screens(self):
-        """Every X screen, with its current pixel size.
+    def _randr_monitors(self, root, start):
+        """Each active RandR monitor on `root`, as Screens numbered from `start`.
 
-        The size comes from the root window rather than from
+        Empty when RandR cannot answer -- the extension missing, a
+        python-xlib without `get_monitors`, or a server that errors on the
+        request -- which is the signal for `screens()` to fall back to the
+        X screen itself.
+
+        This is the question a dual-head desktop needs asked. Two monitors
+        are, on all but the rarest setups, *one* X screen with two outputs
+        inside it: iterating `screen_count()` answers "one screen" for them,
+        with the two sizes added together, and a caller asking which screens
+        exist is told something true about the protocol and useless about
+        the desk. RandR 1.5's `GetMonitors` reports what the server itself
+        calls a monitor -- the same list `xrandr --listmonitors` prints,
+        including any a `--setmonitor` defines -- and its sizes are live
+        rather than the connection-setup record warned about below.
+
+        `is_active=True`: a disconnected output is not a screen anyone can
+        click on, and reporting one would put a phantom in the list.
+        """
+        randr = _randr()
+        if randr is None:
+            return []
+        try:
+            monitors = randr.get_monitors(root, is_active=True).monitors
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+            return []
+        screens = []
+        for offset, monitor in enumerate(monitors):
+            name = f"monitor{start + offset}"
+            # The name is an atom, and resolving it is the only part of this
+            # that can fail on a server that answered the request -- a name
+            # is cosmetic, so a failure costs the label, not the monitor.
+            with contextlib.suppress(Exception):
+                name = self._display.get_atom_name(monitor.name) or name
+            screens.append(
+                Screen(
+                    index=start + offset,
+                    width=monitor.width_in_pixels,
+                    height=monitor.height_in_pixels,
+                    name=name,
+                )
+            )
+        return screens
+
+    def screens(self):
+        """Every monitor RandR reports, or every X screen where it cannot.
+
+        A dual-head desktop is one X screen with two monitors in it, so the
+        per-X-screen fallback below answers "one screen" there -- see
+        `_randr_monitors`, which is asked first for each root and whose
+        answer replaces that root's single entry.
+
+        The fallback's size comes from the root window rather than from
         `width_in_pixels`, for the reason spelled out in _drawable_size:
         the latter is part of the connection setup, sent once and never
         revised, so it reports whatever the screen was when the process
@@ -760,9 +826,16 @@ class X11Backend(GUIBackend):
         stale size still beats no answer for a purely informational call.
         """
         self.require(Capability.SCREEN_INFO)
-        screens = []
+        screens: list[Screen] = []
         for index in range(self._display.screen_count()):
             screen = self._display.screen(index)
+            # Per root, not once for the default one: a `:0.1` second X
+            # screen has a root of its own, and asking RandR about only the
+            # first would drop it from the list entirely.
+            monitors = self._randr_monitors(screen.root, len(screens))
+            if monitors:
+                screens.extend(monitors)
+                continue
             width, height = screen.width_in_pixels, screen.height_in_pixels
             try:
                 geometry = screen.root.get_geometry()
@@ -771,7 +844,12 @@ class X11Backend(GUIBackend):
             else:
                 width, height = geometry.width, geometry.height
             screens.append(
-                Screen(index=index, width=width, height=height, name=f"screen{index}")
+                Screen(
+                    index=len(screens),
+                    width=width,
+                    height=height,
+                    name=f"screen{index}",
+                )
             )
         return screens
 
