@@ -5,6 +5,24 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [Unreleased]
+
+### Documented
+
+- **Python 3.16 was checked rather than feared.** The suite's one
+  `DeprecationWarning` ignore exists because PyGObject's `gi/events.py`
+  probes for the asyncio event-loop-policy APIs that 3.16 removes, and the
+  note above it said those backends might fail at import there. Measured
+  against a locally built **CPython 3.16.0a2** with PyGObject 3.58.1 compiled
+  for it: the attributes are indeed gone, every probe falls back (the policy
+  class simply subclasses `object`), `import gi`, `MainContext.iteration()`
+  and `MainLoop` run/quit all work, and this whole suite passes there — so
+  the window the ignore covers is 3.14/3.15 only, and the warning disappears
+  on the interpreter that was supposed to break. The comment now says that,
+  and CONTRIBUTING.md carries the build recipe, including the three traps
+  that cost a cycle each (no `ssl` without `openssl-devel`, PyGObject's hard
+  `pycairo` dependency, and `--no-build-isolation` needing `meson` on PATH).
+
 ## [0.35.1] — 2026-12-13
 
 ### Fixed

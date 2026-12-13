@@ -27,8 +27,8 @@ Use it to:
 - 🧰 Diagnose desktop automation environments
 - 🔄 Modernize applications and test suites built around older X11 automation
   tools
-- 🎬 Choreograph screen action for film, TV and stage — a character's typing
-  and clicking, landing on cue
+- 🎬 Choreograph screen action for film, TV and stage — a character's typing,
+  mouse movement and clicking, landing on cue
 
 The desktop environments it can drive include, but may not be limited to:
 
