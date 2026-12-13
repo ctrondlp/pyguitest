@@ -11,6 +11,7 @@ here, `pyguitest debug` collects everything a bug report needs — see
 - [A call raises BackendCallTimeout, or the script hangs and ignores every timeout](#a-call-raises-backendcalltimeout-or-the-script-hangs-and-ignores-every-timeout)
 - [Nothing works on macOS: no elements, no input, black screenshots](#nothing-works-on-macos-no-elements-no-input-black-screenshots)
 - [Injected input does nothing](#injected-input-does-nothing)
+- [eiinput reports BackendUnavailable naming a libei teardown crash](#eiinput-reports-backendunavailable-naming-a-libei-teardown-crash)
 - [The wrong characters get typed](#the-wrong-characters-get-typed)
 - [Injected input vanishes on Windows](#injected-input-vanishes-on-windows)
 - [`wait_for_process` matches only the program name on Windows](#wait_for_process-matches-only-the-program-name-on-windows)
@@ -277,6 +278,32 @@ version of this list, with the per-backend detail behind each step. None of
 it applies on Windows or macOS: see
 [Injected input vanishes on Windows](#injected-input-vanishes-on-windows) or
 [Nothing works on macOS](#nothing-works-on-macos-no-elements-no-input-black-screenshots).
+
+## eiinput reports BackendUnavailable naming a libei teardown crash
+
+`connect(backend="eiinput")` declines, with a message about libei segfaulting
+when a context is torn down before its handshake completes. That is python-libei
+refusing to create a context at all, and it is the right outcome: libei
+**1.3.901 and 1.4.0** crash the whole process in `ei_disconnect()` when the
+handshake never completed — including from inside libei's own `ei_dispatch()`
+when the compositor goes away first, which no Python code can intercept.
+Upstream fixed it in **1.5.0**. Debian 13 (trixie) ships an affected 1.3.901.
+
+`pyguitest debug` prints the version it read and the full reason on its `libei`
+line, and `pyguitest doctor` says so too when the condition is live here.
+
+What to do:
+
+- **Use another input backend.** Every other one is unaffected, and `eiinput`
+  is opt-in anyway — a session that does not ask for it by name never built it.
+  On a Wayland session that means the portal or uinput paths; see
+  [input.md](input.md).
+- **Or install libei 1.5.0 or newer**, which is a distribution question rather
+  than something pip can supply.
+- If your compositor always completes the handshake and never disappears
+  mid-connect, `PYTHON_LIBEI_ALLOW_PRE_HANDSHAKE_CRASH=1` lifts python-libei's
+  refusal. It does not make the crash impossible, only accepted — python-libei's
+  own troubleshooting page is the detail.
 
 ## The wrong characters get typed
 

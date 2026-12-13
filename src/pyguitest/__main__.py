@@ -159,6 +159,22 @@ def _doctor() -> int:
                 "asymmetric multi-layout\n  keyboard can mistype; installing "
                 "libxkbcommon restores full accuracy"
             )
+        libei = _libei_status()
+        if libei and libei["unusable_reason"]:
+            # Same rule as the widths note above: doctor speaks only when the
+            # condition is actually live here. There is nothing to install
+            # on, say, Debian 13 -- the fixed libei is 1.5.0 and the
+            # distribution ships 1.3.901 -- so this says what it costs and
+            # leaves the choice, rather than naming a package that would not
+            # help.
+            print()
+            print(
+                f"libei {libei['version'] or 'version unknown'} -- the eiinput "
+                "backend is unavailable:\n  this libei crashes on a context torn "
+                "down before its handshake\n  completes (fixed upstream in 1.5.0). "
+                "Every other input backend\n  is unaffected; `pyguitest debug` "
+                "prints the full reason"
+            )
     return 0
 
 
@@ -279,6 +295,10 @@ def _debug_data(gui) -> dict:
         # so whether the reduced-guarantee flattened-core-map fallback could be
         # reached here. None off X11. See _x11_altgr_widths.
         "x11_altgr_widths": _x11_altgr_widths(gui),
+        # Which native libei python-libei found, and whether it will create
+        # a context here at all. None when the bindings are absent. See
+        # _libei_status.
+        "libei": _libei_status(),
         # Reported on every desktop, not only where a hint fires for it.
         # `doctor` warns about this on KDE alone, because that is the only
         # place it was observed to break anything (see hints.py) -- but the
@@ -298,6 +318,34 @@ def _debug_data(gui) -> dict:
         # session.assistive_technology_enabled.
         "assistive_technology": assistive_technology_enabled(),
     }
+
+
+def _libei_status() -> dict | None:
+    """What python-libei reports about the native libei, or None if absent.
+
+    None when the bindings are not installed at all: `eiinput` is an opt-in
+    extra and its absence already shows up as a missing capability. Where
+    they are installed, two facts a Wayland bug report needs: which libei
+    is loaded, and whether it will create a context at all -- 1.3.901 and
+    1.4.0 segfault on a context torn down before its handshake completes,
+    so python-libei 0.8.5+ refuses to create one rather than crash the
+    process. `version` is None where the bindings are too old to report it
+    (before 0.8.5), which is not the same as "no libei".
+    """
+    try:
+        from libei import ei
+    except Exception:  # noqa: BLE001 -- diagnostics never fail the report
+        return None
+    try:
+        version = getattr(ei, "installed_version", lambda: None)()
+        reason = getattr(ei, "unusable_reason", lambda: None)()
+        return {
+            "available": ei.is_available(),
+            "version": ".".join(str(part) for part in version) if version else None,
+            "unusable_reason": reason,
+        }
+    except Exception:  # noqa: BLE001 -- diagnostics never fail the report
+        return None
 
 
 def _x11_altgr_widths(gui) -> dict | None:
@@ -486,6 +534,18 @@ def _format_debug(data: dict) -> str:
                 " -- an asymmetric multi-layout keyboard (a narrow us beside a "
                 "wider de) may mistype AltGr; install libxkbcommon to restore it"
                 if widths["reduced_guarantee"]
+                else ""
+            )
+        )
+    libei = data.get("libei")
+    if libei:
+        lines.append(
+            "libei        "
+            + (f"libei {libei['version']}" if libei["version"] else "version unknown")
+            + (" (native library not loadable)" if not libei["available"] else "")
+            + (
+                f" -- eiinput withheld: {libei['unusable_reason']}"
+                if libei["unusable_reason"]
                 else ""
             )
         )

@@ -338,7 +338,17 @@ check_build() {
         tagged=""
         if command -v git >/dev/null &&
             tag="$(git -C "$ROOT" describe --exact-match --tags HEAD 2>/dev/null)"; then
-            [[ $tag == v* ]] && tagged="$tag"
+            # Only a clean tree makes HEAD's tag a description of what was
+            # just built. Preparing the next release leaves the version
+            # bumped and uncommitted on top of the previous release's tag,
+            # which is the normal state here and not a mismatch -- the
+            # artifact describes the working tree, which the tag does not
+            # claim to. CI, which this check exists for, builds a clean
+            # checkout.
+            if [[ $tag == v* ]] &&
+                [[ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+                tagged="$tag"
+            fi
         fi
         if [[ $tagged ]]; then
             built="$(cd "$dist" && printf '%s' pyguitest-*.tar.gz)"

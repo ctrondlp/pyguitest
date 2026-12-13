@@ -214,12 +214,22 @@ class FakeSender:
         return cls(fd=fd)
 
 
-def install_fake_ei(sender=None):
+class FakeEiError(Exception):
+    """Stands in for libei.ei.Error -- what a rejected fd raises."""
+
+
+def install_fake_ei(sender=None, unusable_reason=None):
     ei = types.ModuleType("libei.ei")
     ei.DeviceCapability = FakeDeviceCapability
     ei.EventType = FakeEventType
     ei.Sender = sender if sender is not None else FakeSender
+    ei.Error = FakeEiError
     ei.is_available = lambda: True
+    # python-libei 0.8.5+ answers None when a context can be created and the
+    # refusal sentence otherwise. `unusable_reason=None` leaves the callable
+    # in place answering None, which is what a healthy install looks like;
+    # tests for an older binding delete the attribute instead.
+    ei.unusable_reason = lambda: unusable_reason
 
     libei_pkg = types.ModuleType("libei")
     libei_pkg.ei = ei
@@ -385,6 +395,102 @@ class TestAvailability(unittest.TestCase):
                 LibeiBackend()
             self.assertIn("PyGObject", str(ctx.exception))
             self.assertIn("python-libei", str(ctx.exception))
+
+
+class TestALibeiThatCannotCreateAContext(unittest.TestCase):
+    """python-libei 0.8.5+ refuses outright on libei 1.3.901/1.4.0.
+
+    Those two releases segfault when a context is torn down before its
+    handshake completes, so the bindings decline to create one -- with a
+    RuntimeError, which this package's session composition does not
+    understand. Left untranslated it reaches `connect()` as itself instead
+    of taking this backend out of the running like any other missing piece.
+    """
+
+    def test_the_refusal_is_reported_before_any_portal_consent(self):
+        ei_patcher = install_fake_ei(unusable_reason="this libei segfaults on teardown")
+        ei_patcher.start()
+        self.addCleanup(ei_patcher.stop)
+        from pyguitest.backends.eiinput import LibeiBackend
+
+        with mock.patch("pyguitest.backends.eiinput._portal") as portal:
+            with self.assertRaises(BackendUnavailable) as ctx:
+                LibeiBackend()
+            # The whole point of asking first: negotiating raises a consent
+            # dialog, and nobody should be asked to approve input injection
+            # for a backend that cannot work afterwards.
+            portal.assert_not_called()
+        self.assertIn("segfaults on teardown", str(ctx.exception))
+
+    def test_an_injected_device_is_not_refused(self):
+        # Nothing creates a context on that path -- the caller supplied one,
+        # and met (or did not) the same refusal themselves.
+        ei_patcher = install_fake_ei(unusable_reason="this libei segfaults on teardown")
+        ei_patcher.start()
+        self.addCleanup(ei_patcher.stop)
+        portal_patcher, _portal = install_fake_portal()
+        portal_patcher.start()
+        self.addCleanup(portal_patcher.stop)
+        from pyguitest.backends.eiinput import LibeiBackend
+
+        gui = LibeiBackend(device=FakeDevice())
+        self.assertIsNotNone(gui)
+
+    def test_a_binding_too_old_to_be_asked_has_no_opinion(self):
+        # Before 0.8.5 there is no probe -- and no refusal either, which is
+        # what the floor in pyproject.toml exists to guarantee away.
+        ei_patcher = install_fake_ei()
+        ei_patcher.start()
+        self.addCleanup(ei_patcher.stop)
+        from pyguitest.backends import eiinput
+
+        del sys.modules["libei.ei"].unusable_reason
+        self.assertIsNone(eiinput._libei_refusal(sys.modules["libei.ei"]))
+
+    def test_a_probe_that_raises_is_treated_as_no_opinion(self):
+        def explode():
+            raise RuntimeError("probe failed")
+
+        ei_patcher = install_fake_ei()
+        ei_patcher.start()
+        self.addCleanup(ei_patcher.stop)
+        from pyguitest.backends import eiinput
+
+        sys.modules["libei.ei"].unusable_reason = explode
+        self.assertIsNone(eiinput._libei_refusal(sys.modules["libei.ei"]))
+
+
+class TestALibeiThatRejectsThePortalFd(unittest.TestCase):
+    """create_for_fd's own failures are this backend being unavailable too."""
+
+    def _build_with(self, exception):
+        class RefusingSender(FakeSender):
+            @classmethod
+            def create_for_fd(cls, fd, name=None):
+                raise exception
+
+        ei_patcher = install_fake_ei(sender=RefusingSender)
+        ei_patcher.start()
+        self.addCleanup(ei_patcher.stop)
+        portal_patcher, _portal = install_fake_portal()
+        portal_patcher.start()
+        self.addCleanup(portal_patcher.stop)
+        from pyguitest.backends.eiinput import LibeiBackend
+
+        with self.assertRaises(BackendUnavailable) as ctx:
+            LibeiBackend()
+        return ctx.exception
+
+    def test_a_runtime_error_becomes_backend_unavailable(self):
+        # What a python-libei refusal, or a library too old to export a
+        # function, raises.
+        failure = self._build_with(RuntimeError("no context here"))
+        self.assertIn("no context here", str(failure))
+
+    def test_an_ei_error_becomes_backend_unavailable(self):
+        # What libei itself raises when it will not take the fd.
+        failure = self._build_with(FakeEiError("bad fd"))
+        self.assertIn("bad fd", str(failure))
 
 
 class TestCapabilities(LibeiTestCase):

@@ -133,7 +133,7 @@ atspi = ["dogtail>=2.0"]        # element automation. NB: dogtail declares no
                                 # the distro. See README INSTALL.
 x11   = ["python-xlib>=0.33"]   # X11 backend, incl. FreeBSD/Solaris
 uinput = ["evdev>=1.9"]         # last-resort input where no tool is installed
-eiinput = ["python-libei[portal]>=0.5.2"]
+eiinput = ["python-libei[portal]>=0.8.5"]
                                    # libei input backend (opt-in). 0.5.2 is
                                    # the floor because
                                    # InputCaptureSession.wait_for_activation()

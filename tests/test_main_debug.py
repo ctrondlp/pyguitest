@@ -17,6 +17,7 @@ from pyguitest.__main__ import (
     _debug_data,
     _env_field_value,
     _format_debug,
+    _libei_status,
     _os_release_pretty,
     _sandbox_kind,
     main,
@@ -304,6 +305,43 @@ class TestDebugData(unittest.TestCase):
         text = _format_debug(_debug_data(gui))
         self.assertIn("reduced guarantee", text)
         self.assertIn("install libxkbcommon", text)
+
+    def test_libei_status_is_none_without_the_bindings(self):
+        # eiinput is an opt-in extra; its absence is already a missing
+        # capability, so the report says nothing rather than inventing a row.
+        with mock.patch.dict("sys.modules", {"libei": None}):
+            self.assertIsNone(_libei_status())
+
+    def test_libei_status_reports_the_version_and_the_refusal(self):
+        import sys
+        import types
+
+        ei = types.ModuleType("libei.ei")
+        ei.is_available = lambda: True
+        ei.installed_version = lambda: (1, 4, 0)
+        ei.unusable_reason = lambda: "this libei segfaults on teardown"
+        libei = types.ModuleType("libei")
+        libei.ei = ei
+        with mock.patch.dict(sys.modules, {"libei": libei, "libei.ei": ei}):
+            status = _libei_status()
+        self.assertEqual(status["version"], "1.4.0")
+        self.assertEqual(status["unusable_reason"], "this libei segfaults on teardown")
+
+    def test_format_debug_names_an_unusable_libei(self):
+        data = _debug_data(_FakeGui(_environment()))
+        data["libei"] = {
+            "available": True,
+            "version": "1.4.0",
+            "unusable_reason": "this libei segfaults on teardown",
+        }
+        text = _format_debug(data)
+        self.assertIn("libei 1.4.0", text)
+        self.assertIn("eiinput withheld", text)
+
+    def test_format_debug_says_nothing_about_a_libei_that_is_absent(self):
+        data = _debug_data(_FakeGui(_environment()))
+        data["libei"] = None
+        self.assertNotIn("eiinput withheld", _format_debug(data))
 
     def test_tool_groups_cover_every_kind_tools_py_defines(self):
         data = _debug_data(_FakeGui(_environment()))

@@ -32,7 +32,7 @@ rather than an error.
 | `gnomeshell` | window control, prompt-free per-window capture, and outputs with their scale on GNOME | — | PyGObject | — (plus the [Shell extension](../gnome-shell-extension/README.md), installed by hand) |
 | `input` | pointer and keyboard through a CLI tool | — | — | `wdotool`, `wtype`, `ydotool` or `xdotool` |
 | `uinput` | in-process pointer and keyboard | `[uinput]` (evdev) | — | — (needs [`/dev/uinput` access](input.md#uinput-devuinput-permissions)) |
-| `eiinput` *(opt-in)* | keymap-safe input over libei | `[eiinput]` (`python-libei[portal]`, which brings PyGObject with it) | `libei`, gobject-introspection | — |
+| `eiinput` *(opt-in)* | keymap-safe input over libei | `[eiinput]` (`python-libei[portal]`, which brings PyGObject with it) | `libei` **1.5.0+ or 1.2.x and older** (see below), gobject-introspection | — |
 | `portal` *(opt-in)* | keyboard and pointer buttons/scroll via the RemoteDesktop portal, and the clipboard with `clipboard=True` — the only clipboard path on GNOME | — | PyGObject | — |
 | `capture` | screenshots | — | — | `grim`, `gnome-screenshot`, `spectacle`, `import` or `screencapture` |
 | `portalcapture` *(opt-in)* | screenshots via the Screenshot portal, no tool needed | — | PyGObject | — |
@@ -47,6 +47,14 @@ collide for historical reasons. Windows and macOS have backends of their own
 — `win32` and `uia`, `macos` and `macquartz` — described under
 [On Windows](#on-windows) and [On macOS](#on-macos). `[dev]` (pytest, ruff,
 mypy) is covered in [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+One row asks for a libei that is new enough *or* old enough. libei **1.3.901
+and 1.4.0** segfault when an ei context is torn down before its handshake
+completes — a crash upstream fixed in 1.5.0, and one Debian 13 ships — so
+python-libei refuses to create a context on those two releases, and `eiinput`
+reports itself unavailable rather than risking the process. Nothing else is
+affected, and `eiinput` is opt-in; see
+[eiinput reports BackendUnavailable naming a libei teardown crash](troubleshooting.md#eiinput-reports-backendunavailable-naming-a-libei-teardown-crash).
 
 Two rows need less than they appear to. `windows` on sway, Hyprland, niri and
 COSMIC needs **nothing at all**: window control speaks their unix sockets
