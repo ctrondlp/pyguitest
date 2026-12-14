@@ -22,7 +22,7 @@ from collections import namedtuple
 from ..capabilities import Capability, CapabilitySet
 from ..errors import CapabilityUnsupported, PyGUITestError, WindowNotFound
 from ..ipc import DEFAULT_TIMEOUT
-from .base import GUIBackend, Screen, Window
+from .base import GUIBackend, Screen, Window, layout_region
 
 __all__ = [
     "SwayBackend",
@@ -598,18 +598,81 @@ class SwayBackend(_WindowBackend):
         return any(self._window(n).handle == handle for n in self._views(tree))
 
     def screens(self):
-        """Every output, with size and scale."""
+        """Every active output, with its logical size and scale.
+
+        `rect` is logical on both axes and in both halves, which is
+        measured rather than assumed: on a two-output headless session,
+        scaling one output to 2 took its `rect` from 1280x720 to 640x360
+        and left its neighbour's origin at the neighbour's own logical
+        width. So nothing is divided here, unlike `kscreen` and
+        `hyprland`, whose sizes arrive in physical pixels.
+
+        **Inactive outputs are skipped.** sway keeps reporting a
+        switched-off output and reports it as nothing: measured,
+        `swaymsg output <name> disable` leaves it `active: false` with
+        `rect` all zeros and `scale` *null*. Reported straight through,
+        that was a zero-sized `Screen` with `scale=None` in the list --
+        a shape every arithmetic caller of `screens()` would divide by --
+        and it would have pulled `desktop_region`'s corner to (0, 0) from
+        wherever the live outputs actually sit. `niri` and `kscreen`
+        already skipped theirs; this is the backend that did not.
+        """
         self.require(Capability.SCREEN_INFO)
         return [
             Screen(
-                index=i,
-                width=o["rect"]["width"],
-                height=o["rect"]["height"],
-                scale=o.get("scale", 1.0),
-                name=o.get("name", ""),
+                index=index,
+                width=rect["width"],
+                height=rect["height"],
+                scale=output.get("scale", 1.0),
+                name=output.get("name", ""),
             )
-            for i, o in enumerate(self.transport.get_outputs())
+            for index, (output, rect) in enumerate(self._active_outputs())
         ]
+
+    def desktop_region(self):
+        """Every active output's logical rectangle, as one bounding box.
+
+        See `GUIBackend.desktop_region`, where sway was named as owed on
+        the reasoning that it reports a size but no origin. `rect` is
+        `x, y, width, height` -- "the bounds for the output",
+        `sway-ipc(7)`'s own words -- so the origin was never missing, and
+        this backend's own `geometry()` has always read window rectangles
+        out of the same space.
+
+        **sway does not normalise its layout to the corner**, which is why
+        `layout_region` takes the smallest origin rather than assuming
+        (0, 0). Measured on a two-output headless session: moving one
+        output to `position -1000 -50` reported `x: -1000, y: -50` and
+        sway re-packed the other to `(280, -50)` instead of shifting the
+        layout back. A whole-desktop capture there starts at (-1000, -50),
+        and the default's identity reading would have placed every
+        `locate_image` match 1000px to its right.
+        """
+        self.require(Capability.SCREEN_INFO)
+        return layout_region(
+            (rect["x"], rect["y"], rect["width"], rect["height"])
+            for _, rect in self._active_outputs()
+        )
+
+    def _active_outputs(self):
+        """Every output sway is driving, paired with its own `rect`.
+
+        One reader for both public methods so the active filter cannot
+        drift between them. An output with no usable rectangle is dropped
+        here rather than guarded for twice: sway publishes zeros for a
+        disabled one, and `active` is the field that says so.
+        """
+        found = []
+        for output in self.transport.get_outputs() or ():
+            if not output.get("active", True):
+                continue
+            rect = output.get("rect") or {}
+            if not all(isinstance(rect.get(k), int) for k in ("x", "y")):
+                continue
+            if not (rect.get("width") and rect.get("height")):
+                continue
+            found.append((output, rect))
+        return found
 
 
 _LUA_DISPATCH_REFUSALS = (
@@ -993,22 +1056,67 @@ class HyprlandBackend(_WindowBackend):
         `displayconfig.logical_monitors` applies to Mutter's.
         """
         self.require(Capability.SCREEN_INFO)
-        screens = []
-        for index, monitor in enumerate(self.transport.monitors()):
+        return [
+            Screen(
+                index=index,
+                width=width,
+                height=height,
+                scale=scale,
+                name=name,
+            )
+            for index, (_, _, width, height, scale, name) in enumerate(
+                self._monitor_rects()
+            )
+        ]
+
+    def desktop_region(self):
+        """Every monitor's logical rectangle, as one bounding box.
+
+        See `GUIBackend.desktop_region`, where Hyprland was named as owed
+        on the reasoning that it reports a size but no origin. `hyprctl
+        monitors` reports `x` and `y` beside the size, in the logical
+        layout space every coordinate this backend answers in -- the space
+        `geometry()`, `move_window()` and `window_at()` already use.
+
+        **The origin is logical while `width`/`height` are the physical
+        mode, so only one half of each record is divided**, which is the
+        same split `screens()` documents and the reason both go through
+        `_monitor_rects`. A rectangle built from a logical origin and a
+        physical extent overstates the desktop by the scale, and overstates
+        it *asymmetrically* on a multi-monitor layout, since each origin
+        already accounts for its neighbours' logical widths.
+        """
+        self.require(Capability.SCREEN_INFO)
+        return layout_region(
+            (x, y, width, height) for x, y, width, height, _, _ in self._monitor_rects()
+        )
+
+    def _monitor_rects(self):
+        """Each monitor as `(x, y, width, height, scale, name)`, logical.
+
+        One reader for both public methods: the quarter-turn swap and the
+        scale division are the two things a reader of this backend has to
+        get right, and having them in one place is what keeps
+        `screens()`'s size and `desktop_region()`'s extent the same
+        number.
+        """
+        rects = []
+        for monitor in self.transport.monitors() or ():
             scale = monitor.get("scale", 1.0)
             width, height = monitor["width"], monitor["height"]
             if _quarter_turned(monitor.get("transform")):
                 width, height = height, width
-            screens.append(
-                Screen(
-                    index=index,
-                    width=_logical(width, scale),
-                    height=_logical(height, scale),
-                    scale=scale,
-                    name=monitor.get("name", ""),
+            rects.append(
+                (
+                    int(monitor.get("x", 0) or 0),
+                    int(monitor.get("y", 0) or 0),
+                    _logical(width, scale),
+                    _logical(height, scale),
+                    scale,
+                    monitor.get("name", ""),
                 )
             )
-        return screens
+        return rects
 
 
 _NIRI_MISSING_WINDOW = ("no such window", "no window", "not found", "does not exist")
@@ -1551,10 +1659,7 @@ class NiriBackend(_WindowBackend):
         """
         self.require(Capability.SCREEN_INFO)
         screens: list[Screen] = []
-        for name, output in sorted((self.transport.outputs() or {}).items()):
-            logical = output.get("logical")
-            if not logical:
-                continue
+        for name, output, logical in self._logical_outputs():
             screens.append(
                 Screen(
                     index=len(screens),
@@ -1565,6 +1670,48 @@ class NiriBackend(_WindowBackend):
                 )
             )
         return screens
+
+    def desktop_region(self):
+        """Every enabled output's logical rectangle, as one bounding box.
+
+        See `GUIBackend.desktop_region`, where niri was named as owed on
+        the reasoning that it reports a size but no origin. It reports the
+        origin in the same `logical` record as the size, and this backend
+        has read it since before that note was written: `_output_origins`
+        turns a window's workspace-relative position into a screen
+        coordinate with exactly these numbers, so the space they live in is
+        the space `geometry()` answers in -- already proven by every window
+        rectangle this backend has ever returned.
+
+        Everything in `logical` is logical, as the key says, so nothing is
+        divided here -- unlike `kscreen` and `hyprland`, whose sizes arrive
+        in physical pixels.
+        """
+        self.require(Capability.SCREEN_INFO)
+        return layout_region(
+            (
+                logical.get("x", 0),
+                logical.get("y", 0),
+                logical.get("width", 0),
+                logical.get("height", 0),
+            )
+            for _, _, logical in self._logical_outputs()
+        )
+
+    def _logical_outputs(self):
+        """Every output with a logical rectangle, as `(name, record, logical)`.
+
+        One reader for both public methods. A disabled output has no
+        `logical` key at all, which is what makes this the filter rather
+        than a separate enabled flag.
+        """
+        found = []
+        for name, output in sorted((self.transport.outputs() or {}).items()):
+            logical = output.get("logical")
+            if not logical:
+                continue
+            found.append((name, output, logical))
+        return found
 
 
 class KdotoolBackend(_WindowBackend):

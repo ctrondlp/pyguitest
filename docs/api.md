@@ -2772,16 +2772,18 @@ captured image's own size against that rectangle. A backend with no
 answer keeps image pixel (0, 0) as screen (0, 0) at one pixel per
 unit, which is right on any single-monitor, non-HiDPI desktop.
 
-**A scaled Wayland session is where that assumption breaks**, and it
-is worth knowing because only `win32` and `macos` override
-`desktop_region` — so every Linux backend gives "no answer", and a
-scaled COSMIC or KWin desktop really is `scale` device pixels per
-logical unit. A match there comes back off by `scale`, and a
-`within=` search crops its haystack to a logical rectangle read as
-image pixels. `screenshot(region=...)` is unaffected, deriving its
-scale from the image against the logical desktop instead; closing it
-here needs an origin as well as a size, which `Screen` does not
-carry. Named in `docs/validation.md` as owed rather than guessed at.
+**A scaled Wayland session is where that assumption used to
+break**: a whole-desktop capture on a scaled compositor really is
+`scale` device pixels per logical unit, so a match came back off by
+exactly that factor and a `within=` search cropped its haystack to a
+logical rectangle read as image pixels. Every backend that reports
+screens now answers `desktop_region` instead — `gnomeshell` and
+`cosmic` from 0.36.1, then `kscreen` (KWin), `sway`, `hyprland` and
+`niri` — so the ratio is derived rather than assumed on each. `x11`
+keeps the default by design: an X root starts at (0, 0) and X11 has
+no scale, which is what that default already says.
+`screenshot(region=...)` was never affected, deriving its scale from
+the image against the logical desktop instead.
 
 The whole desktop is captured even for `within`, rather than only the
 window's rectangle: a capture tool handed a rectangle hanging off the

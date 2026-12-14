@@ -2,7 +2,16 @@
 # Run over everything:  pre-commit run --all-files
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.9
+    # Held equal to the ruff that CI pins (.github/workflows/ci.yml), because
+    # the two disagreeing is worse than either: at v0.6.9 this hook reported
+    # thirteen findings current ruff does not -- UP038 x11, UP027, C416, all
+    # rules since deprecated or removed -- and with `--fix` it rewrote one of
+    # them and blocked the commit on the other twelve, against a CI that was
+    # perfectly green. The hook has never actually run in this repo
+    # (`.git/hooks/pre-commit` is absent and `pre-commit` is not installed),
+    # so this is the pin being made correct for whoever installs it first
+    # rather than a fix for something observed. Move it with CI's.
+    rev: v0.16.5
     hooks:
       - id: ruff            # lint, with --fix for what is mechanical
         args: [--fix]

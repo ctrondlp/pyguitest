@@ -44,10 +44,11 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from dataclasses import dataclass
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import PyGUITestError
-from .base import GUIBackend, Screen
+from .base import GUIBackend, Screen, layout_region
 
 __all__ = ["KScreenBackend", "available"]
 
@@ -88,6 +89,35 @@ def _logical(size: int, scale: float) -> int:
     if factor <= 0:
         return int(size)
     return round(size / factor)
+
+
+def _coordinate(raw: object) -> int:
+    """One axis of an output's origin, or 0 where KScreen gave nothing.
+
+    A missing or non-numeric `pos` is an output KWin has not placed yet
+    rather than one at the corner, but there is no third answer to give
+    from here: `desktop_region` merges origins with extents and cannot
+    carry an unknown. 0 is the assumption the layout is normalised, which
+    is what every single-output desktop reports anyway, and it keeps one
+    unplaced output from moving the whole rectangle.
+    """
+    return int(raw) if isinstance(raw, int | float) and not isinstance(raw, bool) else 0
+
+
+@dataclass(frozen=True)
+class _Output:
+    """One enabled output, with every number already in logical units.
+
+    The scale is kept beside them because `Screen.scale` reports it and a
+    caller multiplies back by it; the sizes here are already divided.
+    """
+
+    name: str
+    x: int
+    y: int
+    width: int
+    height: int
+    scale: float
 
 
 def available() -> bool:
@@ -178,11 +208,67 @@ class KScreenBackend(GUIBackend):
         it went with the swap they existed for.
         """
         self.require(Capability.SCREEN_INFO)
+        return [
+            Screen(
+                index=index,
+                width=output.width,
+                height=output.height,
+                scale=output.scale,
+                name=output.name,
+            )
+            for index, output in enumerate(self._outputs())
+        ]
+
+    def desktop_region(self):
+        """Every enabled output's logical rectangle, as one bounding box.
+
+        See `GUIBackend.desktop_region`, where KWin was named as owed on
+        the reasoning that KScreen reports a size but no origin. It
+        reports both: `pos` sits beside `size` in the same
+        `kscreen-doctor --json` record this backend already parses, and
+        the fixtures in `tests/test_kscreen.py` -- captured live at scale 1
+        and scale 2 -- have carried it all along, unread.
+
+        **`pos` is logical where `size` is not, so the two cannot be
+        merged without the division.** Traced to the authority rather than
+        inferred: libkscreen 6.8.4's `ConfigSerializer::serializeOutput`
+        writes `pos` from `Output::pos()`, which its kwayland backend sets
+        from `kde_output_device_v2`'s `geometry(x, y, ...)` event -- the
+        output's position in the global compositor space, the same
+        quantity `wl_output.geometry` carries and the same one `cosmic`
+        rests its origins on. KWin's own `supportInformation()` prints that
+        space directly: `Geometry: 0,0,640x400` for the 1280x800 panel at
+        scale 2 this module's header quotes. `size` is the rotated mode in
+        physical pixels, so it goes through `_logical` exactly as
+        `screens()` sends it -- mixing a logical origin with a physical
+        extent would stretch the rectangle by the scale on the sessions
+        this method exists for.
+
+        Disabled outputs are left out, for the reason `screens()` gives
+        and one more: KScreen publishes no size for them, so an output a
+        VM has switched off cannot contribute a rectangle at all.
+        """
+        self.require(Capability.SCREEN_INFO)
+        return layout_region(
+            (output.x, output.y, output.width, output.height)
+            for output in self._outputs()
+        )
+
+    def _outputs(self) -> list[_Output]:
+        """Every enabled output, in logical units, read once.
+
+        One reader for both public methods, so the enabled filter, the
+        scale division and the `pos` origin cannot drift apart between
+        them -- `screens()` reporting a physical size while
+        `desktop_region()` reported a logical one would be the same
+        one-field-two-units defect this backend's own size handling was
+        added to fix.
+        """
         try:
             report = json.loads(self._runner())
         except ValueError as exc:
             raise PyGUITestError(f"{TOOL} did not return JSON: {exc}") from exc
-        found: list[Screen] = []
+        found: list[_Output] = []
         for output in report.get("outputs") or ():
             if not output.get("enabled"):
                 continue
@@ -194,13 +280,15 @@ class KScreenBackend(GUIBackend):
                 scale = float(output.get("scale", 1.0))
             except (TypeError, ValueError):
                 scale = 1.0
+            pos = output.get("pos") or {}
             found.append(
-                Screen(
-                    index=len(found),
+                _Output(
+                    name=str(output.get("name") or ""),
+                    x=_coordinate(pos.get("x")),
+                    y=_coordinate(pos.get("y")),
                     width=_logical(width, scale),
                     height=_logical(height, scale),
                     scale=scale,
-                    name=str(output.get("name") or ""),
                 )
             )
         return found

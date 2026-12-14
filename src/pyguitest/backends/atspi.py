@@ -1956,6 +1956,20 @@ defined above `AtspiBackend`, so it cannot read the class attribute -- and
 """
 
 _DEFAULT_CALL_TIMEOUT = 20.0
+
+_ACTIVATION_SETTLE = 1.0
+"""Seconds `activate_window` waits for its own request to take effect.
+
+A window becoming active is the compositor's or manager's answer to a
+request, not the return of the call, so the read-back has to allow for the
+round trip. One second is long enough for every session in the fleet's
+matrix to have settled (the GNOME and MATE measurements that prompted this
+showed no movement at all, not slow movement) and short enough that the one
+verification a session pays is not felt.
+"""
+
+_ACTIVATION_POLL = 0.1
+"""How often `activate_window` re-reads while waiting out the settle."""
 """Default seconds a single AT-SPI call gets before `_run_bounded` treats it
 as hung rather than merely slow.
 
@@ -2465,6 +2479,37 @@ class AtspiBackend(GUIBackend):
         # application, asked once per session and remembered -- see that
         # method.
         self._app_coords_verified: dict[int, bool] = {}
+        self._activation_missed_once = False
+        """Whether one activation has already failed its read-back.
+
+        The capability is withdrawn on the *second* miss, not the first: a
+        slow manager or a one-off focus-stealing refusal should not take
+        WINDOW_ACTIVATE down for the session off a single read, and the
+        latch has no reset. See `activate_window`.
+        """
+        self._activation_verified = False
+        """Whether `activate_window` has already been seen to work here.
+
+        Set on the first activation that the window really took, so the
+        read-back costs one call per session rather than one per
+        activation. See `activate_window`.
+        """
+        self._activation_broken = False
+        """Whether `activate_window` has been seen to do nothing here.
+
+        `capabilities` withdraws WINDOW_ACTIVATE once set, so a composite
+        re-routes to a member that can carry it out.
+        """
+        self._geometry_reader_broken = False
+        """Whether `geometry()` has already failed in its reader.
+
+        `capabilities` withdraws WINDOW_GEOMETRY once this is set, because
+        the declaration rests on `_screen_coords_trustworthy` -- an
+        X11-versus-Wayland question that says nothing about whether
+        dogtail's reader runs here. It cannot be probed up front: dogtail
+        needs a real accessible to read and `capabilities` is evaluated at
+        composition, so the first failure is the probe. See `geometry`.
+        """
 
     def set_window_geometry_source(self, backend):
         """Let `backend` correct this one's element coordinates on Wayland.
@@ -2518,8 +2563,11 @@ class AtspiBackend(GUIBackend):
             Capability.WINDOW_STATE,
             Capability.WINDOW_ACTIVATE,
         }
-        if self._screen_coords_trustworthy:
+        if self._screen_coords_trustworthy and not self._geometry_reader_broken:
             caps.add(Capability.WINDOW_GEOMETRY)
+        if self._activation_broken:
+            # Measured not to work on this session -- see `activate_window`.
+            caps.discard(Capability.WINDOW_ACTIVATE)
         if self._element_coords_trustworthy:
             caps.add(Capability.ELEMENT_GEOMETRY)
         return CapabilitySet(caps)
@@ -4004,9 +4052,114 @@ class AtspiBackend(GUIBackend):
         return self._pyatspi(Capability.WINDOW_STATE).STATE_ACTIVE
 
     def activate_window(self, window):
-        """Give a window keyboard focus."""
+        """Give a window keyboard focus, and check that it took.
+
+        `grabFocus` on a window's own accessible is the only lever AT-SPI
+        has here, and on two sessions measured it moves nothing: on Debian
+        13 GNOME/Mutter and on GhostBSD MATE/X11 the call raised nothing,
+        returned, and left the active window exactly where it was. The
+        reason is structural rather than per-desktop -- a frame is not a
+        focusable widget, and AT-SPI has no window-manager authority to
+        raise one with, which is also why it is *not* a Wayland-only
+        condition the way this backend's coordinate questions are.
+
+        So the result is read back, once per session, through this
+        backend's own `active_window`. A session where it works pays one
+        extra read on the first activation and nothing after it; a session
+        where it does nothing gets a **loud refusal** in place of a silent
+        no-op, and `capabilities` withdraws WINDOW_ACTIVATE from then on --
+        so a composite re-routes to a member that can really do it, which
+        on every desktop in the fleet's matrix is the compositor backend or
+        `x11`. Verified rather than withheld outright because the lever is
+        the toolkit's, and a toolkit and manager this has not met may well
+        honour it; withholding everywhere would be a claim about desktops
+        nobody has measured.
+        """
         self.require(Capability.WINDOW_ACTIVATE)
         _run_bounded(self._call_timeout, window.handle.grabFocus)
+        if self._activation_verified:
+            return
+        deadline = time.monotonic() + _ACTIVATION_SETTLE
+        while True:
+            try:
+                active = self.active_window()
+            except PyGUITestError:
+                # No way to witness it from here. Not evidence either way,
+                # so the claim is left exactly as it was.
+                self._activation_verified = True
+                return
+            if self._is_same_window(active, window):
+                self._activation_verified = True
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(_ACTIVATION_POLL)
+        # Not latched on the first miss. A manager that is merely slow, or
+        # one refusing this activation under focus-stealing prevention,
+        # would otherwise withdraw the capability for the session off a
+        # single one-second read -- and the latch has no reset. The
+        # measured desktops answer this way every time, so a condition that
+        # is real shows up again on the next attempt.
+        if not self._activation_missed_once:
+            self._activation_missed_once = True
+            raise CapabilityUnsupported(
+                Capability.WINDOW_ACTIVATE,
+                self.name,
+                "AT-SPI's grabFocus returned without raising and the window "
+                f"did not become active within {_ACTIVATION_SETTLE:g}s. A "
+                "frame is not a focusable widget and AT-SPI has no "
+                "window-manager authority, so this may be the desktop "
+                "refusing outright -- asked once more before the capability "
+                "is withdrawn",
+            )
+        self._activation_broken = True
+        raise CapabilityUnsupported(
+            Capability.WINDOW_ACTIVATE,
+            self.name,
+            "AT-SPI's grabFocus returned without raising and the window did "
+            f"not become active within {_ACTIVATION_SETTLE:g}s -- a frame is "
+            "not a focusable widget and AT-SPI has no window-manager "
+            "authority, so this desktop needs its compositor backend or x11 "
+            "to activate a window",
+        )
+
+    @staticmethod
+    def _is_same_window(active, wanted):
+        """Whether `active` is the window `wanted`, by identity alone.
+
+        Identity and *not* the title, which was the first shape of this and
+        was wrong in the direction that matters: two windows can share a
+        title, so a title comparison passes for an activation that moved
+        focus to the other one -- and a false pass is worse than a false
+        miss here, because it marks the check verified and nothing looks
+        again for the rest of the session. A false miss only costs a second
+        attempt, since the withdrawal needs two.
+
+        `Window` compares by handle, which is what makes this meaningful;
+        the `is` check behind it covers a backend whose `Window` wrapper is
+        rebuilt per listing around the same underlying accessible.
+        """
+        if active is None:
+            return False
+        return active == wanted or getattr(active, "handle", None) is getattr(
+            wanted, "handle", object()
+        )
+
+    def _node_still_answers(self, node):
+        """Whether `node` is still a live accessible, asked cheaply.
+
+        A read that failed against a node which has since gone is a stale
+        handle; one that failed against a node still answering is the
+        reader itself. `geometry` tells those apart with this before it
+        latches `_geometry_reader_broken`. Any failure here reads as
+        "gone", which is the conservative direction: it declines to latch
+        rather than withdrawing a capability on a second failed read.
+        """
+        try:
+            _run_bounded(self._call_timeout, lambda: node.name)
+        except Exception:  # noqa: BLE001 - a node that cannot answer is gone
+            return False
+        return True
 
     def geometry(self, window):
         """A window's (x, y, width, height), where coordinates are reliable."""
@@ -4034,6 +4187,28 @@ class AtspiBackend(GUIBackend):
             # in _state_active, with the original error kept in the message
             # since which of ponytail's failure modes this is matters for
             # fixing it.
+            # Stop claiming it. `_screen_coords_trustworthy` answers the
+            # X11-versus-Wayland question and nothing about whether this
+            # reader runs, so the declaration was made on the wrong
+            # evidence -- and a declaration is what a composite routes on,
+            # so until this is withdrawn `atspi` keeps winning
+            # WINDOW_GEOMETRY from a sibling that can actually answer
+            # (priority 90 against `x11`'s 40). It cannot be probed before
+            # the first call: dogtail needs a real accessible to read, and
+            # `capabilities` is evaluated at composition when there may be
+            # no window at all. So the first failure is the probe, and from
+            # here on `supports(WINDOW_GEOMETRY)` tells the truth about
+            # this session.
+            # Latched only where the *reader* is what failed. This `except`
+            # covers every exception, a dead node and a window that closed
+            # between the listing and the read included, and one stale handle
+            # must not withdraw WINDOW_GEOMETRY for the session -- the latch
+            # has no reset. Liveness is asked rather than the message
+            # matched, because ponytail's failure modes have no closed list
+            # to match against (see above) while "does this node still answer
+            # at all" is one cheap question.
+            if self._node_still_answers(node):
+                self._geometry_reader_broken = True
             raise CapabilityUnsupported(
                 Capability.WINDOW_GEOMETRY,
                 self.name,
