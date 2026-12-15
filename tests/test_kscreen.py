@@ -243,5 +243,100 @@ class TestKScreenBackend(unittest.TestCase):
         self.assertEqual(_backend({}).screens(), [])
 
 
+class TestDesktopRegion(unittest.TestCase):
+    """Where a whole-desktop capture starts on KWin, and how much it covers.
+
+    KWin was named as owed in `GUIBackend.desktop_region` on the reasoning
+    that KScreen reports a size but no origin. It reports `pos` beside
+    `size`, and the fixtures above -- captured live -- have carried it all
+    along. The thing these tests pin is the unit split: `pos` is logical
+    (libkscreen writes it from the `kde_output_device_v2` geometry event,
+    the output's position in the global compositor space) while `size` is
+    the rotated mode in physical pixels, so only one of the two is divided.
+    """
+
+    def _second(self, **fields):
+        """A second enabled output, copied from the measured one."""
+        second = json.loads(json.dumps(MEASURED["outputs"][0]))
+        second.update(fields)
+        return second
+
+    def test_one_unscaled_output_is_its_own_logical_rectangle(self):
+        self.assertEqual(_backend(MEASURED).desktop_region(), (0, 0, 1280, 800))
+
+    def test_a_scaled_output_answers_the_logical_size_not_the_mode(self):
+        # The defect this closes: the capture on a 200% session is 1280x800
+        # device pixels over a 640x400 logical desktop, so locate_image
+        # derives a ratio of 2 from these two numbers. Answering the mode
+        # here would make that ratio 1 and leave every match off by the
+        # scale -- which is what the inherited None already did.
+        report = json.loads(json.dumps(MEASURED))
+        report["outputs"][0]["scale"] = 2
+        self.assertEqual(_backend(report).desktop_region(), (0, 0, 640, 400))
+
+    def test_the_origin_is_not_divided_the_way_the_size_is(self):
+        # The assertion that fails if `pos` is ever sent through `_logical`
+        # with the size: at 200% a neighbour placed at x=1280 is already
+        # 1280 *logical* units along, and dividing it would stack the two
+        # outputs on top of each other at 640.
+        report = json.loads(json.dumps(MEASURED))
+        report["outputs"][0]["scale"] = 2
+        report["outputs"].append(
+            self._second(id=3, name="Virtual-3", scale=2, pos={"x": 1280, "y": 0})
+        )
+        self.assertEqual(_backend(report).desktop_region(), (0, 0, 1920, 400))
+
+    def test_two_outputs_merge_into_the_layout_they_cover(self):
+        report = json.loads(json.dumps(MEASURED))
+        report["outputs"].append(
+            self._second(id=3, name="Virtual-3", pos={"x": 1280, "y": 200})
+        )
+        self.assertEqual(_backend(report).desktop_region(), (0, 0, 2560, 1000))
+
+    def test_an_output_left_of_the_first_moves_the_corner(self):
+        report = json.loads(json.dumps(MEASURED))
+        report["outputs"].append(
+            self._second(id=3, name="Virtual-3", pos={"x": -1280, "y": -100})
+        )
+        self.assertEqual(_backend(report).desktop_region(), (-1280, -100, 2560, 900))
+
+    def test_a_disabled_output_contributes_no_rectangle(self):
+        # MEASURED's second output is the switched-off VM connector, which
+        # publishes no size at all -- so this also pins that the filter runs
+        # before the arithmetic rather than after it.
+        report = json.loads(json.dumps(MEASURED))
+        report["outputs"].append(
+            self._second(id=3, name="Virtual-3", enabled=False, pos={"x": 9000, "y": 0})
+        )
+        self.assertEqual(_backend(report).desktop_region(), (0, 0, 1280, 800))
+
+    def test_a_turned_output_covers_the_rectangle_kscreen_already_turned(self):
+        # `size` arrives rotated, so the region follows it without a swap --
+        # the same reading `screens()` rests on, and the one a development
+        # build of 0.35.0 got backwards.
+        self.assertEqual(
+            _backend(MEASURED_TURNED_LEFT).desktop_region(), (0, 0, 533, 853)
+        )
+
+    def test_a_missing_pos_is_read_as_the_corner_rather_than_dropping_the_output(self):
+        # An output KWin has not placed is still an output with a size; the
+        # alternative to assuming the corner is losing it from the layout.
+        report = json.loads(json.dumps(MEASURED))
+        del report["outputs"][0]["pos"]
+        self.assertEqual(_backend(report).desktop_region(), (0, 0, 1280, 800))
+
+    def test_a_nonsense_pos_does_not_raise(self):
+        for nonsense in ("left", None, [12], True):
+            with self.subTest(pos=nonsense):
+                report = json.loads(json.dumps(MEASURED))
+                report["outputs"][0]["pos"] = {"x": nonsense, "y": nonsense}
+                self.assertEqual(_backend(report).desktop_region(), (0, 0, 1280, 800))
+
+    def test_no_enabled_output_is_none_rather_than_an_empty_rectangle(self):
+        # None keeps locate_image's identity reading. A (0, 0, 0, 0) here
+        # would be a ratio of zero against any captured image.
+        self.assertIsNone(_backend({"outputs": []}).desktop_region())
+
+
 if __name__ == "__main__":
     unittest.main()

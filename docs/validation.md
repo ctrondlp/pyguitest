@@ -2157,19 +2157,26 @@ is the doctor's first line of advice on that platform, not a regression.
   `UinputBackend` on both KWin and GNOME — above, and in the tier-6 caveat
   below, where a commanded move was read back off a real X client 1px out
   from rounding. That readback is the proof the pointer physically moved.
-- **`desktop_region()` on KWin and the wlroots compositors.** `locate_image`
-  reads this rectangle to map a capture's pixels back to screen coordinates,
-  so a backend answering `None` on a *scaled* session returns a match off by
-  that session's scale. `win32` and `macos` have always answered; `gnomeshell`
-  and `cosmic` answer as of 2026-12-13 — Mutter normalises its layout to
-  (0, 0), and COSMIC's outputs carry logical origins the protocol agrees on,
-  so both have an honest rectangle to give. **`kscreen` (KWin) and the
-  `windows` group's wlroots members (sway, Hyprland, niri) still do not**:
-  each knows every output's size but not where the outputs sit relative to
-  one another, and `Screen` carries no origin, so a rectangle there would be
-  a guess about layout. Named here rather than invented. `x11` is not on this
-  list by design — an X root starts at (0, 0) and X11 has no scale, so the
-  default's identity reading is already correct there.
+- **`desktop_region()` on KWin and the wlroots compositors** — ~~sway~~,
+  `kscreen` (KWin), Hyprland, niri. `locate_image` reads this rectangle to
+  map a capture's pixels back to screen coordinates, so a backend answering
+  `None` on a *scaled* session returns a match off by that session's scale.
+  `win32` and `macos` have always answered; `gnomeshell` and `cosmic` answer
+  as of 2026-12-13. **All four of the rest now answer too, and the reasoning
+  that put them on this list was wrong**: it said each knew its outputs'
+  sizes but not where they sat, when in fact every one of them publishes an
+  origin in the same record as the size — sway's `rect`, niri's `logical`
+  (which `NiriBackend._output_origins` has always read), Hyprland's `x`/`y`,
+  and KScreen's `pos`, which the fixtures in `tests/test_kscreen.py` had
+  been carrying unread since they were captured. `Screen` has no origin and
+  none of them ask it for one. **All four left this list on 2026-12-14**,
+  each read back against its own compositor's reporting tool in the same
+  run: sway on a live two-output headless session at a scale and a negative
+  origin, KWin and niri on their own boxes at 100% and again at 200%, and
+  Hyprland on Omarchy at 100% and again at 200%. Nothing is owed on this
+  entry. See the dedicated section. `x11` is not on
+  this list by design — an X root starts at (0, 0) and X11 has no scale, so
+  the default's identity reading is already correct there.
 - **`portal`, the input half.** Its CreateSession/SelectDevices/Start
   negotiation has been run against a real xdg-desktop-portal (1.22.1) and
   completes; the keyboard, pointer and scroll methods past that point have
@@ -6238,6 +6245,29 @@ the COSMIC capture blacklist exists because that is not always true —
 is unproven, and the RemoteDesktop portal's four input capabilities are
 consent-dependent.
 
+**Two of that queue have since moved (2026-12-14).** `AtspiBackend`'s
+WINDOW_ACTIVATE is answered above — measured on GNOME and on X11, and now
+verified rather than asserted. The `Tool*` entry, the wlroots
+version-dependent dispatch, `InputCaptureBackend`'s flat `INPUT_CAPTURE` and
+the portal's consent-dependent input all remain untouched.
+
+**A generalised fallback was tried for that queue and withdrawn.** The shape
+was `CompositeBackend` failing over to the next provider on a delegated
+`CapabilityUnsupported` and caching the refusal, which is the contract
+`_grab` applies to capture — so a tool that is present and broken would stop
+taking the session's capability down. A review round found three defects in
+it and the worst is decisive: the library raises that one exception type for
+both "this member cannot do this capability" and "this member cannot do it
+*for this argument*", and `NiriBackend.geometry` raises it per *window* (a
+window with no `tile_pos_in_workspace_view`). Caching that refusal would
+have excluded niri from later geometry calls, routing a different native
+niri window to `x11`, **which cannot see native Wayland windows at all** —
+strictly worse than the problem it was for. Telling the two apart needs a
+distinction at every raise site, which is a design change and not a release
+fix; and a version narrow enough to be safe would have had to exclude the
+window family, which is where the case that prompted it lives. So the honest
+fix is the one below: the *declaration*.
+
 ## The window family, asked whose answer to trust (2026-11-29)
 
 Closes the open half of
@@ -7651,3 +7681,344 @@ handles; a handshake test whose empty stream was also what success looks
 like; an assertion raced against a server thread; and a read-count test that
 depended on ten characters taking less than the 50 ms group pin, which on a
 loaded machine they need not.
+
+## AT-SPI reported a window activation that never happened (2026-12-14)
+
+`AtspiBackend` declared WINDOW_ACTIVATE unconditionally and implemented it
+as dogtail's `grabFocus` on the window's own accessible. Measured on two
+sessions, with the active window read through a *different* mechanism than
+the one under test — the session's own compositor member, never AT-SPI:
+
+| Box | Session | grabFocus raised | Active window moved |
+|---|---|---|---|
+| Debian 13 | GNOME/Mutter (Wayland) | nothing | **no** |
+| GhostBSD 26.2 | MATE/marco (X11) | nothing | **no** |
+
+Two probe windows from one GTK process, the inactive one asked for by
+AT-SPI, the verdict read from `gnomeshell` and `x11` respectively.
+
+**The X11 row is the one that decided the fix.** The obvious reading is a
+Wayland condition — a client cannot raise itself there, the compositor
+decides — and this backend already gates its coordinate claims on exactly
+that question. But X11 answers the same way, so the cause is not the session
+type: a frame is not a focusable widget, and AT-SPI has no window-manager
+authority to raise one with. Gating on `_screen_coords_trustworthy` would
+have left the claim standing on every X11 desktop, still doing nothing.
+
+So `activate_window` reads its own result back through `active_window`,
+once per session, and the shape of that read-back is where the care is:
+
+- The active window is read **before** the request as well as after. A
+  target that is already active cannot evidence anything -- a grabFocus
+  that does nothing passes the read-back exactly as a working one would --
+  so an already-active target succeeds without marking the mechanism
+  verified, and the next request that really does establish a transition is
+  still checked.
+- The two misses raise **different types, deliberately**. The first raises
+  a plain `PyGUITestError`, which `Session.focus_window(attempts=5)` treats
+  as this attempt failing and retries -- right for a request a compositor
+  may simply have dropped. The second raises `CapabilityUnsupported` and
+  withdraws WINDOW_ACTIVATE, which is the type `focus_window` reads as
+  "asking is impossible", so it stops retrying there and reports once. A
+  caller reading these apart therefore knows exactly when the retries stop:
+  at the withdrawal, not before it. A manager that is merely slow, or
+  refusing once under focus-stealing prevention, keeps its second chance.
+- An **unknown** pre-request state is a third answer, not a pessimistic
+  "inactive". A target that *is* already active whose pre-read timed out
+  would, read as inactive, look like a transition -- and a recovered
+  read-back would then latch the mechanism as verified on a grabFocus that
+  changed nothing. Unknown does the request and verifies nothing.
+- A `BackendCallTimeout` from the read-back propagates and leaves the
+  verification *pending*. A reader that stopped answering is not evidence
+  that activation works, and latching it as verified would skip the check
+  for the rest of the session even after the reader recovered.
+- The comparison is by window **identity**, not by title: two windows can
+  share one, and a title match passes for an activation that moved focus to
+  the other -- a false pass being worse than a false miss here, since it
+  marks the check verified and nothing looks again.
+
+Verified rather than withheld outright: the lever belongs to the toolkit,
+and a toolkit and manager this has not met may honour it.
+
+**The changed path itself, run live.** The measurements above are of the
+*original* `grabFocus`, and the `Session.activate_window` checks beside them
+route through `gnomeshell` and `x11` -- so the retry, the withdrawal and the
+verify-once logic needed a run of their own, with `AtspiBackend` built
+directly rather than reached through a composite. Two windows from one GTK
+process, three steps:
+
+| Step | Debian 13 GNOME | private X server, own a11y bus |
+|---|---|---|
+| already-active target | not reachable | **returns, `_activation_verified` stays False** |
+| first miss | **retryable `PyGUITestError`**, still declared | same |
+| second miss | **`CapabilityUnsupported`**, withdrawn | same |
+
+**The already-active step is not reachable on GNOME**, and that is a fact
+about the desktop rather than the rig: `active_window()` answered None there
+with two probe windows mapped, because the Shell's own toplevel holds focus
+session-wide -- the same split `focus_tracking_works` records. On a bare X
+server with no shell, applications publish focus properly and AT-SPI named
+`Activate Probe One` active, which is what makes the step testable at all.
+That server is private (its own display, session bus and at-spi2 registry),
+so nothing here touches a real desktop; the registry has to be started by
+hand after `at-spi-bus-launcher --launch-immediately`, since systemd
+activation is not available on a private session bus and starting only the
+registry leaves `org.a11y.Bus` unclaimed -- and it has to be stopped again,
+or each run leaves an orphaned `at-spi2-registryd` behind, which the first
+attempt at this rig duly did.
+
+**What a caller sees is unchanged, which was checked.** On both boxes
+`Session.activate_window` still activates — `gnomeshell` and `x11`
+respectively serve the window family, because the composite prefers a member
+that can place windows. The refusal only surfaces where `atspi` is the sole
+provider, and there it replaces a silent no-op. Unit tests cover the
+refusal, the withdrawal and the verify-once cost, and all three fail against
+a build with the read-back removed.
+
+## Where a scaled capture starts, asked of four compositors that were said not to know (2026-12-14)
+
+`desktop_region()` is the rectangle `locate_image` maps a match back
+through. `kscreen` (KWin), `sway`, `hyprland` and `niri` answered `None` —
+"the capture starts at (0, 0) at one logical pixel each" — which on a scaled
+Wayland session is false by exactly the scale. This file listed them as owed
+on the reasoning that each knew its outputs' sizes but not their positions,
+and **that reasoning was wrong**: every one of them publishes an origin in
+the same record as the size, and two of them were already being read for it
+elsewhere in this package.
+
+**What each compositor actually publishes, and in which units.** The unit
+split is the whole of the work; the merge is one shared `layout_region`.
+
+| Backend | Origin | Size | Divided by the scale? |
+|---|---|---|---|
+| `sway` | `rect.x/y` | `rect.width/height` | No — both halves are logical |
+| `niri` | `logical.x/y` | `logical.width/height` | No — the key says logical |
+| `hyprland` | `x`/`y`, logical | `width`/`height`, physical mode | The size only, after the quarter-turn swap |
+| `kscreen` | `pos`, logical | `size`, physical, already rotated | The size only |
+
+Hyprland and KScreen are the two that answer in two units at once, and a
+rectangle built from a logical origin and a physical extent is wrong
+*asymmetrically* on a multi-monitor layout: each origin already accounts for
+its neighbours' logical widths, so over-scaling the extents stretches the
+desktop past them rather than uniformly.
+
+**sway, live, on a two-output headless session.** `WLR_BACKENDS=headless
+WLR_HEADLESS_OUTPUTS=2` gives a real compositor with a real output layout
+and no hardware — the same device the RandR rig is for `x11.screens()`. Four
+configurations, each read back from `SwayBackend.desktop_region()` and
+cross-checked against `swaymsg -t get_outputs` in the same run:
+
+| Layout | `desktop_region()` | swaymsg |
+|---|---|---|
+| 1280x720 @1 at (-1000, -50) + 640x360 @2 at (280, -50) | `(-1000, -50, 1920, 720)` | same |
+| the same with the second output disabled | `(-1000, -50, 1280, 720)` | same |
+| one output, normalised, scale 1 | `(0, 0, 1280, 720)` | same |
+| one output at 200% | `(0, 0, 640, 360)` | same |
+
+Three facts came out of that session rather than from reading:
+
+- **`rect` is logical on both halves.** Scaling one output to 2 took its
+  `rect` from 1280x720 to 640x360 and left its *neighbour's* origin at the
+  neighbour's own logical width. So nothing is divided on this backend,
+  which is the opposite of `hyprland` reading the same kind of record.
+- **sway does not normalise its layout to the corner.** `output <name>
+  position -1000 -50` reported exactly that, and sway re-packed the other
+  output to `(280, -50)` rather than shifting the layout back. An assumed
+  (0, 0) corner would have placed every match 1000px to the right.
+- **A disabled output reports zeros and a null scale.** `active: false`,
+  `rect` all zeros, `scale: null`. `screens()` had been reporting it
+  straight through — a zero-sized `Screen` carrying `scale=None`, a value
+  every arithmetic caller divides by — and merged into a layout its zero
+  rect drags the corner from (-1000, -50) back to (0, 0). `niri` and
+  `kscreen` already skipped theirs; sway was the one that did not.
+
+**The non-vacuous control, and the end-to-end consequence.** On the same
+live session at 200%, `GUIBackend.desktop_region` — the inherited body these
+four used to reach — answered `None` where the backend answered
+`(0, 0, 640, 360)`. `grim`'s whole-desktop capture there is **1280x720**
+device pixels, so the frame `locate_image` builds carries scale **1.0**
+under the old reading and **2.0** under the new one. A match at image pixel
+(1000, 500) lands at screen **(1000, 500)** under the old one — off a
+640x360 desktop entirely — and at **(500, 250)**, half-sized, under the new.
+
+**KWin, niri and Hyprland, on their own boxes.** Each run read the
+compositor's own tool and the backend in the same process, and called the
+inherited `GUIBackend.desktop_region` on the same live session as the
+control — it answered `None` every time, against a backend answer that
+matched the tool every time.
+
+| Box | Session | Scale | `desktop_region()` | Tool says | 0.36.1 |
+|---|---|---|---|---|---|
+| Fedora 44 | KWin | 1 | `(0, 0, 1280, 800)` | same | `None` |
+| Fedora 44 | KWin | **2** | `(0, 0, 640, 400)` | same | `None` |
+| KaOS | niri | 1 | `(0, 0, 1280, 800)` | same | `None` |
+| KaOS | niri | **2** | `(0, 0, 640, 400)` | same | `None` |
+| Omarchy | Hyprland | 1 | `(0, 0, 1920, 1080)` | same | `None` |
+| Omarchy | Hyprland | **2** | `(0, 0, 960, 540)` | same | `None` |
+| Debian 13 | GNOME/Mutter | 1 | `(0, 0, 1280, 800)` | same | `None` |
+| Debian 13 | GNOME/Mutter | **1.25** | `(0, 0, 1024, 640)` | same | `None` |
+| Debian 13 | GNOME/Mutter | **1.4953** | `(0, 0, 856, 535)` | same | `None` |
+| nested KWin | two outputs, both 1 | 1 | `(0, 0, 1280, 800)` | same | `None` |
+| nested KWin | two outputs, **1 and 2** | mixed | `(0, 0, 1280, 800)` | same | `None` |
+| nested KWin | the scaled one moved to x=1280 | mixed | `(0, 0, 1920, 800)` | same | `None` |
+
+Every scale was set for the reading and **restored afterwards**
+(`kscreen-doctor output.Virtual-1.scale.1`, `niri msg output Virtual-1
+scale 1`, and on Omarchy a rewritten copy of `monitors.lua` put back and
+reloaded), and each restored reading is in the table as that box's 100% row.
+Omarchy's restore is checked rather than assumed: its `monitors.lua` pins
+scale 1 on purpose — the file's own comment says the torture-test fixture
+needs it, because pyguitest skips its rectangle checks on a scaled screen —
+so the probe reads the scale back and removes its backup only once it is 1
+again.
+
+The two 200% rows are what make this non-vacuous rather than a tautology at
+scale 1, and they land on opposite sides of the unit split: KWin's
+`kscreen-doctor` still reported `size` as the **1280x800 mode** with
+`scale=2` beside it, so the 640x400 answer is the division happening; niri's
+`logical` block itself became **640x400**, so the same answer there is the
+division *not* happening. A backend that divided niri's record as well would
+have answered 320x200, and one that did not divide KWin's would have
+answered 1280x800. Each is wrong in the other's direction, which is why the
+two readings had to be taken separately rather than reasoned from one.
+
+**Hyprland's 200% row proves its split, and it took a config edit to get.**
+`hyprctl keyword` is refused by that box's Lua config parser ("keyword
+can't work with non-legacy parsers. Use eval.") and `hyprctl eval` returns
+a bare "ok" without echoing a value, so the scale cannot be set from a
+shell at all — it was changed by rewriting a copy of `monitors.lua` and
+reloading. What the row then shows is the split itself: `hyprctl monitors`
+kept reporting `mode=1920x1080`, the physical mode, unchanged, with
+`scale=2` beside it, while the answer halved to 960x540. So the division is
+observably happening against this backend's own records, and a reader that
+took `width`/`height` for logical units would have answered 1920x1080 for a
+desktop half that size. KWin's row shows the same split through a different
+API; niri's shows the opposite case, where no division is wanted.
+
+**GNOME's scaled rows close the last one, and they are fractional.** 0.36.1
+recorded GNOME as resting on `layout_size`'s arithmetic rather than a scaled
+run, "that box has no command-line way to set one" — Mutter's own
+`ApplyMonitorsConfig` is one, over the session bus, and its *temporary*
+method (1) is a safety net under the restore because Mutter reverts an
+unconfirmed temporary config itself. Two things came out of using it that an
+integer scale could not have shown:
+
+- **Mutter refuses the scale it advertises, when the advertised value is
+  read rounded.** The mode offers `[1.0, 1.25, 1.495327115058899]`, and
+  `ApplyMonitorsConfig` answers `Scale 1.495 not valid for resolution
+  1280x800` for the three-decimal version. Pass the float it gave and it
+  applies. Worth knowing for anything that drives a GNOME scale: the
+  advertised list is exact, and printing it is what rounds it.
+- **The rounding in `displayconfig.logical_monitors` is load-bearing, which
+  is now measured rather than reasoned.** At 1.495327115058899 the divisions
+  are **855.9999929845334** and **534.9999956153333**, so `int()` answers
+  855x534 and loses a pixel off each edge, where `round()` answers the
+  856x535 Mutter actually lays the desktop out as — and `desktop_region()`
+  returned exactly that. The same reasoning `kscreen._logical` and
+  `windows._logical` carry in prose, with a real compositor behind it.
+
+The scale was returned to 1.0 and the reading repeated, which is the 100% row.
+
+**KWin's `pos` is logical, and KWin says so itself.** The live KDE session
+presents a single connector and KWin exposes no virtual-output method on
+D-Bus, so a second head cannot be added to it. `kwin_wayland --virtual
+--output-count 2` is a real KWin 6.6.4 rendering to a virtual framebuffer
+with two outputs -- the KWin analogue of the headless sway rig -- and it runs
+under `dbus-run-session` with its own `--socket`, because it wants to own
+`org.kde.KWin` and the live session already does. On its own bus it gets the
+name and `kscreen-doctor` started there talks to *it*; the live session was
+confirmed untouched afterwards.
+
+The discriminating reading is the third row, and it needed a witness that is
+not this package's own arithmetic: a probe that derives the logical size as
+`size/scale` and takes `pos` as given agrees with the code under test
+whatever the truth is. `org.kde.KWin.supportInformation()` is that witness --
+it prints each output's own Geometry, in the space KWin lays windows out in.
+With the second output scaled to 2 and moved to x=1280, `kscreen-doctor`
+reported `pos={'x': 1280} size=1280x800 scale=2`, and **KWin reported
+`Geometry: 0,0,1280x800` and `Geometry: 1280,0,640x400`**. So the origin is
+in *logical* units -- the second output sits at the first's logical width,
+not at anything derived from pixels -- and the logical size really is the
+mode over the scale, which is the pair this backend rests on. The source
+chain below was the only evidence for the origin until this run; it now
+agrees with the compositor.
+libkscreen 6.8.4: `ConfigSerializer::serializeOutput` writes `pos` from
+`Output::pos()`, which `WaylandOutputDevice` sets from
+`kde_output_device_v2`'s `geometry(x, y, ...)` event — the output's position
+in the global compositor space, the same quantity `wl_output.geometry`
+carries and the same one `cosmic` already rests its origins on. KWin's own
+`supportInformation()` prints that space directly: `Geometry: 0,0,640x400`
+for the 1280x800 panel at scale 2 quoted in `kscreen.py`'s header. `size` is
+separate from `explicitLogicalSize` in the same class, which is why it is
+the one that gets divided. The single-output rows exercise the division rather than the origin; the origin's unit rests on
+this chain, which the nested-KWin run above now corroborates directly, and
+on the merge being shared with `cosmic`, whose origins were measured against
+`xdg_output.logical_position` in 0.36.1.
+
+**COSMIC, re-measured because the merge moved under it.** 0.36.1 shipped
+`cosmic`'s own copy of this arithmetic and the branch moved it into the
+shared `layout_region`, so the backend that was already correct is the one a
+refactor could break. On Pop!_OS at 100% it answers `(0, 0, 1280, 800)` and
+at **200%** `(0, 0, 640, 400)` — the same pair 0.36.1's own entry records
+for that box, scale set with `cosmic-randr mode --scale` and restored.
+
+**And one the recorder's own live check found, on this desktop.** Running
+`pyguitest-recorder`'s `scripts/live-capture-check.py` against a private
+Xvfb stopped at `gui.geometry()`: `atspi` declares WINDOW_GEOMETRY on
+`_screen_coords_trustworthy`, which is the X11-versus-Wayland coordinate
+question, while dogtail inside a GNOME session routes `position`/`size`
+through gnome-ponytail-daemon -- which that session has no part of. A
+composite routes on the declaration, so `atspi` (priority 90) won the
+capability from `x11` (40), which could have answered it.
+
+The fix is in the *declaration*, and only there. `atspi` **withdraws**
+WINDOW_GEOMETRY once its reader has failed, so `supports()` stops lying
+about the session -- it cannot be probed earlier, because dogtail needs a
+real accessible and `capabilities` is read at composition, and the latch
+asks whether the node is still answering first so that one window closing
+mid-read does not withdraw the capability for good. Measured: the audit
+script reclassifies it from unconditional to probed, and the withdrawal test
+fails against a build where only the flag is reset.
+
+A composite-level **fail-over** was written alongside it and then withdrawn;
+`_delegate` does not catch `CapabilityUnsupported`, so a refusal from the
+selected provider propagates and no other provider is tried within that
+call. Why it was withdrawn is above, under the residual queue: the one
+exception type means both "this member cannot do this capability" and
+"cannot do it for this argument", and caching the second kind would have
+excluded `niri` from later geometry calls. What re-routes a later call is
+the withdrawal itself -- the next provider selection simply no longer sees
+the capability on that member.
+
+**The uinput envelope fix, proven end to end on a scaled Hyprland.** The
+entry below records the defect; this is the A/B, run on one live Omarchy
+session with the scale set to 2 and restored afterwards. The witness is
+`hyprctl cursorpos` — Hyprland's own answer, not this package's. The
+transport is constructed the way `_input_factory` constructs it, since there
+is no `uinput` name to pin and `input` prefers a keymap-safe tool there.
+
+| reading | axes declared over | aimed (240, 135) | aimed (480, 270) |
+|---|---|---|---|
+| this branch | (960, 540) | **(240, 135)** | **(480, 270)** |
+| pre-fix | (1920, 1080) | (120, 67) | (240, 135) |
+
+Exactly half in both axes, in both aims — which is the factor the layout was
+scaled by, arriving as a pointer that lands short of wherever it was sent. A
+click aimed at a control on such a desktop reaches whatever sits at half the
+distance, and nothing raises. The pre-fix reading was restored by patching
+`_hyprland_output_rects` back to identity, so both rows are the same session,
+the same device and the same two aims.
+
+**One more thing the same reading found.** `_wlroots_size()`, which declares
+the uinput device's absolute axes before any backend exists, built its
+Hyprland envelope from `width`/`height` straight through — the physical
+mode — while taking `x`/`y` as logical. On a scaled Hyprland output that
+declares the axes over a range `scale` times too large, and every commanded
+pointer position then lands short by that factor: the exact failure the niri
+leg of that function was added to fix, measured there as a sweep of 121
+clicks reaching nothing. Only Hyprland's own box runs at scale 1, which is
+why it never showed. It now goes through the same two helpers the backend
+does. Unit-tested with a control: against the pre-fix reading the new cases
+answer 2560x1440 for a 1280x720 layout and 1920x1080 for a turned 720x1280
+one, while the pre-existing scale-1 test passes either way — which is
+precisely how the defect survived.

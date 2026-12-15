@@ -21,6 +21,7 @@ from unittest import mock
 import pyguitest
 from pyguitest.capabilities import Capability
 from pyguitest.errors import (
+    BackendCallTimeout,
     BackendUnavailable,
     CapabilityUnsupported,
     ElementNotActionable,
@@ -137,6 +138,10 @@ class FakeNode:
         self.clicked = False
         self.focused = False
         self._active = active
+        # Whether this toolkit/manager pair lets grabFocus make the window
+        # active. True by default so every existing test keeps describing a
+        # desktop where activation works; the refusal test flips it.
+        self.activates_on_grab = True
         self.sensitive = sensitive
         self.description = description
         self._pid = pid
@@ -189,7 +194,21 @@ class FakeNode:
         self._combovalue = value
 
     def grabFocus(self):
+        # Two things, because a real toolkit may do either: focus the
+        # accessible, and -- only where the manager honours it -- make the
+        # window active. `activates_on_grab` is how a test picks which
+        # desktop it is standing in; the measured ones (Debian GNOME and
+        # GhostBSD MATE) do the first and not the second.
         self.focused = True
+        if self.activates_on_grab:
+            # `state_set`, not just the `_active` flag: `active_window`
+            # reads the state *names* off `state_set` (see
+            # `_node_state_names`), which is the path a real dogtail node
+            # answers on, so a fake that sets only the flag models a
+            # window that never became active.
+            self._active = True
+            if "ACTIVE" not in self.state_set:
+                self.state_set = [*self.state_set, "ACTIVE"]
 
     def getState(self):
         return FakeState({"STATE_ACTIVE"} if self._active else set())
@@ -307,14 +326,46 @@ class _DeadApplication:
 
 
 class _RaisingSize:
-    """Stands in for a node whose Component.size raises, like a dead ponytail."""
+    """Stands in for a node whose Component.size raises, like a dead ponytail.
 
-    def __init__(self, position, error):
+    It answers `name`, because that is what tells this case apart from a
+    stale handle: a live accessible whose *reader* is broken is the
+    ponytail condition and withdraws the capability, while a node that has
+    gone answers nothing and must not. See
+    `AtspiBackend._node_still_answers`.
+    """
+
+    def __init__(self, position, error, name="Document - Editor"):
         self.position = position
         self._error = error
+        self.name = name
 
     @property
     def size(self):
+        raise self._error
+
+
+class _GoneNode:
+    """A node that has gone: neither its extents nor its name answer.
+
+    The stale-handle case, as distinct from `_RaisingSize` -- which is a
+    live accessible whose reader is broken. `AtspiBackend.geometry` latches
+    its withdrawal on the second and not the first.
+    """
+
+    def __init__(self, error):
+        self._error = error
+
+    @property
+    def position(self):
+        raise self._error
+
+    @property
+    def size(self):
+        raise self._error
+
+    @property
+    def name(self):
         raise self._error
 
 
@@ -1188,6 +1239,50 @@ class TestWaylandCoordinateHonesty(AtspiTestCase):
             gui.geometry(window)
         self.assertIn("gnome-ponytail-daemon", str(ctx.exception))
 
+    def test_a_failed_reader_withdraws_the_capability_rather_than_keeping_it(self):
+        # The declaration rests on `_screen_coords_trustworthy`, which is the
+        # X11-versus-Wayland question and says nothing about whether
+        # dogtail's reader runs. A composite routes on the declaration, so
+        # while it stood this backend kept winning WINDOW_GEOMETRY (priority
+        # 90) from an `x11` sibling (40) that could actually answer -- found
+        # on a private Xvfb inside a GNOME session, where ponytail is
+        # reached and has nothing to talk to. It cannot be probed before the
+        # first call, so the first failure is the probe.
+        gui = self.backend(SessionType.X11)
+        window = gui.windows()[0]
+        self.assertIn(Capability.WINDOW_GEOMETRY, gui.capabilities)
+        window.handle = _RaisingSize(
+            self.frame.position,
+            RuntimeError("Error in ponytail initiation"),
+        )
+        with self.assertRaises(CapabilityUnsupported):
+            gui.geometry(window)
+        self.assertNotIn(Capability.WINDOW_GEOMETRY, gui.capabilities)
+
+    def test_a_window_that_closed_does_not_withdraw_the_capability(self):
+        """A stale handle is not a broken reader, and the latch has no reset.
+
+        The `except` around the extents read covers every exception, a
+        window that closed between the listing and the read included. One
+        such handle must not take WINDOW_GEOMETRY down for the session --
+        which is what it did until the latch asked whether the node was
+        still answering at all.
+        """
+        gui = self.backend(SessionType.X11)
+        window = gui.windows()[0]
+        window.handle = _GoneNode(RuntimeError("node is defunct"))
+        with self.assertRaises(CapabilityUnsupported):
+            gui.geometry(window)
+        self.assertIn(Capability.WINDOW_GEOMETRY, gui.capabilities)
+
+    def test_a_working_reader_leaves_the_capability_declared(self):
+        # The other direction, so the withdrawal cannot be mistaken for
+        # "atspi never offers window geometry": a session whose reader works
+        # keeps it, which is every X11 desktop with no ponytail in the way.
+        gui = self.backend(SessionType.X11)
+        self.assertEqual(gui.geometry(gui.windows()[0]), (0, 0, 800, 600))
+        self.assertIn(Capability.WINDOW_GEOMETRY, gui.capabilities)
+
     def test_a_different_ponytail_failure_mode_is_also_wrapped(self):
         # Second live regression, on the same machine: once the daemon was
         # installed, get_size() failed a completely different way --
@@ -1262,6 +1357,149 @@ class TestWindows(AtspiTestCase):
         gui = self.backend()
         gui.activate_window(gui.windows()[0])
         self.assertTrue(self.frame.focused)
+
+    def test_a_grab_that_does_not_activate_refuses_instead_of_passing(self):
+        """The measured desktops: grabFocus returns, nothing becomes active.
+
+        Debian 13 GNOME/Mutter and GhostBSD MATE/X11 both answered this way
+        -- the call raised nothing and the active window did not move -- so
+        the silent success was the bug. A frame is not a focusable widget
+        and AT-SPI has no window-manager authority to raise one with.
+        """
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+        with self.assertRaises(PyGUITestError) as raised:
+            gui.activate_window(gui.windows()[0])
+        self.assertIn("did not become active", str(raised.exception))
+        # A plain PyGUITestError and NOT CapabilityUnsupported, because
+        # `Session.focus_window` reads that type as "asking is impossible"
+        # and abandons its remaining attempts, while it retries anything
+        # else -- which is right for a request that may have been dropped.
+        self.assertNotIsInstance(raised.exception, CapabilityUnsupported)
+        # ...and it was really asked, rather than refused up front.
+        self.assertTrue(self.frame.focused)
+
+    def test_a_grab_that_does_not_activate_withdraws_on_the_second_miss(self):
+        # So a composite re-routes to a member that can carry it out, which
+        # in the fleet's matrix is the compositor backend or x11. The second
+        # miss and not the first: a slow manager, or focus-stealing
+        # prevention refusing once, must not take the capability down for
+        # the session off a single one-second read.
+        gui = self.backend()
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+        self.frame.activates_on_grab = False
+        with self.assertRaises(PyGUITestError) as first:
+            gui.activate_window(gui.windows()[0])
+        self.assertIn("asked once more", str(first.exception))
+        self.assertNotIsInstance(first.exception, CapabilityUnsupported)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+        with self.assertRaises(CapabilityUnsupported):
+            gui.activate_window(gui.windows()[0])
+        self.assertNotIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_an_already_active_target_does_not_verify_the_mechanism(self):
+        """A request that establishes no transition is not evidence.
+
+        If the first target is already active, a grabFocus that does
+        nothing passes the read-back exactly as a working one would -- and
+        latching `_activation_verified` off that would stop every later
+        activation being checked at all. So the active window is read
+        *before* the request, and an already-active target succeeds without
+        marking the mechanism verified.
+        """
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+        self.frame.state_set = ["ACTIVE"]
+        window = gui.windows()[0]
+        gui.activate_window(window)  # already active: succeeds, proves nothing
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+        # The next request, for a window that is *not* already active, is
+        # still checked -- which is the whole point.
+        self.frame.state_set = []
+        with self.assertRaises(PyGUITestError):
+            gui.activate_window(window)
+
+    def test_a_timed_out_read_back_leaves_the_verification_pending(self):
+        # A reader that stopped answering is not evidence that activation
+        # works, and latching verified would skip the check for the rest of
+        # the session even after it recovers.
+        gui = self.backend()
+        # The *post*-request read is the one under test: the pre-request read
+        # answers normally (nothing is active), so the request does establish
+        # a transition and the read-back is the thing that then hangs.
+        calls = []
+
+        def answer_then_hang(_self):
+            calls.append(1)
+            if len(calls) == 1:
+                # Nothing is active, so the request does establish a
+                # transition and the read-back below means something.
+                return None  # noqa: RET501 - explicit: "no active window"
+            raise BackendCallTimeout("active_window", 1.0)
+
+        with mock.patch.object(type(gui), "active_window", answer_then_hang):
+            with self.assertRaises(BackendCallTimeout):
+                gui.activate_window(gui.windows()[0])
+        self.assertFalse(gui._activation_verified)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_an_unknown_pre_request_state_leaves_verification_pending(self):
+        """An unknown pre-state is not folded in with "was inactive".
+
+        A target that *is* already active whose pre-request read timed out
+        would, read as inactive, look like a transition -- and a recovered
+        read-back would then latch the mechanism as verified on a grabFocus
+        that changed nothing. So an unknown pre-state does the request and
+        verifies nothing.
+        """
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+
+        def hang_then_answer(_self):
+            raise BackendCallTimeout("active_window", 1.0)
+
+        with mock.patch.object(type(gui), "active_window", hang_then_answer):
+            gui.activate_window(gui.windows()[0])  # no raise: nothing is known
+        self.assertTrue(self.frame.focused)  # ...but it really was asked
+        self.assertFalse(gui._activation_verified)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_a_same_titled_window_does_not_pass_the_activation_check(self):
+        # Identity first: comparing titles alone marks the check verified
+        # for an activation that moved focus to the other window of the
+        # pair, which is the false pass this exists to prevent.
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+        # A second frame with the identical title, already active -- the
+        # shape that makes a title comparison pass for the wrong window.
+        app = self.frame.parent
+        twin = FakeNode(self.frame.name, "frame", [], (0, 0), (400, 300))
+        twin.state_set = ["ACTIVE"]
+        twin.parent = app
+        app.children.append(twin)
+        with self.assertRaises(PyGUITestError):
+            gui.activate_window(gui.windows()[0])
+
+    def test_a_working_grab_is_verified_once_and_not_again(self):
+        # The cost is one read per session, not one per activation: a
+        # desktop where this works should not pay for the measurement that
+        # found the desktops where it does not.
+        gui = self.backend()
+        reads = []
+        original = type(gui).active_window
+
+        def counting(self_):
+            reads.append(1)
+            return original(self_)
+
+        with mock.patch.object(type(gui), "active_window", counting):
+            for _ in range(3):
+                gui.activate_window(gui.windows()[0])
+        # Two reads on the first activation -- one before the request, to
+        # see whether it establishes a transition at all, and one after to
+        # witness it -- then none, because the mechanism is verified.
+        self.assertEqual(len(reads), 2)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
 
     def test_is_window_viewable_reads_the_showing_state(self):
         gui = self.backend()

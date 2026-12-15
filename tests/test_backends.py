@@ -1139,6 +1139,85 @@ class TestScreenSize(unittest.TestCase):
                 )
         self.assertEqual(size, (2560, 1440))
 
+    def test_a_scaled_hyprland_monitor_is_measured_in_logical_units(self):
+        # Hyprland answers `x`/`y` in the logical layout and
+        # `width`/`height` as the physical mode, and this leg read both
+        # straight through until 2026-12-14. The uinput device below
+        # declares absolute axes over whatever comes back, so a 200% output
+        # had its axes declared for 2560x1440 of a 1280x720 layout and every
+        # commanded position landed at half of where it was aimed -- the
+        # same failure the niri leg of this function was added to fix. Only
+        # Hyprland's own box runs at scale 1, which is why it never showed.
+        monitors = json.dumps(
+            [{"x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 2}]
+        )
+        with mock.patch("shutil.which", self._which("hyprctl")):
+            with mock.patch(
+                "subprocess.run", return_value=SimpleNamespace(stdout=monitors)
+            ):
+                size = backends._screen_size(
+                    _env(
+                        session_type=SessionType.WAYLAND, compositor=Compositor.WLROOTS
+                    )
+                )
+        self.assertEqual(size, (1280, 720))
+
+    def test_a_turned_hyprland_monitor_is_swapped_before_dividing(self):
+        # The same swap `HyprlandBackend.screens()` measured on a real
+        # turned output, applied here through the shared helpers rather
+        # than repeated -- a second copy is how the two answers drift.
+        monitors = json.dumps(
+            [
+                {
+                    "x": 0,
+                    "y": 0,
+                    "width": 1920,
+                    "height": 1080,
+                    "scale": 1.5,
+                    "transform": 1,
+                }
+            ]
+        )
+        with mock.patch("shutil.which", self._which("hyprctl")):
+            with mock.patch(
+                "subprocess.run", return_value=SimpleNamespace(stdout=monitors)
+            ):
+                size = backends._screen_size(
+                    _env(
+                        session_type=SessionType.WAYLAND, compositor=Compositor.WLROOTS
+                    )
+                )
+        self.assertEqual(size, (720, 1280))
+
+    def test_a_disabled_sway_output_does_not_enlarge_the_envelope(self):
+        # Measured on a headless session: `swaymsg output <name> disable`
+        # leaves the output reported with `active: false` and a zero rect.
+        # Harmless to a max() of positives, but the filter is what keeps
+        # this leg and SwayBackend reading the same set of outputs.
+        outputs = json.dumps(
+            [
+                {
+                    "active": True,
+                    "rect": {"x": 0, "y": 0, "width": 1280, "height": 720},
+                },
+                {
+                    "active": False,
+                    "scale": None,
+                    "rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+                },
+            ]
+        )
+        with mock.patch("shutil.which", self._which("swaymsg")):
+            with mock.patch(
+                "subprocess.run", return_value=SimpleNamespace(stdout=outputs)
+            ):
+                size = backends._screen_size(
+                    _env(
+                        session_type=SessionType.WAYLAND, compositor=Compositor.WLROOTS
+                    )
+                )
+        self.assertEqual(size, (1280, 720))
+
     def test_niri_is_asked_over_its_own_ipc(self):
         # The gap found live on KaOS 2026-11-04: niri ships neither swaymsg
         # nor hyprctl, so the wlroots branch answered nothing and the uinput

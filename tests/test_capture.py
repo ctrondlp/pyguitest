@@ -19,7 +19,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from pyguitest import tools
-from pyguitest.backends.base import check_region, fit_region
+from pyguitest.backends.base import (
+    GUIBackend,
+    check_region,
+    fit_region,
+    layout_region,
+)
 from pyguitest.backends.capture import (
     _SUBPROCESS_TIMEOUT,
     ToolCaptureBackend,
@@ -272,6 +277,128 @@ class TestFitRegion(unittest.TestCase):
             fit_region((300, 0, 50, 50), (200, 100), "drawable")
         self.assertIn("200x100", str(caught.exception))
         self.assertIn("drawable", str(caught.exception))
+
+
+class TestLayoutRegion(unittest.TestCase):
+    """The output-layout merge behind every desktop_region: layout_region."""
+
+    def test_one_output_at_the_corner_is_itself(self):
+        self.assertEqual(layout_region([(0, 0, 1280, 800)]), (0, 0, 1280, 800))
+
+    def test_two_outputs_side_by_side_merge(self):
+        self.assertEqual(
+            layout_region([(0, 0, 1280, 720), (1280, 0, 1280, 720)]),
+            (0, 0, 2560, 720),
+        )
+
+    def test_the_corner_is_the_smallest_origin_not_zero(self):
+        # The live sway reading this exists for: an output moved to
+        # `position -1000 -50` keeps that origin and the layout is not
+        # shifted back, so assuming (0, 0) puts the capture 1000px right of
+        # where it starts. Same numbers as the measured two-output session.
+        self.assertEqual(
+            layout_region([(-1000, -50, 1280, 720), (280, -50, 640, 360)]),
+            (-1000, -50, 1920, 720),
+        )
+
+    def test_a_stacked_layout_merges_on_the_other_axis(self):
+        self.assertEqual(
+            layout_region([(0, 0, 1920, 1080), (0, 1080, 1920, 1080)]),
+            (0, 0, 1920, 2160),
+        )
+
+    def test_an_output_wholly_inside_another_changes_nothing(self):
+        # Mirrored outputs: the smaller one contributes no edge.
+        self.assertEqual(
+            layout_region([(0, 0, 2560, 1440), (0, 0, 1280, 720)]),
+            (0, 0, 2560, 1440),
+        )
+
+    def test_no_outputs_is_none_rather_than_an_empty_rectangle(self):
+        # None keeps locate_image's identity reading; (0, 0, 0, 0) would be
+        # a ratio of zero.
+        self.assertIsNone(layout_region([]))
+
+    def test_a_generator_is_accepted(self):
+        # Every caller passes one, reading its own compositor's records.
+        self.assertEqual(
+            layout_region((0, y, 100, 100) for y in (0, 100)), (0, 0, 100, 200)
+        )
+
+
+class TestEveryScreenInfoBackendAnswersDesktopRegion(unittest.TestCase):
+    """The conformance half: a backend that knows its outputs says where.
+
+    `locate_image` maps a match back through `desktop_region`, so a backend
+    that reports screens while answering None claims "one pixel per logical
+    unit" -- true on X11, false on every scaled Wayland session, and wrong
+    silently. Written against the class list rather than one backend
+    because that is how the gap arrived: `win32` and `macos` answered from
+    the start, and the six Wayland providers were added over two releases
+    while each new one inherited the default.
+
+    `x11` is the one deliberate exception, and it is asserted as such: an X
+    root starts at (0, 0) and X11 has no scale, so the inherited identity
+    reading is already correct there.
+    """
+
+    def _reporters(self):
+        """Every backend class that overrides `screens()`.
+
+        Overriding `screens` is the real precondition -- a backend that can
+        enumerate outputs has the records an origin comes out of -- and it
+        is read off `__dict__` so nothing has to be constructed: several of
+        these build a transport in `__init__`.
+        """
+        from pyguitest.backends import (
+            cosmic,
+            gnomeshell,
+            kscreen,
+            macos,
+            win32,
+            windows,
+            x11,
+        )
+
+        return [
+            value
+            for module in (cosmic, gnomeshell, kscreen, macos, win32, windows, x11)
+            for value in vars(module).values()
+            if isinstance(value, type)
+            and issubclass(value, GUIBackend)
+            and value.__module__ == module.__name__
+            and "screens" in vars(value)
+        ]
+
+    def test_the_reporters_are_the_backends_this_test_means(self):
+        # Guards the reflection itself: a rename that stopped matching
+        # would make the assertion below vacuously true.
+        self.assertEqual(
+            sorted(cls.name for cls in self._reporters()),
+            [
+                "cosmic",
+                "gnomeshell",
+                "hyprland",
+                "kscreen",
+                "macos",
+                "niri",
+                "sway",
+                "win32",
+                "x11",
+            ],
+        )
+
+    def test_every_reporter_but_x11_answers_where_the_capture_starts(self):
+        for cls in self._reporters():
+            with self.subTest(backend=cls.name):
+                if cls.name == "x11":
+                    # The deliberate exception: an X root starts at (0, 0)
+                    # and X11 has no scale, so the inherited identity
+                    # reading is already right. Asserted rather than
+                    # skipped, so an override here has to argue for itself.
+                    self.assertNotIn("desktop_region", vars(cls))
+                else:
+                    self.assertIn("desktop_region", vars(cls))
 
 
 class TestCropFallback(unittest.TestCase):

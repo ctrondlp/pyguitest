@@ -2355,5 +2355,223 @@ class TestHyprlandLuaDispatch(unittest.TestCase):
         self.assertIn("window.resize", self.transport.dispatched[-1])
 
 
+# Captured from a live two-output headless sway session (`WLR_BACKENDS=
+# headless WLR_HEADLESS_OUTPUTS=2`), which is the rig these three tests
+# need and no hardware provides: one output scaled to 2 and one moved to a
+# negative origin, plus the shape a *disabled* output reports. Both facts
+# were measured there rather than assumed -- see `SwayBackend.screens`.
+SWAY_MEASURED_OUTPUTS = [
+    {
+        "name": "HEADLESS-2",
+        "active": True,
+        "scale": 1.0,
+        "rect": {"x": -1000, "y": -50, "width": 1280, "height": 720},
+    },
+    {
+        "name": "HEADLESS-1",
+        "active": True,
+        "scale": 2.0,
+        "rect": {"x": 280, "y": -50, "width": 640, "height": 360},
+    },
+]
+
+SWAY_DISABLED_OUTPUT = {
+    "name": "HEADLESS-1",
+    "active": False,
+    "scale": None,
+    "rect": {"x": 0, "y": 0, "width": 0, "height": 0},
+}
+
+
+class TestSwayOutputsAreReadInLogicalUnits(unittest.TestCase):
+    """sway's `rect` is logical on both axes, and a dead output is zeros.
+
+    Both measured on the headless session SWAY_MEASURED_OUTPUTS came from:
+    scaling an output took its `rect` from 1280x720 to 640x360, and
+    disabling one left it `active: false` with a zero rect and a *null*
+    scale.
+    """
+
+    def test_desktop_region_matches_what_sway_reported(self):
+        # The live reading: `desktop_region()` answered exactly this against
+        # the real session, cross-checked against swaymsg's own JSON.
+        gui = SwayBackend(FakeSway(outputs=SWAY_MEASURED_OUTPUTS))
+        self.assertEqual(gui.desktop_region(), (-1000, -50, 1920, 720))
+
+    def test_the_corner_is_not_assumed_to_be_the_origin(self):
+        # sway does not normalise its layout; assuming (0, 0) would put
+        # every locate_image match 1000px right of where it belongs.
+        gui = SwayBackend(FakeSway(outputs=SWAY_MEASURED_OUTPUTS))
+        x, y, _, _ = gui.desktop_region()
+        self.assertEqual((x, y), (-1000, -50))
+
+    def test_a_scaled_output_contributes_its_logical_size(self):
+        # 640x360 is what sway reports for the 1280x720 panel at 200%, so
+        # nothing here divides -- unlike kscreen and hyprland. A second
+        # division would shrink this to 320x180.
+        gui = SwayBackend(FakeSway(outputs=[SWAY_MEASURED_OUTPUTS[1]]))
+        self.assertEqual(gui.desktop_region(), (280, -50, 640, 360))
+
+    def test_a_disabled_output_is_not_a_screen(self):
+        # It used to be: reported straight through, a switched-off output
+        # was a zero-sized Screen carrying `scale=None` -- a value every
+        # arithmetic caller of screens() divides by.
+        gui = SwayBackend(
+            FakeSway(outputs=[SWAY_MEASURED_OUTPUTS[0], SWAY_DISABLED_OUTPUT])
+        )
+        self.assertEqual([s.name for s in gui.screens()], ["HEADLESS-2"])
+        self.assertNotIn(None, [s.scale for s in gui.screens()])
+
+    def test_a_disabled_output_does_not_pull_the_corner_to_zero(self):
+        # The zero rect is the hazard: merged in, it drags the layout's
+        # corner from (-1000, -50) back to (0, 0) and reports a desktop
+        # 1000px wider than it is.
+        gui = SwayBackend(
+            FakeSway(outputs=[SWAY_MEASURED_OUTPUTS[0], SWAY_DISABLED_OUTPUT])
+        )
+        self.assertEqual(gui.desktop_region(), (-1000, -50, 1280, 720))
+
+    def test_no_output_at_all_is_none(self):
+        self.assertIsNone(SwayBackend(FakeSway(outputs=[])).desktop_region())
+
+
+class TestHyprlandDesktopRegion(unittest.TestCase):
+    """Hyprland answers in two units at once, and only one gets divided.
+
+    `x`/`y` are the logical layout position; `width`/`height` are the
+    unrotated physical mode. See `HyprlandBackend.screens` for the
+    measurement behind the quarter-turn swap.
+    """
+
+    @staticmethod
+    def _monitors(*monitors):
+        transport = mock.Mock()
+        transport.monitors.return_value = list(monitors)
+        return HyprlandBackend(transport)
+
+    def test_one_unscaled_monitor_is_its_own_rectangle(self):
+        gui = self._monitors(
+            {"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440}
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 2560, 1440))
+
+    def test_a_scaled_monitor_answers_logical_pixels(self):
+        gui = self._monitors(
+            {"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 2}
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 1280, 720))
+
+    def test_the_origin_is_already_logical_and_is_not_divided(self):
+        # The asymmetry that makes this worth a test of its own: each origin
+        # already accounts for its neighbours' *logical* widths, so dividing
+        # it as well stacks the monitors.
+        gui = self._monitors(
+            {"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 2},
+            {
+                "name": "DP-2",
+                "x": 1280,
+                "y": 0,
+                "width": 2560,
+                "height": 1440,
+                "scale": 2,
+            },
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 2560, 720))
+
+    def test_a_quarter_turned_monitor_swaps_before_dividing(self):
+        gui = self._monitors(
+            {
+                "name": "VGA-1",
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "scale": 2,
+                "transform": 1,
+            }
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 540, 960))
+
+    def test_the_region_and_the_screen_agree_on_the_size(self):
+        # One field, one unit: these two read the same records and must not
+        # drift, which is why both go through `_monitor_rects`.
+        gui = self._monitors(
+            {
+                "name": "VGA-1",
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "scale": 1.5,
+                "transform": 3,
+            }
+        )
+        (screen,) = gui.screens()
+        _, _, width, height = gui.desktop_region()
+        self.assertEqual((width, height), (screen.width, screen.height))
+
+    def test_no_monitors_is_none(self):
+        self.assertIsNone(self._monitors().desktop_region())
+
+
+class TestNiriDesktopRegion(unittest.TestCase):
+    """niri reports origin and size in one already-logical record.
+
+    The origins are the same ones `_output_origins` has always used to turn
+    a workspace-relative window position into a screen coordinate, so the
+    space they live in is the space `geometry()` answers in.
+    """
+
+    @staticmethod
+    def _outputs(outputs):
+        transport = mock.Mock()
+        transport.outputs.return_value = outputs
+        return NiriBackend(transport)
+
+    def test_one_output_is_its_own_logical_rectangle(self):
+        gui = self._outputs(
+            {
+                "Virtual-1": {
+                    "name": "Virtual-1",
+                    "logical": {
+                        "x": 0,
+                        "y": 0,
+                        "width": 1280,
+                        "height": 800,
+                        "scale": 2.0,
+                    },
+                }
+            }
+        )
+        # Already logical at scale 2: nothing is divided here.
+        self.assertEqual(gui.desktop_region(), (0, 0, 1280, 800))
+
+    def test_two_outputs_merge(self):
+        gui = self._outputs(
+            {
+                "DP-1": {"logical": {"x": 0, "y": 0, "width": 2560, "height": 1440}},
+                "HDMI-A-1": {
+                    "logical": {"x": 2560, "y": 200, "width": 1920, "height": 1080}
+                },
+            }
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 4480, 1440))
+
+    def test_a_disabled_output_has_no_logical_record_and_is_skipped(self):
+        gui = self._outputs(
+            {
+                "Virtual-1": {
+                    "logical": {"x": 0, "y": 0, "width": 1280, "height": 800}
+                },
+                "Virtual-2": {"logical": None},
+            }
+        )
+        self.assertEqual(gui.desktop_region(), (0, 0, 1280, 800))
+        self.assertEqual(len(gui.screens()), 1)
+
+    def test_no_outputs_is_none(self):
+        self.assertIsNone(self._outputs({}).desktop_region())
+
+
 if __name__ == "__main__":
     unittest.main()

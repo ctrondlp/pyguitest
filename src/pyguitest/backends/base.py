@@ -21,7 +21,7 @@ from ..capabilities import Capability, CapabilitySet
 from ..errors import CapabilityUnsupported, ElementNotActionable
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     # Imported for annotations only: windows.py imports this module, and
     # WindowEvent is the one name from it the interface has to name.
@@ -35,6 +35,7 @@ __all__ = [
     "Element",
     "check_region",
     "fit_region",
+    "layout_region",
     "identity_scope",
     "click_by_pointer",
     "resolve_click_route",
@@ -43,6 +44,47 @@ __all__ = [
 ]
 
 _Backend = TypeVar("_Backend", bound="GUIBackend")
+
+
+def layout_region(
+    rects: Iterable[tuple[int, int, int, int]],
+) -> tuple[int, int, int, int] | None:
+    """Merge output rectangles into the one bounding box they cover.
+
+    The arithmetic behind five backends' `desktop_region`, in one place
+    because every Wayland compositor that can answer answers the same
+    question -- where the whole-desktop capture starts and how much logical
+    space it covers -- and only the reading of each compositor's own records
+    differs. Callers pass logical `(x, y, width, height)` per output and
+    get `(x, y, width, height)` for the layout, or None for no rectangles
+    at all.
+
+    **The corner is the smallest origin, never an assumed (0, 0).** Mutter
+    normalises its layout to the corner and COSMIC's protocol does not
+    promise to; sway positively does not, measured on a two-output headless
+    session -- moving one output to `position -1000 -50` left it reporting
+    `x: -1000, y: -50` and sway re-packed its neighbour to `(280, -50)`
+    rather than shifting the layout back to the corner. An assumed origin
+    would have put that desktop's capture 1000px to the right of where it
+    starts. Windows has always had the same shape for the same reason, a
+    monitor left of the primary, and answers its virtual desktop's negative
+    origin directly.
+
+    None rather than `(0, 0, 0, 0)` when there is nothing to describe: a
+    zero-sized rectangle is a ratio of zero at `locate_image`, where None
+    keeps the identity reading the default documents.
+    """
+    found = list(rects)
+    if not found:
+        return None
+    left = min(x for x, _, _, _ in found)
+    top = min(y for _, y, _, _ in found)
+    return (
+        left,
+        top,
+        max(x + width for x, _, width, _ in found) - left,
+        max(y + height for _, y, _, height in found) - top,
+    )
 
 
 def check_region(
@@ -1603,13 +1645,16 @@ class GUIBackend(ABC):
         derives the scale from the image and the logical envelope instead
         (see `capture.capture_scale`).
 
-        Four backends answer: `win32` its virtual desktop, `macos` the main
-        display in points, `gnomeshell` the logical layout Mutter
-        normalises to (0, 0), and `cosmic` the bounding box of its outputs'
-        own logical origins. **Still owed: `kscreen` (KWin) and the
-        `windows` group's wlroots members (sway, Hyprland, niri)** -- each
-        has the size but needs an origin, and `Screen` carries none, so
-        `docs/validation.md` names them rather than guessing.
+        Every backend that reports screens at all answers: `win32` its
+        virtual desktop, `macos` the main display in points, `gnomeshell`
+        the logical layout Mutter normalises to (0, 0), and `cosmic`,
+        `kscreen`, `sway`, `hyprland` and `niri` the bounding box of their
+        outputs' own logical origins -- `layout_region` above, over whatever
+        each compositor publishes. `Screen` carries no origin and none of
+        them read one from it: the origin comes from the same record the
+        size does, which is why the four this docstring once named as owed
+        -- on the reasoning that `Screen` had none to give -- were never
+        actually missing one.
 
         `x11` deliberately does not override it: an X root starts at (0, 0)
         and X11 has no notion of a scale, so the default's identity reading

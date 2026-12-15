@@ -471,6 +471,44 @@ def _niri_output_rects():
     return rects
 
 
+def _hyprland_output_rects(monitors):
+    """Each Hyprland monitor's *logical* rectangle, from `hyprctl monitors`.
+
+    Hyprland is the one of the three that answers in two units at once:
+    `x`/`y` are the logical layout position while `width`/`height` are the
+    unrotated physical mode, with a `transform` beside them. Read straight
+    through -- which is what this did until 2026-12-14 -- the layout came
+    out `scale` times too large on any scaled output, and the uinput device
+    below declared absolute axes over that oversized range, so every
+    commanded pointer position landed short by the same factor. The exact
+    failure the niri leg of `_wlroots_size` was added to fix, in the one
+    compositor whose own box runs at scale 1, which is why it never showed.
+
+    `windows._logical` and `windows._quarter_turned` are imported rather
+    than repeated: they are the arithmetic `HyprlandBackend.screens()` and
+    `desktop_region()` rest on, both measured on a real Hyprland session
+    (see that docstring for the turned-output reading), and a second copy
+    here is how the two answers drift apart.
+    """
+    from .windows import _logical, _quarter_turned
+
+    rects = []
+    for monitor in monitors or ():
+        scale = monitor.get("scale", 1.0)
+        width, height = monitor.get("width", 0), monitor.get("height", 0)
+        if _quarter_turned(monitor.get("transform")):
+            width, height = height, width
+        rects.append(
+            {
+                "x": monitor.get("x", 0),
+                "y": monitor.get("y", 0),
+                "width": _logical(width, scale),
+                "height": _logical(height, scale),
+            }
+        )
+    return rects
+
+
 def _wlroots_size():
     """The output layout's bounding box on sway, Hyprland or niri, or None.
 
@@ -483,6 +521,12 @@ def _wlroots_size():
     three quarters of `y`, measured live: a sweep of 121 clicks around a
     dialog button placed at (227, 414) reached nothing, because the
     pointer was at (151, 306).
+
+    All three legs answer in logical units, which takes a conversion on
+    Hyprland alone -- see `_hyprland_output_rects` for the unit split and
+    the failure reading it straight through produced. sway's `rect` is
+    already logical on both axes (measured: scaling an output halved its
+    `rect`), and skips its disabled outputs, which report zeros.
     """
     import json
     import os
@@ -495,9 +539,12 @@ def _wlroots_size():
         rects = [
             o["rect"]
             for o in json.loads(_query(["swaymsg", "-t", "get_outputs", "-r"]))
+            if o.get("active", True)
         ]
     elif shutil.which("hyprctl"):
-        rects = json.loads(_query(["hyprctl", "monitors", "-j"]))
+        rects = _hyprland_output_rects(
+            json.loads(_query(["hyprctl", "monitors", "-j"]))
+        )
     if not rects:
         return None
     return (

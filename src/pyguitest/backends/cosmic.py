@@ -55,7 +55,7 @@ from ..errors import (
 )
 from ..ipc import DEFAULT_TIMEOUT
 from ..png import write_rgb
-from .base import Screen, Window, check_region, fit_region
+from .base import Screen, Window, check_region, fit_region, layout_region
 from .windows import WindowEvent, _WindowBackend
 
 __all__ = ["CosmicBackend", "HandshakeRefusalWarning", "connect_cosmic"]
@@ -1260,22 +1260,24 @@ class CosmicBackend(_WindowBackend):
         `xdg_output.logical_position`, and nothing in the protocol promises
         the layout is normalised to the corner the way Mutter's is. On the
         ordinary single-output desktop both readings are the same number.
+        (The merge itself is `base.layout_region`, shared with the four
+        backends that have since joined this one there -- sway proved the
+        un-normalised case on a real layout, where COSMIC's protocol only
+        declines to promise it.)
 
         None when no output has been advertised -- there is no rectangle to
         describe then, and a guessed one would be worse than the identity
         reading the default leaves in place.
         """
         self.require(Capability.SCREEN_INFO)
-        outputs = list(self._conn._outputs.values())
-        if not outputs:
-            return None
-        left = min(output.x for output in outputs)
-        top = min(output.y for output in outputs)
-        return (
-            left,
-            top,
-            max(output.x + output.logical_width for output in outputs) - left,
-            max(output.y + output.logical_height for output in outputs) - top,
+        return layout_region(
+            (
+                output.x,
+                output.y,
+                output.logical_width,
+                output.logical_height,
+            )
+            for output in self._conn._outputs.values()
         )
 
     def window_events(self, timeout=None):
