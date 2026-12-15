@@ -4076,16 +4076,32 @@ class AtspiBackend(GUIBackend):
         nobody has measured.
         """
         self.require(Capability.WINDOW_ACTIVATE)
+        # Asked *before* the request, because a target that is already
+        # active cannot evidence anything: a grabFocus that does nothing
+        # passes the read-back just as a working one does, and latching
+        # `_activation_verified` off that would stop every later activation
+        # being checked at all.
+        establishes_a_transition = not self._activation_verified and not (
+            self._already_active(window)
+        )
         _run_bounded(self._call_timeout, window.handle.grabFocus)
-        if self._activation_verified:
+        if self._activation_verified or not establishes_a_transition:
             return
         deadline = time.monotonic() + _ACTIVATION_SETTLE
         while True:
             try:
                 active = self.active_window()
+            except BackendCallTimeout:
+                # The reader stopped answering, which is not evidence that
+                # activation works -- and latching `_activation_verified`
+                # here would skip the check for the rest of the session even
+                # after it recovers. Propagated like every other bounded
+                # call in this file, leaving the verification pending.
+                raise
             except PyGUITestError:
-                # No way to witness it from here. Not evidence either way,
-                # so the claim is left exactly as it was.
+                # No way to witness it from here *at all* -- WINDOW_STATE
+                # refused, say -- which will not change later. Not evidence
+                # either way, so the claim is left exactly as it was.
                 self._activation_verified = True
                 return
             if self._is_same_window(active, window):
@@ -4102,15 +4118,20 @@ class AtspiBackend(GUIBackend):
         # is real shows up again on the next attempt.
         if not self._activation_missed_once:
             self._activation_missed_once = True
-            raise CapabilityUnsupported(
-                Capability.WINDOW_ACTIVATE,
-                self.name,
+            # A plain `PyGUITestError`, deliberately not `CapabilityUnsupported`:
+            # `Session.focus_window` reads that type as "asking is impossible"
+            # and returns False without spending its remaining `attempts`,
+            # while it retries anything else -- which is exactly right for a
+            # request a compositor may simply have dropped. Raising the typed
+            # refusal on the first miss therefore took away the retry loop
+            # that used to cover a transient one.
+            raise PyGUITestError(
                 "AT-SPI's grabFocus returned without raising and the window "
                 f"did not become active within {_ACTIVATION_SETTLE:g}s. A "
                 "frame is not a focusable widget and AT-SPI has no "
                 "window-manager authority, so this may be the desktop "
-                "refusing outright -- asked once more before the capability "
-                "is withdrawn",
+                "refusing outright -- retryable, and asked once more before "
+                "the capability is withdrawn"
             )
         self._activation_broken = True
         raise CapabilityUnsupported(
@@ -4122,6 +4143,18 @@ class AtspiBackend(GUIBackend):
             "authority, so this desktop needs its compositor backend or x11 "
             "to activate a window",
         )
+
+    def _already_active(self, window):
+        """Whether `window` is the active one *now*, before any request.
+
+        A read that cannot be made reads as "not active", which sends the
+        caller down the verifying path: being unsure must not be allowed to
+        look like evidence that activation works.
+        """
+        try:
+            return self._is_same_window(self.active_window(), window)
+        except Exception:  # noqa: BLE001 - unsure is not evidence; verify
+            return False
 
     @staticmethod
     def _is_same_window(active, wanted):

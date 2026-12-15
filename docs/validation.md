@@ -7705,11 +7705,34 @@ type: a frame is not a focusable widget, and AT-SPI has no window-manager
 authority to raise one with. Gating on `_screen_coords_trustworthy` would
 have left the claim standing on every X11 desktop, still doing nothing.
 
-So `activate_window` reads its own result back through `active_window`, once
-per session, and refuses with a typed error naming why when the window did
-not become active — withdrawing WINDOW_ACTIVATE from `capabilities` from
-then on. Verified rather than withheld outright: the lever belongs to the
-toolkit, and a toolkit and manager this has not met may honour it.
+So `activate_window` reads its own result back through `active_window`,
+once per session, and the shape of that read-back is where the care is:
+
+- The active window is read **before** the request as well as after. A
+  target that is already active cannot evidence anything -- a grabFocus
+  that does nothing passes the read-back exactly as a working one would --
+  so an already-active target succeeds without marking the mechanism
+  verified, and the next request that really does establish a transition is
+  still checked.
+- A miss raises a plain `PyGUITestError`, **not** `CapabilityUnsupported`,
+  and the capability is withdrawn on the **second** miss. Two reasons, both
+  about callers: `Session.focus_window(attempts=5)` reads the typed refusal
+  as "asking is impossible" and abandons its remaining attempts while it
+  retries anything else, which is exactly right for a request a compositor
+  may have dropped; and a manager that is merely slow, or refusing once
+  under focus-stealing prevention, must not take WINDOW_ACTIVATE down for a
+  session that has no way to reset it.
+- A `BackendCallTimeout` from the read-back propagates and leaves the
+  verification *pending*. A reader that stopped answering is not evidence
+  that activation works, and latching it as verified would skip the check
+  for the rest of the session even after the reader recovered.
+- The comparison is by window **identity**, not by title: two windows can
+  share one, and a title match passes for an activation that moved focus to
+  the other -- a false pass being worse than a false miss here, since it
+  marks the check verified and nothing looks again.
+
+Verified rather than withheld outright: the lever belongs to the toolkit,
+and a toolkit and manager this has not met may honour it.
 
 **What a caller sees is unchanged, which was checked.** On both boxes
 `Session.activate_window` still activates — `gnomeshell` and `x11`
@@ -7915,18 +7938,24 @@ through gnome-ponytail-daemon -- which that session has no part of. A
 composite routes on the declaration, so `atspi` (priority 90) won the
 capability from `x11` (40), which could have answered it.
 
-Two separate mistakes, fixed separately. `atspi` **withdraws** the
-capability once its reader has failed, so `supports()` stops lying about the
-session -- it cannot be probed earlier, because dogtail needs a real
-accessible and `capabilities` is read at composition. And `CompositeBackend`
-**fails over** to the next provider on a delegated `CapabilityUnsupported`,
-caching the refusal, which is the contract `_grab` already applies to
-capture. Measured in both directions: the audit script reclassifies atspi's
-WINDOW_GEOMETRY from unconditional to probed, and the withdrawal test fails
-against a build where only the flag is reset. The live check still does not
-complete here -- the fallback reaches `x11`, which then cannot read a handle
-`atspi` issued, and `_rehomed`'s title match does not bridge the two on this
-scene. That is the next step rather than this one.
+The fix is in the *declaration*, and only there. `atspi` **withdraws**
+WINDOW_GEOMETRY once its reader has failed, so `supports()` stops lying
+about the session -- it cannot be probed earlier, because dogtail needs a
+real accessible and `capabilities` is read at composition, and the latch
+asks whether the node is still answering first so that one window closing
+mid-read does not withdraw the capability for good. Measured: the audit
+script reclassifies it from unconditional to probed, and the withdrawal test
+fails against a build where only the flag is reset.
+
+A composite-level **fail-over** was written alongside it and then withdrawn;
+`_delegate` does not catch `CapabilityUnsupported`, so a refusal from the
+selected provider propagates and no other provider is tried within that
+call. Why it was withdrawn is above, under the residual queue: the one
+exception type means both "this member cannot do this capability" and
+"cannot do it for this argument", and caching the second kind would have
+excluded `niri` from later geometry calls. What re-routes a later call is
+the withdrawal itself -- the next provider selection simply no longer sees
+the capability on that member.
 
 **The uinput envelope fix, proven end to end on a scaled Hyprland.** The
 entry below records the defect; this is the A/B, run on one live Omarchy

@@ -123,15 +123,22 @@ All notable changes to pyguitest are recorded here. The format follows
   `AtspiBackend` entry in the capability audit's residual queue.
 
   `activate_window` now reads the result back through this backend's own
-  `active_window`, **once per session**, and compares by window *identity*
-  rather than by title — two windows can share one, and a title comparison
-  passes for an activation that moved focus to the other, which marks the
-  check verified for a no-op. A desktop where activation works pays one
-  extra read on the first call and nothing after it. A miss raises, and the
-  capability is withdrawn on the **second** one, not the first: a manager
-  that is merely slow, or one refusing once under focus-stealing
-  prevention, should not take WINDOW_ACTIVATE down for a session off a
-  single one-second read.
+  `active_window`, once per session. The active window is read **before**
+  the request as well as after, because a target that is already active
+  cannot evidence anything — a grabFocus that does nothing passes the
+  read-back exactly as a working one would, and latching that would stop
+  every later activation being checked. The comparison is by window
+  *identity*, not title: two windows can share one, and a title match passes
+  for an activation that moved focus to the other. A miss raises a plain
+  `PyGUITestError` and **not** `CapabilityUnsupported`, because
+  `Session.focus_window(attempts=5)` reads the typed refusal as "asking is
+  impossible" and abandons its remaining attempts while it retries anything
+  else — which is right for a request a compositor may have dropped — and
+  the capability is withdrawn only on the **second** miss, so a slow manager
+  or a one-off focus-stealing refusal cannot take it down for a session that
+  has no way to reset it. A `BackendCallTimeout` from the read-back
+  propagates and leaves the verification pending: a reader that stopped
+  answering is not evidence that activation works.
 
   **Callers see no loss, which was checked rather than assumed.** On both
   boxes `Session.activate_window` still activates: the composite routes the

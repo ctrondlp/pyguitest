@@ -21,6 +21,7 @@ from unittest import mock
 import pyguitest
 from pyguitest.capabilities import Capability
 from pyguitest.errors import (
+    BackendCallTimeout,
     BackendUnavailable,
     CapabilityUnsupported,
     ElementNotActionable,
@@ -1367,9 +1368,14 @@ class TestWindows(AtspiTestCase):
         """
         gui = self.backend()
         self.frame.activates_on_grab = False
-        with self.assertRaises(CapabilityUnsupported) as raised:
+        with self.assertRaises(PyGUITestError) as raised:
             gui.activate_window(gui.windows()[0])
         self.assertIn("did not become active", str(raised.exception))
+        # A plain PyGUITestError and NOT CapabilityUnsupported, because
+        # `Session.focus_window` reads that type as "asking is impossible"
+        # and abandons its remaining attempts, while it retries anything
+        # else -- which is right for a request that may have been dropped.
+        self.assertNotIsInstance(raised.exception, CapabilityUnsupported)
         # ...and it was really asked, rather than refused up front.
         self.assertTrue(self.frame.focused)
 
@@ -1382,13 +1388,51 @@ class TestWindows(AtspiTestCase):
         gui = self.backend()
         self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
         self.frame.activates_on_grab = False
-        with self.assertRaises(CapabilityUnsupported) as first:
+        with self.assertRaises(PyGUITestError) as first:
             gui.activate_window(gui.windows()[0])
         self.assertIn("asked once more", str(first.exception))
+        self.assertNotIsInstance(first.exception, CapabilityUnsupported)
         self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
         with self.assertRaises(CapabilityUnsupported):
             gui.activate_window(gui.windows()[0])
         self.assertNotIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_an_already_active_target_does_not_verify_the_mechanism(self):
+        """A request that establishes no transition is not evidence.
+
+        If the first target is already active, a grabFocus that does
+        nothing passes the read-back exactly as a working one would -- and
+        latching `_activation_verified` off that would stop every later
+        activation being checked at all. So the active window is read
+        *before* the request, and an already-active target succeeds without
+        marking the mechanism verified.
+        """
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+        self.frame.state_set = ["ACTIVE"]
+        window = gui.windows()[0]
+        gui.activate_window(window)  # already active: succeeds, proves nothing
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+        # The next request, for a window that is *not* already active, is
+        # still checked -- which is the whole point.
+        self.frame.state_set = []
+        with self.assertRaises(PyGUITestError):
+            gui.activate_window(window)
+
+    def test_a_timed_out_read_back_leaves_the_verification_pending(self):
+        # A reader that stopped answering is not evidence that activation
+        # works, and latching verified would skip the check for the rest of
+        # the session even after it recovers.
+        gui = self.backend()
+
+        def timing_out(_self):
+            raise BackendCallTimeout("active_window", 1.0)
+
+        with mock.patch.object(type(gui), "active_window", timing_out):
+            with self.assertRaises(BackendCallTimeout):
+                gui.activate_window(gui.windows()[0])
+        self.assertFalse(gui._activation_verified)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
 
     def test_a_same_titled_window_does_not_pass_the_activation_check(self):
         # Identity first: comparing titles alone marks the check verified
@@ -1403,7 +1447,7 @@ class TestWindows(AtspiTestCase):
         twin.state_set = ["ACTIVE"]
         twin.parent = app
         app.children.append(twin)
-        with self.assertRaises(CapabilityUnsupported):
+        with self.assertRaises(PyGUITestError):
             gui.activate_window(gui.windows()[0])
 
     def test_a_working_grab_is_verified_once_and_not_again(self):
@@ -1421,7 +1465,10 @@ class TestWindows(AtspiTestCase):
         with mock.patch.object(type(gui), "active_window", counting):
             for _ in range(3):
                 gui.activate_window(gui.windows()[0])
-        self.assertEqual(len(reads), 1)
+        # Two reads on the first activation -- one before the request, to
+        # see whether it establishes a transition at all, and one after to
+        # witness it -- then none, because the mechanism is verified.
+        self.assertEqual(len(reads), 2)
         self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
 
     def test_is_window_viewable_reads_the_showing_state(self):
