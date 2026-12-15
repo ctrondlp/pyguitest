@@ -4081,9 +4081,13 @@ class AtspiBackend(GUIBackend):
         # passes the read-back just as a working one does, and latching
         # `_activation_verified` off that would stop every later activation
         # being checked at all.
-        establishes_a_transition = not self._activation_verified and not (
-            self._already_active(window)
-        )
+        # `None` is "could not tell", and it is deliberately not folded in
+        # with "not active": a target that *is* already active whose
+        # pre-read timed out would otherwise be treated as a transition,
+        # and a recovered post-read would then latch the mechanism as
+        # verified on a grabFocus that changed nothing.
+        was_active = None if self._activation_verified else self._already_active(window)
+        establishes_a_transition = was_active is False
         _run_bounded(self._call_timeout, window.handle.grabFocus)
         if self._activation_verified or not establishes_a_transition:
             return
@@ -4145,16 +4149,22 @@ class AtspiBackend(GUIBackend):
         )
 
     def _already_active(self, window):
-        """Whether `window` is the active one *now*, before any request.
+        """Whether `window` is the active one *now*: True, False, or None.
 
-        A read that cannot be made reads as "not active", which sends the
-        caller down the verifying path: being unsure must not be allowed to
-        look like evidence that activation works.
+        None is "could not tell", and it is a third answer rather than a
+        pessimistic False because the two license different things. Only a
+        definite False says the request will establish a transition, and
+        only a transition makes the read-back after it evidence about the
+        mechanism. An unknown pre-state leaves the verification pending.
         """
         try:
             return self._is_same_window(self.active_window(), window)
-        except Exception:  # noqa: BLE001 - unsure is not evidence; verify
-            return False
+        except Exception:  # noqa: BLE001 - every failure reads as unknown
+            # None, not False. False claims the window was inactive, which
+            # is what licenses the read-back below to mean anything; an
+            # unknown pre-state cannot license it, so the caller does the
+            # request and leaves the verification pending.
+            return None
 
     @staticmethod
     def _is_same_window(active, wanted):

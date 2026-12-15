@@ -7714,14 +7714,20 @@ once per session, and the shape of that read-back is where the care is:
   so an already-active target succeeds without marking the mechanism
   verified, and the next request that really does establish a transition is
   still checked.
-- A miss raises a plain `PyGUITestError`, **not** `CapabilityUnsupported`,
-  and the capability is withdrawn on the **second** miss. Two reasons, both
-  about callers: `Session.focus_window(attempts=5)` reads the typed refusal
-  as "asking is impossible" and abandons its remaining attempts while it
-  retries anything else, which is exactly right for a request a compositor
-  may have dropped; and a manager that is merely slow, or refusing once
-  under focus-stealing prevention, must not take WINDOW_ACTIVATE down for a
-  session that has no way to reset it.
+- The two misses raise **different types, deliberately**. The first raises
+  a plain `PyGUITestError`, which `Session.focus_window(attempts=5)` treats
+  as this attempt failing and retries -- right for a request a compositor
+  may simply have dropped. The second raises `CapabilityUnsupported` and
+  withdraws WINDOW_ACTIVATE, which is the type `focus_window` reads as
+  "asking is impossible", so it stops retrying there and reports once. A
+  caller reading these apart therefore knows exactly when the retries stop:
+  at the withdrawal, not before it. A manager that is merely slow, or
+  refusing once under focus-stealing prevention, keeps its second chance.
+- An **unknown** pre-request state is a third answer, not a pessimistic
+  "inactive". A target that *is* already active whose pre-read timed out
+  would, read as inactive, look like a transition -- and a recovered
+  read-back would then latch the mechanism as verified on a grabFocus that
+  changed nothing. Unknown does the request and verifies nothing.
 - A `BackendCallTimeout` from the read-back propagates and leaves the
   verification *pending*. A reader that stopped answering is not evidence
   that activation works, and latching it as verified would skip the check
@@ -7733,6 +7739,33 @@ once per session, and the shape of that read-back is where the care is:
 
 Verified rather than withheld outright: the lever belongs to the toolkit,
 and a toolkit and manager this has not met may honour it.
+
+**The changed path itself, run live.** The measurements above are of the
+*original* `grabFocus`, and the `Session.activate_window` checks beside them
+route through `gnomeshell` and `x11` -- so the retry, the withdrawal and the
+verify-once logic needed a run of their own, with `AtspiBackend` built
+directly rather than reached through a composite. Two windows from one GTK
+process, three steps:
+
+| Step | Debian 13 GNOME | private X server, own a11y bus |
+|---|---|---|
+| already-active target | not reachable | **returns, `_activation_verified` stays False** |
+| first miss | **retryable `PyGUITestError`**, still declared | same |
+| second miss | **`CapabilityUnsupported`**, withdrawn | same |
+
+**The already-active step is not reachable on GNOME**, and that is a fact
+about the desktop rather than the rig: `active_window()` answered None there
+with two probe windows mapped, because the Shell's own toplevel holds focus
+session-wide -- the same split `focus_tracking_works` records. On a bare X
+server with no shell, applications publish focus properly and AT-SPI named
+`Activate Probe One` active, which is what makes the step testable at all.
+That server is private (its own display, session bus and at-spi2 registry),
+so nothing here touches a real desktop; the registry has to be started by
+hand after `at-spi-bus-launcher --launch-immediately`, since systemd
+activation is not available on a private session bus and starting only the
+registry leaves `org.a11y.Bus` unclaimed -- and it has to be stopped again,
+or each run leaves an orphaned `at-spi2-registryd` behind, which the first
+attempt at this rig duly did.
 
 **What a caller sees is unchanged, which was checked.** On both boxes
 `Session.activate_window` still activates — `gnomeshell` and `x11`

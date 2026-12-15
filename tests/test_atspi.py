@@ -1424,13 +1424,43 @@ class TestWindows(AtspiTestCase):
         # works, and latching verified would skip the check for the rest of
         # the session even after it recovers.
         gui = self.backend()
+        # The *post*-request read is the one under test: the pre-request read
+        # answers normally (nothing is active), so the request does establish
+        # a transition and the read-back is the thing that then hangs.
+        calls = []
 
-        def timing_out(_self):
+        def answer_then_hang(_self):
+            calls.append(1)
+            if len(calls) == 1:
+                # Nothing is active, so the request does establish a
+                # transition and the read-back below means something.
+                return None  # noqa: RET501 - explicit: "no active window"
             raise BackendCallTimeout("active_window", 1.0)
 
-        with mock.patch.object(type(gui), "active_window", timing_out):
+        with mock.patch.object(type(gui), "active_window", answer_then_hang):
             with self.assertRaises(BackendCallTimeout):
                 gui.activate_window(gui.windows()[0])
+        self.assertFalse(gui._activation_verified)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_an_unknown_pre_request_state_leaves_verification_pending(self):
+        """An unknown pre-state is not folded in with "was inactive".
+
+        A target that *is* already active whose pre-request read timed out
+        would, read as inactive, look like a transition -- and a recovered
+        read-back would then latch the mechanism as verified on a grabFocus
+        that changed nothing. So an unknown pre-state does the request and
+        verifies nothing.
+        """
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+
+        def hang_then_answer(_self):
+            raise BackendCallTimeout("active_window", 1.0)
+
+        with mock.patch.object(type(gui), "active_window", hang_then_answer):
+            gui.activate_window(gui.windows()[0])  # no raise: nothing is known
+        self.assertTrue(self.frame.focused)  # ...but it really was asked
         self.assertFalse(gui._activation_verified)
         self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
 
