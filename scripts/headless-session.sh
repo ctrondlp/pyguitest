@@ -19,7 +19,12 @@
 #   ./scripts/headless-session.sh python3 examples/01_what_can_i_do.py
 #
 # Options (before the command):
-#   --size WxH        virtual monitor size (default 1920x1080)
+#   --size WxH        virtual monitor size (default 1920x1080). Repeatable:
+#                     each one adds another virtual monitor, so
+#                     `--size 1920x1080 --size 1280x1024` gives a two-output
+#                     session -- the GNOME counterpart of a nested KWin's
+#                     --output-count 2, and what a multi-head or mixed-scale
+#                     claim has to be measured against
 #   --display NAME    Wayland socket name (default pyguitest-headless-$$)
 #   --timeout N       seconds to wait for the shell to come up (default 30)
 #   --no-x11          do not start XWayland inside the session
@@ -117,7 +122,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ORIGINAL_ARGS=("$@")
 
-SIZE="1920x1080"
+SIZES=()
 DISPLAY_NAME="pyguitest-headless-$$"
 READY_TIMEOUT=30
 WITH_X11=1
@@ -137,7 +142,7 @@ usage() {
 while (($#)); do
     case "$1" in
         --size)     [[ ${2:-} ]] || { echo "--size needs a value" >&2; exit 1; }
-                    SIZE="$2"; shift 2 ;;
+                    SIZES+=("$2"); shift 2 ;;
         --display)  [[ ${2:-} ]] || { echo "--display needs a value" >&2; exit 1; }
                     DISPLAY_NAME="$2"; shift 2 ;;
         --timeout)  [[ ${2:-} ]] || { echo "--timeout needs a value" >&2; exit 1; }
@@ -290,7 +295,19 @@ if ((EXPORT_X11)); then
                      tr '\n' ' ')"
 fi
 
-shell_args=(--headless --virtual-monitor "$SIZE" --wayland-display "$DISPLAY_NAME")
+# One --virtual-monitor per --size, because Mutter's own flag is additive:
+# `mutter --help` calls it "Add persistent virtual monitor", and two of them
+# were measured here to produce two logical monitors (connectors Meta-0 and
+# Meta-1, reported by DisplayConfig.GetCurrentState). That is what makes a
+# multi-head GNOME rig possible on a machine with one physical output, the
+# way --virtual --output-count 2 does for a nested KWin -- and it is why
+# docs/validation.md no longer calls GNOME's multi-head case
+# hardware-blocked. Sizes may differ, and so may their scales once
+# ApplyMonitorsConfig has placed them.
+shell_args=(--headless --wayland-display "$DISPLAY_NAME")
+for size in "${SIZES[@]:-1920x1080}"; do
+    shell_args+=(--virtual-monitor "$size")
+done
 ((WITH_X11)) || shell_args+=(--no-x11)
 
 if ((VERBOSE)); then

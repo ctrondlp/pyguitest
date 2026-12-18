@@ -40,11 +40,12 @@ difference is whether time is allowed to pass: after an action whose effect
 arrives when the application gets round to it, use
 [`expect_text`](api.md#expect_text), [`expect_value`](api.md#expect_value),
 [`expect_checked`](api.md#expect_checked),
-[`expect_enabled`](api.md#expect_enabled) or
-[`expect_showing`](api.md#expect_showing). For something already settled, or
-for a property of the session rather than a value in flight — where focus is,
-what the clipboard holds, whether Tab visits the right controls, whether
-anything is missing an accessible name — use the `assert_*` calls.
+[`expect_enabled`](api.md#expect_enabled),
+[`expect_showing`](api.md#expect_showing) or
+[`expect_focused`](api.md#expect_focused). For something already settled, or
+for a property of the session rather than a value in flight — what the
+clipboard holds, whether Tab visits the right controls, whether anything is
+missing an accessible name — use the `assert_*` calls.
 
 [`assert_tab_order`](api.md#assert_tab_order) is the one `assert_` with a
 `timeout`, and it is not a polling deadline: it is how long each Tab press is
@@ -149,7 +150,8 @@ themselves.
 | Ask, retry, wait for the geometry to settle, and confirm | [`focus_window`](api.md#focus_window) |
 | Confirm focus landed after your own `activate_window` | [`wait_window_focus`](api.md#wait_window_focus) |
 | Give one control keyboard focus | [`element.focus()`](api.md#focus) |
-| Assert where focus is | [`assert_focused`](api.md#assert_focused) |
+| Assert where focus is, now | [`assert_focused`](api.md#assert_focused) |
+| Wait for focus to arrive somewhere | [`expect_focused`](api.md#expect_focused) |
 
 `focus_window` is the one to use before typing: `activate_window` asks once
 and returns immediately, and a window manager may take a moment or refuse
@@ -158,8 +160,18 @@ ended up there rather than raising, so branch on it.
 
 On an unknown desktop, ask [`focus_tracking_works()`](api.md#focus_tracking_works)
 before depending on per-widget focus: where a desktop does not publish it at
-all, `assert_focused` raises for every element, which reads as a test failure
-rather than the unsupported-desktop answer it is.
+all, `assert_focused` and `expect_focused` raise for every element, which
+reads as a test failure rather than the unsupported-desktop answer it is.
+
+Prefer either of those to comparing [`focused()`](api.md#focused)'s answer to
+a name yourself. `focused()` returns **one** element out of everything
+claiming the focused state, so a toolkit that leaves stale states behind can
+answer a node you never touched: measured on GhostBSD/MATE with Qt 6, one
+click on an entry left twelve nodes claiming focus at once — hidden
+combo-box list items, page tabs, a table cell — and `focused()` named a
+hidden list item while the entry really did have focus. Both calls above
+filter first and read the state of what matches, which is right there and
+identical everywhere else.
 
 ## Capture, and finding an image
 

@@ -266,3 +266,53 @@ means checking whether the recorder's generator, resolver, or model reads it,
 and if so bumping its floor and adding its own changelog entry once this
 package's version reflects the change. Don't consider that side's work done
 without checking; see this file's own git-workflow note on scope.
+
+`pyguitest-torture-test` (another sibling) is the third: a fixture
+application plus the drivers that exercise this package against it on every
+target desktop. Both consumers are bound by a rule whose other half lands
+here — **neither may work around a gap in this API, so a helper found in
+either one is a missing call here.** When a driver or a generated script is
+composing these primitives into something general enough to name — did focus
+land, did this value change, is this window really up — that is the signal,
+and the fix is in this package.
+
+Take it seriously even when the consumer's version looks harmless, because
+the failure mode is quiet: **a hand-rolled stand-in is usually subtly weaker
+than the call it replaces.** A missing API fails loudly; an approximation
+returns a plausible wrong answer indefinitely. Measured 2026-12-18: a driver
+asked "did focus land" by comparing `focused()`'s answer to a name, which is
+not what `assert_focused` does — `focused()` returns **one** element out of
+everything claiming the focused state, while `assert_focused` filters first
+and reads the state of what matches. On a Qt session leaving stale focused
+states on hidden combo items and page tabs, twelve nodes claimed focus at
+once, so the comparison was False for controls that genuinely had focus. The
+hole it had grown around was a real asymmetry in this API: every state
+assertion had an `expect_*` twin except focus. `expect_focused` closed it.
+
+So treat a gap in a *pair* or a family as load-bearing, not cosmetic: an
+`assert_*` without its polling twin, an `expect_*` without its read-once
+one, a property one backend publishes and another silently omits. Those are
+precisely the holes consumers paper over.
+`tests/test_api_docs.py` pins the `assert_*`/`expect_*` families so a new
+member cannot be added without classifying it as paired or deliberately
+unpaired — the point is that the twin question gets *asked*, since this one
+went unasked for the whole life of `assert_focused`.
+
+**The same rule binds this package downward.** `python-libei` is this
+package's libei/eiinput dependency, and a gap there is a gap to fix there —
+not to route around with the portal or the C library handled directly here.
+If something this package needs is missing from that API, add it on that
+side and raise the floor; the portal grant field read in
+`backends/portal.py` is the shape to copy — the field was added to
+`python-libei`, this side reads it, and only the version floor is a local
+concern. Two legitimate exceptions, both of which look like the thing they
+are not:
+
+- **A version floor with a fallback.** Reading a newly added field through
+  `getattr` so an older `python-libei` degrades to "said nothing" is a
+  compatibility measure, not a workaround — the capability is still fixed
+  upstream, and the fallback has a stated floor and an end.
+- **A deliberate, documented bypass.** This package negotiates the portal
+  itself rather than through `liboeffis`, and that is a recorded design
+  decision with reasons, not an unfilled gap. A bypass is only ever this if
+  it is written down as one *before* it is relied on.

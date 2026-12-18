@@ -205,8 +205,9 @@ class WindowNotFound(PyGUITestError):
 class FocusMismatch(PyGUITestError):
     """The wrong element (or nothing) has keyboard focus.
 
-    Raised by assert_focused/assert_tab_order -- unlike ElementNotFound, the
-    element usually does exist; it simply is not the focused one.
+    Raised by assert_focused/expect_focused/assert_tab_order -- unlike
+    ElementNotFound, the element usually does exist; it simply is not the
+    focused one.
     """
 
 

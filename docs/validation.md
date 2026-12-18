@@ -1412,6 +1412,32 @@ queries answering (`pointer_position`, `is_button_pressed`, `is_key_pressed`).
 Every python-xlib call the X11 backend makes has also been checked against
 the installed library — names, signatures and return shapes.
 
+**A driven copy did not race a following clipboard read** (2026-12-18,
+FreeBSD 15.1 / Xfce / X11 + xclip + Qt 6, driving the torture-test fixture).
+This addresses a design question rather than a bug: `assert_clipboard` reads
+once and judges, and whether that races a *driven* copy had never been
+measured. A copy is performed by the application when it processes the keys
+or the action sent to it, so a read issued straight afterwards could in
+principle answer with the previous owner's content. It did not, across five
+observations: copying from a text field through the fixture's Edit menu
+actions gave the copied text on the **first** read in four of four rounds,
+28–30 ms after the copy was issued, and through `^(a)`/`^(c)` chords
+likewise on the first read, at 115 ms.
+
+**What that does and does not establish.** Five observations that did not
+reproduce the race, which is why no `expect_clipboard` was added — recorded
+with these numbers in `tests/test_api_docs.py`'s `TWIN_DECISIONS`. It is
+**not** a guarantee that no window exists. An earlier draft of this section
+argued one from the read latency — that a read costing tens of milliseconds
+covers more than any poll could — and that argument does not hold: how long
+a read takes says nothing about when the application finishes setting the
+selection, so an application slower to process the copy would have been
+caught by exactly these reads rather than excluded by them. **Measured on
+this stack only** — the portal clipboard on Wayland, and the Windows and
+macOS paths, are not covered, and a copy made by another application rather
+than driven from a test is a different question. A stale first read
+anywhere reopens this.
+
 ## Run live on a private X server (Xvfb) against GTK4
 
 Fedora 45, at-spi2-core 2.61.1, gtk4 4.23.3, gnome-calculator 51~beta, on a
@@ -7954,6 +7980,130 @@ the one that gets divided. The single-output rows exercise the division rather t
 this chain, which the nested-KWin run above now corroborates directly, and
 on the merge being shared with `cosmic`, whose origins were measured against
 `xdg_output.logical_position` in 0.36.1.
+
+**One application, two app ids, measured a second time — 2026-12-18.**
+`_app_id_match` takes several ids because "a window's application id is not
+the same string on both protocols … and neither is derivable from the
+other", with `org.gnome.TextEditor` against `gnome-text-editor` as the
+example. That rested on one reading (GNOME Shell 51.rc, gedit through
+XWayland as `Gedit` and natively as `gedit`, recorded in
+`generator/python.py`'s own comment). A second, on **Fedora KDE / KWin**,
+with the same binary launched twice on one session and only
+`QT_QPA_PLATFORM` changed:
+
+| Client protocol | `Window.app_id` |
+|---|---|
+| native Wayland (`wayland`) | `python3` — the *binary* |
+| XWayland (`xcb`) | `TortureTest` — the WM_CLASS |
+
+Same application, same desktop, same window backend (kdotool), and the ids
+share nothing. It also shows the two values are not two spellings of one
+identity: natively Qt took the executable name, under X11 it took the
+application name. So a locator keyed on one cannot be repaired into the
+other by any rule, which is exactly why the match accepts a list and the
+recorder emits `app_id=(<recorded>, "<the other one>")` rather than
+guessing. Worth knowing for the fixture specifically: an interpreted
+application's native id is its *interpreter*, so `python3` identifies
+nothing on its own.
+
+**Hyprland takes the Lua dialect, measured, 2026-12-17.** `_dispatch`
+discovers which syntax a daemon wants from its own answer rather than from a
+version check — the legacy `<command> <params>,address:0x…` goes out first,
+and a Lua parse complaint in the reply means `hl.dsp.*` expressions instead
+— but which branch a current daemon takes had never been recorded. On
+Omarchy (**Hyprland 0.56.2**), driving a `foot` window the probe launched
+itself:
+
+| Claim | Result |
+|---|---|
+| dialect | `_lua_dispatch = True` — Lua, so the legacy probe is the one wasted request |
+| `move_window(120, 140)` | landed exactly |
+| `resize_window(700, 500)` | `(730, 430, 700, 500)` — size changed, and the daemon recentred it |
+| `active_window()` | the probe window, by handle |
+| `window_at(centre)` | the probe window, by handle |
+| `close_window()` | gone from `windows()` — itself a dispatch |
+
+So every operation `_COMMON` declares unconditionally works on this daemon.
+The window is keyed by class and pid, not by title: `foot -T` sets only the
+*initial* title and the shell's prompt rewrites it over an OSC escape within
+milliseconds, which is why a title match found nothing.
+
+What no real daemon reaches is the branch where *both* dialects are refused.
+That is now pinned by unit test instead
+(`test_a_daemon_refusing_both_dialects_raises_rather_than_passing`), and the
+answer it pins is a raise: a silent return is the failure this dispatch path
+exists for, a torture run having once lost 27 interactions to
+`activate_window` answering with an error string while reporting success.
+
+**The RemoteDesktop portal really does say what it granted, 2026-12-16.**
+`portal` asks `SelectDevices` for keyboard *and* pointer together and the
+user may approve one, so the backend now declares each half from the device
+bitmask `Start` returns rather than from the request. Whether a real portal
+returns that field at all was the open question — the spec says it should,
+which is not the same as having seen it. Measured on `ubuntu2610`
+(Ubuntu 26.10, GNOME, Wayland, xdg-desktop-portal **1.21.1**), with the
+consent dialog approved by a person at that screen:
+
+```
+CreateSession: code=0 {'session_handle': '…/session/1_100/bda894ea…'}
+SelectDevices: code=0 {}
+Start:         code=0 {'devices': 3}
+```
+
+`3` is keyboard | pointer, so this session was granted both and the
+declaration is unchanged by the fix — which is the point of running it: the
+new branch is exercised on a current desktop and nothing regressed. The
+documented fallback, which keeps the requested set when no `devices` field
+comes back, therefore covers implementations older than this one rather than
+being the path every GNOME session takes. One session was negotiated and
+closed, nothing was injected, and `persist_mode` was NONE, so no permission
+was stored. A partial grant (keyboard without pointer, or the reverse) is
+the case the unit tests cover: GNOME's dialog grants what was asked as one
+decision, so a real split cannot be produced from this side.
+
+**GNOME on two heads at two scales, 2026-12-16 — and the reason this was
+called hardware-blocked was wrong.** The record said GNOME's multi-head
+scaled case could not be measured because the VM presents one connector and
+Mutter has no equivalent virtual-output switch to `kwin_wayland --virtual
+--output-count 2`. `mutter --help` describes `--virtual-monitor` as
+*additive* ("Add persistent virtual monitor"), and passing it twice was
+measured here to produce two logical monitors — connectors `Meta-0` and
+`Meta-1`, as `DisplayConfig.GetCurrentState` reports them — so the rig needs
+no hardware, exactly as headless sway's did not.
+`scripts/headless-session.sh`'s `--size` is now repeatable for this, and
+`examples/_gnome_multihead_validate.py` is the run: it applies a side-by-side
+configuration through `ApplyMonitorsConfig` with **method 2**, giving each
+panel a scale from its *own* advertised list, then checks pyguitest against
+Mutter rather than against itself. Which of Mutter's methods carries the
+confirm-or-revert timer this run does **not** establish — it applied the
+configuration and read the state straight back, twice, so nothing here
+waited long enough to find out. The method is recorded because it is what
+was used, not because the alternative was tested.
+
+| Output | Mode | Scale | Transform | Logical size | `Screen` reported |
+|---|---|---|---|---|---|
+| `Meta-0` | 1920x1080 | **2.0** | 0 | 960x540 | 960x540 @ 2.0 |
+| `Meta-1` | 1280x1024 | **1.3333333730697632** | 0 | 960x768 | 960x768 @ 1.3333 |
+| `Meta-1` | 1280x1024 | 1.3333333730697632 | **1 (90°)** | **768x960** | 768x960 @ 1.3333 |
+
+The rotated row is the second phase of the same run, and it is what turns
+`displayconfig._logical_monitors`'s `if transform % 2: width, height =
+height, width` from a comment reasoned off the spec's transform numbering
+into a measurement. With the second output turned a quarter turn its axes
+swap, and `desktop_region()` answers `(0, 0, 1728, 960)` — 960 logical
+units of `Meta-0` beside the rotated `Meta-1`'s 768, by the taller one's
+960.
+
+The scales are deliberately *different*, which is the whole discrimination:
+a backend that read one output's scale and applied it to both, or ignored
+scale entirely, passes a uniform pair and fails this one. Each `Screen` is
+the mode divided by **that monitor's own** scale, and `desktop_region()`
+answered `(0, 0, 1920, 768)` — the logical layout, 960 logical units from
+each output side by side, by the taller one's height. That leaves **macOS**
+as the only remaining member of this group, and for a reason now measured
+rather than assumed: both Macs report a single display at 1920x1080 with
+`UI Looks like: 1920 x 1080`, so they offer neither a second head nor a
+scaled mode, and both would be host-side VM configuration.
 
 **COSMIC, re-measured because the merge moved under it.** 0.36.1 shipped
 `cosmic`'s own copy of this arithmetic and the branch moved it into the

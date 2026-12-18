@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 
 __all__ = [
     "connect",
@@ -4885,6 +4885,77 @@ class Session:
             or "any element"
         )
         raise FocusMismatch(f"expected focus on {wanted}; actual focus: {got}")
+
+    def expect_focused(
+        self,
+        name: str | re.Pattern[str] | None = None,
+        role: str | None = None,
+        enabled: bool | None = None,
+        visible: bool | None = None,
+        description: str | re.Pattern[str] | None = None,
+        predicate: Callable[[Element], bool] | None = None,
+        timeout: float = 5.0,
+        interval: float = 0.05,
+    ) -> Element:
+        """assert_focused, polled until `timeout`; the focused Element back.
+
+        The polling twin every other state assertion here already had --
+        expect_checked next to assert_checked, expect_enabled, expect_value
+        -- and focus was the one that did not, which is why callers wrote
+        `wait_until(lambda: gui.focused().name == want)` by hand. That
+        hand-rolled form asks a materially different and weaker question,
+        and the difference is not academic: `focused()` returns ONE element
+        out of everything claiming the focused state, so where a toolkit
+        leaves stale states behind it can answer a node the caller never
+        touched. Measured on GhostBSD/MATE with Qt 6 (2026-12-18): clicking
+        a QLineEdit left **twelve** nodes claiming focus at once -- hidden
+        combo-box list items, page tabs, a table cell -- with the entry
+        among them and `focused()` naming a hidden 'Norway' list item, so a
+        name comparison against it was False for a control that genuinely
+        had focus. Filtering *first* and checking the focused state of what
+        matches, which is what this and assert_focused do, is right in that
+        session and identical everywhere else.
+
+        Arguments mean what assert_focused's do, in the same order, since
+        the two are meant to be swapped for one another. Raises
+        FocusMismatch if the deadline passes with the focus elsewhere, so a
+        failure reads the same as the un-polled form's.
+
+        Needs a desktop that publishes per-widget focus -- ask
+        focus_tracking_works() first, for the reason assert_focused's own
+        docstring gives, because where none is published this raises for
+        every element.
+
+            gui.text_field("Name").click()
+            gui.expect_focused(name="Name", role=Role.ENTRY)
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.assert_focused(
+                    name=name,
+                    role=role,
+                    enabled=enabled,
+                    visible=visible,
+                    description=description,
+                    predicate=predicate,
+                )
+            except FocusMismatch:
+                # Re-raised once the deadline passes, rather than a message
+                # of this method's own: assert_focused's text names both
+                # what was wanted and what actually holds focus, which is
+                # the whole of what a caller needs here too.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+            # Never sleep past the deadline. An `interval` longer than the
+            # `timeout` would otherwise make the deadline advisory: with
+            # timeout=0.05 and interval=1 this slept a full second and then
+            # accepted focus that arrived nearly a second late, so a caller
+            # that deliberately asked for a tight deadline got a loose one.
+            # Clamping keeps the last check at the deadline, and leaves
+            # timeout=0 as one check and no sleep.
+            time.sleep(min(interval, remaining))
 
     def assert_tab_order(
         self,
