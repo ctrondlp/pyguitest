@@ -290,7 +290,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
         "judgement to the caller, while these raise a failure naming what was "
         "actually found. **Their default deadlines differ.** `expect_element` "
         "and `expect_window` default to `timeout=None` and wait indefinitely, "
-        "matching the `wait_*` calls they wrap; the state-checking six default "
+        "matching the `wait_*` calls they wrap; the state-checking rest default "
         "to five seconds. So an element that never appears hangs a run where a "
         "value that never settles fails -- pass a `timeout` in any suite that "
         "must not hang.\n\n"
@@ -308,6 +308,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "expect_enabled",
             "expect_disabled",
             "expect_showing",
+            "expect_focused",
         ],
     ),
     (
@@ -317,8 +318,11 @@ GROUPS: list[tuple[str, str, list[str]]] = [
         "have, with the deadline taken out. These **read once and judge**, "
         "where an `expect_*` polls until its `timeout`, so they are the ones "
         "for a property of the session rather than a value still in flight: "
-        "where focus is, what the clipboard holds, whether Tab visits the "
-        "right controls, whether anything is missing an accessible name. "
+        "what the clipboard holds, whether Tab visits the right controls, "
+        "whether anything is missing an accessible name. Focus has both "
+        "halves -- `assert_focused` reads it once, `expect_focused` above "
+        "waits for it, which is what a click on an asynchronous desktop "
+        "needs. "
         "`assert_tab_order` is the only one here that takes a `timeout`, and "
         "it is not a polling deadline -- it is how long each Tab press gets "
         "for focus to settle before the order is judged.",

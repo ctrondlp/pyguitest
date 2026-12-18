@@ -5,6 +5,70 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.38.0] — 2026-12-18
+
+### Added
+
+- **`Session.expect_focused()`** — the polling twin `assert_focused` never
+  had, while every other state assertion here already had one
+  (`expect_checked`, `expect_enabled`, `expect_showing`, `expect_value`).
+  Same arguments as `assert_focused`, in the same order, plus `timeout` and
+  `interval` — a poll never overshoots the deadline, so an `interval` larger
+  than the `timeout` cannot quietly turn a tight deadline into a loose one;
+  returns the focused `Element` and raises the same
+  `FocusMismatch` with the same message once the deadline passes. Its
+  absence was not cosmetic: callers wrote
+  `wait_until(lambda: gui.focused().name == want)` instead, which asks a
+  weaker question, because `focused()` returns **one** element out of
+  everything claiming the focused state. Measured on GhostBSD/MATE with
+  Qt 6: one click on a `QLineEdit` left twelve nodes claiming focus at
+  once — hidden combo-box list items, page tabs, a table cell — with the
+  entry among them and `focused()` naming a hidden `'Norway'` list item, so
+  the name comparison was False for a control that genuinely had focus.
+  Filtering first and reading the state of what matches, which this and
+  `assert_focused` do, is right there and identical everywhere else.
+  Needs a desktop that publishes per-widget focus — ask
+  `focus_tracking_works()` first.
+
+### Fixed
+
+- **`inputcapture` no longer declares capture the portal did not grant.**
+  The session asks for a pointer — its single operation is a pointer wait —
+  and the portal answers with what it actually granted, which a compositor
+  unable to capture one will not include. `INPUT_CAPTURE` was declared
+  regardless, so `wait_for_pointer_activation()` was promised against a
+  session that could never deliver it. The declaration now compares the
+  grant against the request: no overlap withholds the capability, and a
+  portal that said nothing keeps it, since withholding capture from a
+  session that works is the worse error. This needed python-libei to
+  surface the field at all — it reads it from `CreateSession` on v1 and
+  `Start` on v2, and discarded it in both — so the grant is read through
+  `getattr`, and a python-libei older than 0.8.6 reports "said nothing"
+  rather than becoming a hard floor. `scripts/capability-audit.py` reports
+  this backend as probed rather than unconditional, which was the last
+  declaration-level entry on its residual list.
+
+- **`portal` no longer claims a device the portal did not grant.**
+  `SelectDevices` asks the RemoteDesktop portal for keyboard *and* pointer
+  together, and the user's answer may be either one of them — the spec has
+  `Start` return the device types the session actually holds. That field was
+  read only for its restore token, so a session granted a keyboard alone
+  still declared `POINTER_BUTTON` and `POINTER_SCROLL`: a pointer call would
+  fail at the portal while `gui.supports(...)` said it should work, which is
+  the same shape as the X11 window operations that silently did nothing with
+  no window manager running. Each half is now declared from its own bit.
+  A portal that returns no `devices` field has said nothing rather than
+  "nothing was granted", and that case keeps the requested set — withholding
+  input from a session that works is the worse error, so the fallback is
+  optimistic and documented, and narrows as implementations catch up. An
+  injected `session_handle` reads the same way: this backend never saw that
+  session's consent. `scripts/capability-audit.py` now reports the backend
+  with no unconditional claims at all. Measured against a real portal rather
+  than inferred from the spec: on xdg-desktop-portal 1.21.1 under GNOME,
+  `Start` answered `{'devices': 3}` — keyboard and pointer both granted — so
+  the new branch is the one a current desktop takes and the fallback covers
+  the older ones.
+
 ## [0.37.0] — 2026-12-14
 
 ### Fixed
@@ -9454,6 +9518,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.38.0]: https://github.com/ctrondlp/pyguitest/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ctrondlp/pyguitest/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/ctrondlp/pyguitest/compare/v0.36.0...v0.36.1
 [0.36.0]: https://github.com/ctrondlp/pyguitest/compare/v0.35.1...v0.36.0

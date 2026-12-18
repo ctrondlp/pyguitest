@@ -71,6 +71,7 @@ class FakeInputCaptureSession:
         timeout_on_wait=False,
         failed_barriers=(),
         fail_on=(),
+        capabilities=None,
     ):
         self.fail_on = set(fail_on)
         """Steps that answer with a raw libei PortalError.
@@ -81,6 +82,11 @@ class FakeInputCaptureSession:
         wrapped, so the rest leaked `libei.portal`'s own exception type
         straight through this module's stated contract."""
         self.restore_token = restore_token
+        self.capabilities = capabilities
+        """What the portal granted, as python-libei 0.8.6+ reports it.
+
+        None models both a portal that said nothing and every older
+        python-libei, which could not report this at all."""
         self._zones = [(1920, 1080, 0, 0)] if zones is None else zones
         self._zone_set = zone_set
         self._activation = (
@@ -226,6 +232,82 @@ class TestNegotiation(unittest.TestCase):
             inputcapture.InputCaptureBackend()
         (call,) = portal.calls
         self.assertEqual(call["capabilities"], FakeDeviceType.POINTER)
+
+    def test_a_grant_that_misses_the_request_withholds_the_capability(self):
+        # Asked for POINTER, granted KEYBOARD: this backend's one operation
+        # is a pointer wait, so declaring INPUT_CAPTURE would promise what
+        # the session can never deliver.
+        portal_patcher, _portal = install_fake_portal(
+            session=FakeInputCaptureSession(capabilities=FakeDeviceType.KEYBOARD)
+        )
+        with portal_patcher:
+            from pyguitest.backends import inputcapture
+
+            backend = inputcapture.InputCaptureBackend()
+        self.assertNotIn(Capability.INPUT_CAPTURE, backend.capabilities)
+
+    def test_a_keyboard_grant_against_a_wider_request_still_withholds(self):
+        # Asked for keyboard AND pointer, granted the keyboard alone. An
+        # overlap test would keep INPUT_CAPTURE here, and the session cannot
+        # honour it: wait_for_pointer_activation is this backend's only
+        # operation and it needs the pointer bit specifically.
+        portal_patcher, _portal = install_fake_portal(
+            session=FakeInputCaptureSession(capabilities=FakeDeviceType.KEYBOARD)
+        )
+        with portal_patcher:
+            from pyguitest.backends import inputcapture
+
+            backend = inputcapture.InputCaptureBackend(
+                capabilities=FakeDeviceType.KEYBOARD | FakeDeviceType.POINTER
+            )
+        self.assertNotIn(Capability.INPUT_CAPTURE, backend.capabilities)
+
+    def test_a_grant_covering_the_request_declares_the_capability(self):
+        portal_patcher, _portal = install_fake_portal(
+            session=FakeInputCaptureSession(capabilities=FakeDeviceType.POINTER)
+        )
+        with portal_patcher:
+            from pyguitest.backends import inputcapture
+
+            backend = inputcapture.InputCaptureBackend()
+        self.assertIn(Capability.INPUT_CAPTURE, backend.capabilities)
+
+    def test_a_grant_of_nothing_withholds_the_capability(self):
+        # Answered, and granted nothing -- distinct from having said
+        # nothing, which is the next test.
+        portal_patcher, _portal = install_fake_portal(
+            session=FakeInputCaptureSession(capabilities=0)
+        )
+        with portal_patcher:
+            from pyguitest.backends import inputcapture
+
+            backend = inputcapture.InputCaptureBackend()
+        self.assertNotIn(Capability.INPUT_CAPTURE, backend.capabilities)
+
+    def test_a_portal_that_said_nothing_keeps_the_capability(self):
+        # None covers both a portal without the field and every
+        # python-libei before 0.8.6, which could not report it. Withholding
+        # capture from a session that works is the worse error.
+        portal_patcher, _portal = install_fake_portal(
+            session=FakeInputCaptureSession(capabilities=None)
+        )
+        with portal_patcher:
+            from pyguitest.backends import inputcapture
+
+            backend = inputcapture.InputCaptureBackend()
+        self.assertIn(Capability.INPUT_CAPTURE, backend.capabilities)
+
+    def test_a_session_object_without_the_attribute_keeps_the_capability(self):
+        # An older python-libei's session has no such attribute at all, and
+        # that must read as "said nothing" rather than raising.
+        session = FakeInputCaptureSession()
+        del session.capabilities
+        portal_patcher, _portal = install_fake_portal(session=session)
+        with portal_patcher:
+            from pyguitest.backends import inputcapture
+
+            backend = inputcapture.InputCaptureBackend()
+        self.assertIn(Capability.INPUT_CAPTURE, backend.capabilities)
 
     def test_a_declined_dialog_raises_permission_required(self):
         portal_patcher, _portal = install_fake_portal(

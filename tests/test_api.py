@@ -4172,6 +4172,100 @@ class TestAssertFocused(unittest.TestCase):
         self.assertNotIn("any element", str(caught.exception))
 
 
+class TestExpectFocused(unittest.TestCase):
+    def setUp(self):
+        self.gui = session()
+
+    def test_passes_and_returns_the_element_when_it_matches(self):
+        self.gui.backend.elements[2].focused = True  # "Name"
+        found = self.gui.expect_focused(name="Name", timeout=0.1)
+        self.assertEqual(found.name, "Name")
+
+    def test_raises_focus_mismatch_when_the_deadline_passes(self):
+        self.gui.backend.elements[0].focused = True  # "OK"
+        with self.assertRaises(FocusMismatch) as caught:
+            self.gui.expect_focused(name="Name", timeout=0.1)
+        # The un-polled form's message, deliberately: it names both what was
+        # wanted and what actually holds focus.
+        self.assertIn("'OK'", str(caught.exception))
+        self.assertIn("Name", str(caught.exception))
+
+    def test_focus_arriving_late_is_waited_for(self):
+        # The whole point of the polling twin: a click's focus change is not
+        # synchronous with the click on an asynchronous desktop.
+        calls = []
+        real = self.gui.assert_focused
+
+        def arrive_on_the_third_look(**kwargs):
+            calls.append(1)
+            if len(calls) == 3:
+                self.gui.backend.elements[2].focused = True
+            return real(**kwargs)
+
+        with mock.patch.object(
+            self.gui, "assert_focused", side_effect=arrive_on_the_third_look
+        ):
+            found = self.gui.expect_focused(name="Name", timeout=2.0, interval=0.01)
+        self.assertEqual(found.name, "Name")
+        self.assertGreaterEqual(len(calls), 3)
+
+    def test_the_filters_are_applied_before_the_focus_state_is_read(self):
+        # Why this exists at all rather than comparing focused()'s answer by
+        # name: `focused()` returns ONE element out of everything claiming
+        # the state, so a toolkit leaving stale focused states behind can
+        # make it name a node the caller never touched. Measured on
+        # GhostBSD/MATE with Qt 6 (2026-12-18): twelve nodes claimed focus
+        # at once after one click, the clicked entry among them, and
+        # `focused()` named a hidden combo-box list item instead -- here,
+        # the button standing in for that stale claimant.
+        self.gui.backend.elements[0].focused = True  # "OK", the stale claim
+        self.gui.backend.elements[2].focused = True  # "Name", the real one
+        found = self.gui.expect_focused(name="Name", timeout=0.1)
+        self.assertEqual(found.name, "Name")
+
+    def test_a_timeout_of_zero_still_checks_once(self):
+        # A zero deadline must not mean "never look": the state is read
+        # before the clock is consulted, so an already-focused element
+        # passes.
+        self.gui.backend.elements[2].focused = True  # "Name"
+        self.assertEqual(self.gui.expect_focused(name="Name", timeout=0).name, "Name")
+
+    def test_an_interval_longer_than_the_timeout_does_not_extend_it(self):
+        # Otherwise the deadline is advisory: with a timeout of half a second
+        # and an interval of four, the loop slept the whole four and then
+        # accepted focus that arrived three and a half seconds late, so a
+        # caller asking for a tight deadline silently got a loose one.
+        #
+        # Driven by a frozen clock, and with values that are exact in binary.
+        # An earlier version read the real clock and asserted `<= 0.05`,
+        # which failed on Windows: monotonic there is coarse (~15.6ms), so
+        # both reads inside `expect_focused` land in one tick and `remaining`
+        # is `(t + 0.05) - t` -- 0.05000000004656613 at realistic uptimes,
+        # which is not <= 0.05. The clamp was right; the assertion was
+        # measuring floating-point noise in a clock the test did not own.
+        clock = {"now": 0.0}
+        slept = []
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            clock["now"] += seconds
+
+        with (
+            mock.patch("pyguitest.time.monotonic", lambda: clock["now"]),
+            mock.patch("pyguitest.time.sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(FocusMismatch):
+                self.gui.expect_focused(name="Name", timeout=0.5, interval=4.0)
+        self.assertEqual(slept, [0.5], "the poll outlasted the deadline")
+
+    def test_role_and_predicate_filters_apply_the_same_as_the_assert(self):
+        self.gui.backend.elements[2].focused = True  # "Name", an ENTRY
+        self.gui.expect_focused(name="Name", role=Role.ENTRY, timeout=0.1)
+        with self.assertRaises(FocusMismatch):
+            self.gui.expect_focused(name="Name", role=Role.PUSH_BUTTON, timeout=0.1)
+        self.gui.expect_focused(predicate=lambda e: e.role == Role.ENTRY, timeout=0.1)
+
+
 class TestPressTab(unittest.TestCase):
     def setUp(self):
         self.gui = session()

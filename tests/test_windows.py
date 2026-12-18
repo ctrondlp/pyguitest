@@ -2338,6 +2338,33 @@ class TestHyprlandLuaDispatch(unittest.TestCase):
             ],
         )
 
+    def test_a_daemon_refusing_both_dialects_raises_rather_than_passing(self):
+        """The branch no real Hyprland reaches, and the reason it is safe.
+
+        Discovery sends the legacy form, reads a Lua parse complaint,
+        remembers Lua and sends that instead -- and if *that* is refused
+        too, there is nothing left to try. Measured live on Omarchy
+        (Hyprland 0.56.2, 2026-12-17) that a current daemon takes the Lua
+        form and every declared operation then works, so this case is
+        defensive: it exists because `_COMMON` is declared unconditionally,
+        and the audit's question about such a declaration is what happens
+        when the thing it claims cannot be done. The answer must be a
+        raise. A silent return is the failure this whole dispatch path was
+        written for -- a torture run once lost 27 interactions to
+        `activate_window` answering with an error string while reporting
+        success.
+        """
+        transport = FakeHyprlandLua()
+        transport.reply = "Invalid dispatcher"
+        gui = HyprlandBackend(transport)
+        with self.assertRaises(PyGUITestError) as caught:
+            gui.activate_window(HYPR_CLIENTS[0]["address"])
+        self.assertIn("Invalid dispatcher", str(caught.exception))
+        # Both forms were tried, in that order, before giving up.
+        self.assertEqual(len(transport.dispatched), 2)
+        self.assertFalse(transport.dispatched[0].startswith("hl.dsp."))
+        self.assertTrue(transport.dispatched[1].startswith("hl.dsp."))
+
     def test_move_and_resize_float_the_window_first(self):
         # Measured live on 0.56.2: a tiled window's position and size belong
         # to the layout, and the daemon answers "ok" to a pixel move of one

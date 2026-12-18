@@ -37,7 +37,13 @@ from .base import GUIBackend
 
 __all__ = ["InputCaptureBackend", "available"]
 
-_DEFAULT_CAPABILITIES = 2  # POINTER, matching libei.portal.DeviceType
+_POINTER = 2
+"""The POINTER bit of libei.portal.DeviceType's mask.
+
+Named rather than spelled 2 twice: it is both what this backend asks for
+and the one bit its single operation needs granted."""
+
+_DEFAULT_CAPABILITIES = _POINTER
 
 
 def _portal():
@@ -116,6 +122,12 @@ class InputCaptureBackend(GUIBackend):
                 "'python-libei[portal]'"
             )
         self._portal = portal
+        self._requested = int(capabilities)
+        """The device-type mask this session asked the portal for.
+
+        Recorded for the debug line and for anyone reading a session back;
+        the capability itself turns on the *pointer* grant alone, since that
+        is the only device `wait_for_pointer_activation` can use."""
         self.restore_token = None
         """The token to reuse next time, or None if the portal issued none."""
         try:
@@ -134,10 +146,48 @@ class InputCaptureBackend(GUIBackend):
             # portal-side failure -- none of them the user having said no.
             raise BackendUnavailable(str(exc)) from exc
         self.restore_token = self._session.restore_token
+        # Read once, here, rather than per `capabilities` call: the grant
+        # cannot change for the life of a session, and keeping the
+        # declaration a plain attribute comparison is what lets
+        # scripts/capability-audit.py model it -- a `getattr` in that
+        # expression made the audit report the declaration as unreadable
+        # and its guard test fail, which is the guard doing its job.
+        #
+        # getattr rather than a floor bump: a python-libei before 0.8.6
+        # cannot answer this, which is exactly what None already means, so
+        # the `[eiinput]` extra's `>=0.8.5` keeps working instead of this
+        # becoming a hard requirement before 0.8.6 reaches PyPI.
+        self._granted = getattr(self._session, "capabilities", None)
+        """What the portal granted, or None where it (or libei) said nothing."""
 
     @property
     def capabilities(self):
-        """Just the one -- see the class docstring."""
+        """Just the one -- and only if the portal granted it.
+
+        The session is asked for device types and the portal answers with
+        what it actually granted, which can be less: a compositor that
+        cannot capture a pointer does not grant one. Declaring
+        INPUT_CAPTURE regardless would promise `wait_for_pointer_activation`
+        against a session that can never deliver it -- the shape
+        `scripts/capability-audit.py` exists to find, and the one this
+        backend was the last live instance of.
+
+        Keyed on the **POINTER** bit, not on overlap with whatever was
+        requested: this backend has exactly one operation and it is a
+        pointer wait, so a caller that asked for keyboard *and* pointer and
+        was granted only the keyboard holds a session this capability cannot
+        honour. Overlap would have kept the claim there.
+
+        Three-valued, following `InputCaptureSession.capabilities`: a grant
+        without that bit withholds the capability, and `None` -- the portal
+        said nothing, including every python-libei before 0.8.6, which could
+        not report it -- keeps it. Reading silence as a refusal would
+        withhold capture from a portal that works, so the unknown case stays
+        optimistic and documented, narrowing as implementations and the
+        floor catch up.
+        """
+        if self._granted is not None and not self._granted & _POINTER:
+            return CapabilitySet(set())
         return CapabilitySet({Capability.INPUT_CAPTURE})
 
     def close(self):

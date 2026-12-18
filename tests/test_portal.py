@@ -1363,6 +1363,69 @@ class TestNegotiation(unittest.TestCase):
         )
         self.assertEqual(gui.restore_token, "tok-next")
 
+    def _started_with_devices(self, results):
+        """A backend whose Start answered `results`."""
+        connection = FakeConnection(
+            responses={
+                "CreateSession": (0, {"session_handle": "/session/1"}),
+                "SelectDevices": (0, {}),
+                "Start": (0, results),
+            }
+        )
+        return self.module.PortalBackend(connection=connection)
+
+    def test_a_keyboard_only_grant_does_not_claim_the_pointer(self):
+        # SelectDevices asks for KEYBOARD|POINTER together and the user may
+        # approve one. Declaring both would promise a pointer call that the
+        # portal then refuses, with `supports()` saying it should work.
+        gui = self._started_with_devices({"devices": 1})
+        self.assertIn(Capability.KEY_EVENT, gui.capabilities)
+        self.assertIn(Capability.TEXT_ENTRY, gui.capabilities)
+        self.assertNotIn(Capability.POINTER_BUTTON, gui.capabilities)
+        self.assertNotIn(Capability.POINTER_SCROLL, gui.capabilities)
+
+    def test_a_pointer_only_grant_does_not_claim_the_keyboard(self):
+        gui = self._started_with_devices({"devices": 2})
+        self.assertIn(Capability.POINTER_BUTTON, gui.capabilities)
+        self.assertIn(Capability.POINTER_SCROLL, gui.capabilities)
+        self.assertNotIn(Capability.KEY_EVENT, gui.capabilities)
+        self.assertNotIn(Capability.TEXT_ENTRY, gui.capabilities)
+
+    def test_both_bits_grant_both_halves(self):
+        gui = self._started_with_devices({"devices": 3})
+        for capability in (
+            Capability.KEY_EVENT,
+            Capability.TEXT_ENTRY,
+            Capability.POINTER_BUTTON,
+            Capability.POINTER_SCROLL,
+        ):
+            self.assertIn(capability, gui.capabilities)
+
+    def test_a_portal_that_says_nothing_keeps_the_requested_set(self):
+        # An implementation predating the `devices` field has told us
+        # nothing, and reading silence as "granted nothing" would withhold
+        # input from a session that works. Optimistic and documented, the
+        # same shape as the X11 AltGr width fallback.
+        gui = self._started_with_devices({})
+        for capability in (
+            Capability.KEY_EVENT,
+            Capability.TEXT_ENTRY,
+            Capability.POINTER_BUTTON,
+            Capability.POINTER_SCROLL,
+        ):
+            self.assertIn(capability, gui.capabilities)
+
+    def test_an_injected_session_claims_the_requested_set(self):
+        # This backend never saw that session's consent, so it has no grant
+        # to read -- the same "nothing was said" case, reached a different
+        # way, and worth pinning because the injected path skips Start.
+        connection = FakeConnection()
+        gui = self.module.PortalBackend(
+            connection=connection, session_handle="/session/injected"
+        )
+        self.assertIn(Capability.KEY_EVENT, gui.capabilities)
+        self.assertIn(Capability.POINTER_BUTTON, gui.capabilities)
+
     def test_nothing_is_written_to_disk(self):
         # The token is a credential; storing it is the caller's decision.
         # Guards against a future convenience-cache creeping in here.

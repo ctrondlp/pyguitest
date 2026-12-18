@@ -553,6 +553,14 @@ class PortalBackend(GUIBackend):
 
         Populated from Start()'s reply. Only ever non-None when a
         persist_mode was requested and the portal honoured it."""
+        self._granted_devices = None
+        """The device-type bitmask Start() said this session holds.
+
+        None means "the portal did not say", which is both the
+        pre-negotiation state and what an implementation too old to return
+        `devices` leaves behind -- and, for an injected `session_handle`,
+        the honest answer, since this backend never saw that session's
+        consent. `capabilities` reads None as the requested set."""
         # An injected handle belongs to whoever injected it: `close()` ends
         # only a session this backend negotiated itself, so a caller (or a
         # test) sharing one session across backends does not have it closed
@@ -744,11 +752,41 @@ class PortalBackend(GUIBackend):
         # portal's behaviour, not a guarantee.) Absent whenever no
         # persist_mode was asked for.
         self.restore_token = results.get("restore_token")
+        # What the portal actually *granted*, which need not be what was
+        # asked for. `SelectDevices` requests KEYBOARD|POINTER and the
+        # answer may be a subset -- the RemoteDesktop spec has Start return
+        # the device types the session really holds -- so until this was
+        # read, a session granted only a keyboard still declared
+        # POINTER_BUTTON and POINTER_SCROLL, and a pointer call against it
+        # would fail at the portal with the capability saying it should
+        # work. That is the shape `scripts/capability-audit.py` exists to
+        # find, and the one X11's silently-no-op window operations were.
+        #
+        # None rather than zero when the field is absent: an implementation
+        # that predates it has said nothing, and reading silence as
+        # "granted nothing" would withhold input from a session that works.
+        # `capabilities` keeps the requested set in that case and says so.
+        # The field is not hypothetical: measured on xdg-desktop-portal
+        # 1.21.1 under GNOME (Ubuntu 26.10), Start answered
+        # `{'devices': 3}` -- keyboard and pointer both granted -- so this
+        # branch is the one a current desktop takes, and the fallback is
+        # for the older ones. See docs/validation.md.
+        granted = results.get("devices")
+        self._granted_devices = None if granted is None else int(granted)
         return session_handle
 
     @property
     def capabilities(self):
         """Keyboard and pointer button/scroll; no POINTER_MOVE (see above).
+
+        Each half is declared only if the portal's Start response said it
+        was *granted*: `SelectDevices` asks for keyboard and pointer
+        together, and a user may approve one of them, so the keyboard
+        capabilities come from the KEYBOARD bit and the pointer ones from
+        the POINTER bit rather than from the request. A portal that returns
+        no `devices` field at all has told us nothing, and that case keeps
+        the full requested set -- the alternative, withholding input from a
+        session that works, is the worse error.
 
         CLIPBOARD only when `clipboard=True` was asked for at
         construction: the portal grants it at Start, so a session that
@@ -756,12 +794,12 @@ class PortalBackend(GUIBackend):
         capability regardless would promise what this session was never
         granted.
         """
-        provided = {
-            Capability.POINTER_BUTTON,
-            Capability.POINTER_SCROLL,
-            Capability.KEY_EVENT,
-            Capability.TEXT_ENTRY,
-        }
+        granted = self._granted_devices
+        provided = set()
+        if granted is None or granted & _DEVICE_KEYBOARD:
+            provided |= {Capability.KEY_EVENT, Capability.TEXT_ENTRY}
+        if granted is None or granted & _DEVICE_POINTER:
+            provided |= {Capability.POINTER_BUTTON, Capability.POINTER_SCROLL}
         if self._clipboard:
             provided.add(Capability.CLIPBOARD)
         return CapabilitySet(provided)

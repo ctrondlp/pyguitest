@@ -3508,7 +3508,7 @@ here, not an error. `timeout=None` waits indefinitely.
 
 ## Expectations
 
-Wait for a condition and raise when it does not arrive, which is what a test wants: the `wait_*` calls return a value or `None` and leave the judgement to the caller, while these raise a failure naming what was actually found. **Their default deadlines differ.** `expect_element` and `expect_window` default to `timeout=None` and wait indefinitely, matching the `wait_*` calls they wrap; the state-checking six default to five seconds. So an element that never appears hangs a run where a value that never settles fails -- pass a `timeout` in any suite that must not hang.
+Wait for a condition and raise when it does not arrive, which is what a test wants: the `wait_*` calls return a value or `None` and leave the judgement to the caller, while these raise a failure naming what was actually found. **Their default deadlines differ.** `expect_element` and `expect_window` default to `timeout=None` and wait indefinitely, matching the `wait_*` calls they wrap; the state-checking rest default to five seconds. So an element that never appears hangs a run where a value that never settles fails -- pass a `timeout` in any suite that must not hang.
 
 These are also the half of the pair that **lets time pass**: an `expect_*` answers *does it become this?* and an `assert_*` answers *is it this now?*. Use these after an action whose effect arrives when the application gets round to it, and the Assertions below for what is already settled.
 
@@ -3522,6 +3522,7 @@ These are also the half of the pair that **lets time pass**: an `expect_*` answe
 | [`expect_enabled(...)`](#expect_enabled) | [`ELEMENT_TREE`](#cap-element_tree) | Fail unless the named element's enabled state is `enabled`. |
 | [`expect_disabled(...)`](#expect_disabled) | [`ELEMENT_TREE`](#cap-element_tree) | Fail unless the named element is disabled (greyed out). |
 | [`expect_showing(...)`](#expect_showing) | [`ELEMENT_TREE`](#cap-element_tree) | Fail unless the named element is present and visible. |
+| [`expect_focused(...)`](#expect_focused) | [`ELEMENT_TREE`](#cap-element_tree) — uses [`WINDOW_STATE`](#cap-window_state) if present | assert_focused, polled until `timeout`; the focused Element back. |
 
 ### `expect_element`
 
@@ -3854,9 +3855,71 @@ says which backend is lenient. So a pass here is weaker evidence on
 those two than it looks; where it matters, the stronger check is that
 the action the element exists for actually worked.
 
+### `expect_focused`
+
+```python
+expect_focused(
+    name: str | re.Pattern[str] | None = None,
+    role: str | None = None,
+    enabled: bool | None = None,
+    visible: bool | None = None,
+    description: str | re.Pattern[str] | None = None,
+    predicate: Callable[[Element], bool] | None = None,
+    timeout: float = 5.0,
+    interval: float = 0.05,
+)
+```
+
+**Parameters**
+
+| Parameter | Type | Default |
+|-----------|------|---------|
+| `name` | `str \| re.Pattern[str] \| None` | `None` |
+| `role` | `str \| None` | `None` |
+| `enabled` | `bool \| None` | `None` |
+| `visible` | `bool \| None` | `None` |
+| `description` | `str \| re.Pattern[str] \| None` | `None` |
+| `predicate` | `Callable[[Element], bool] \| None` | `None` |
+| `timeout` | `float` | `5.0` |
+| `interval` | `float` | `0.05` |
+
+**Returns** `Element`
+
+The polling twin every other state assertion here already had --
+expect_checked next to assert_checked, expect_enabled, expect_value
+-- and focus was the one that did not, which is why callers wrote
+`wait_until(lambda: gui.focused().name == want)` by hand. That
+hand-rolled form asks a materially different and weaker question,
+and the difference is not academic: `focused()` returns ONE element
+out of everything claiming the focused state, so where a toolkit
+leaves stale states behind it can answer a node the caller never
+touched. Measured on GhostBSD/MATE with Qt 6 (2026-12-18): clicking
+a QLineEdit left **twelve** nodes claiming focus at once -- hidden
+combo-box list items, page tabs, a table cell -- with the entry
+among them and `focused()` naming a hidden 'Norway' list item, so a
+name comparison against it was False for a control that genuinely
+had focus. Filtering *first* and checking the focused state of what
+matches, which is what this and assert_focused do, is right in that
+session and identical everywhere else.
+
+Arguments mean what assert_focused's do, in the same order, since
+the two are meant to be swapped for one another. Raises
+FocusMismatch if the deadline passes with the focus elsewhere, so a
+failure reads the same as the un-polled form's.
+
+Needs a desktop that publishes per-widget focus -- ask
+focus_tracking_works() first, for the reason assert_focused's own
+docstring gives, because where none is published this raises for
+every element.
+
+```python
+gui.text_field("Name").click()
+gui.expect_focused(name="Name", role=Role.ENTRY)
+```
+
 ## Assertions
 
-Raise on failure with a message naming what was actually found, for use directly in a test -- the same contract the Expectations above have, with the deadline taken out. These **read once and judge**, where an `expect_*` polls until its `timeout`, so they are the ones for a property of the session rather than a value still in flight: where focus is, what the clipboard holds, whether Tab visits the right controls, whether anything is missing an accessible name. `assert_tab_order` is the only one here that takes a `timeout`, and it is not a polling deadline -- it is how long each Tab press gets for focus to settle before the order is judged.
+Raise on failure with a message naming what was actually found, for use directly in a test -- the same contract the Expectations above have, with the deadline taken out. These **read once and judge**, where an `expect_*` polls until its `timeout`, so they are the ones for a property of the session rather than a value still in flight: what the clipboard holds, whether Tab visits the right controls, whether anything is missing an accessible name. Focus has both halves -- `assert_focused` reads it once, `expect_focused` above waits for it, which is what a click on an asynchronous desktop needs. `assert_tab_order` is the only one here that takes a `timeout`, and it is not a polling deadline -- it is how long each Tab press gets for focus to settle before the order is judged.
 
 | Call | Needs | What it does |
 |------|-------|--------------|
@@ -5583,8 +5646,9 @@ of None.
 
 Subclass of `PyGUITestError`.
 
-Raised by assert_focused/assert_tab_order -- unlike ElementNotFound, the
-element usually does exist; it simply is not the focused one.
+Raised by assert_focused/expect_focused/assert_tab_order -- unlike
+ElementNotFound, the element usually does exist; it simply is not the
+focused one.
 
 ### `HandshakeRefusalWarning`
 

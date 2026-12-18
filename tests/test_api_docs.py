@@ -180,5 +180,133 @@ class TestProviderTableAgreesWithRuntime(unittest.TestCase):
         self.assertGreater(checked, 0, "no window backend could be constructed")
 
 
+# Every `assert_*`/`expect_*` base name, and what was decided about its twin.
+# Not an exemption list: the value is that adding a family member FORCES the
+# question to be answered, because the test below fails until the new name
+# appears here. `assert_focused` went the whole of its life without anyone
+# asking whether it needed a polling twin, and the answer -- once a consumer
+# repo was found hand-rolling one, weaker, out of `focused()` -- was that it
+# did. See AGENTS.md, "This repo's place in the family".
+#
+# A reason that reads "not known to be needed" is an OPEN question, not a
+# settled one; AGENTS.md is explicit that a pinned set is for scheduling a
+# fix, never for retiring a question.
+TWIN_DECISIONS = {
+    # Both halves, which is the shape a state check should have.
+    "focused": "paired: read-once and polling both exist",
+    # Polling-only, with a `wait_*` call as the non-raising half rather than
+    # an `assert_*` -- documented as such in docs/choosing.md.
+    "element": "polling-only: wait_for_element is the non-raising half",
+    "window": "polling-only: wait_for_window is the non-raising half",
+    # Polling-only because the read-once form is the plain property: a caller
+    # wanting "is it checked now" reads Element.checked, and an assert_ twin
+    # would add a call that says nothing the property does not.
+    "checked": "polling-only: Element.checked is the read-once form",
+    "enabled": "polling-only: Element.enabled is the read-once form",
+    "disabled": "polling-only: Element.enabled is the read-once form",
+    "showing": "polling-only: Element.showing is the read-once form",
+    "text": "polling-only: Element.text is the read-once form",
+    "value": "polling-only: Element.value is the read-once form",
+    # Read-once only, and genuinely so: these audit a tree as it stands, so
+    # there is nothing to wait for.
+    "accessible": "assert-only: audits the tree as it stands",
+    "no_missing_accessible_names": "assert-only: audits the tree as it stands",
+    "no_duplicate_accessible_names": "assert-only: audits the tree as it stands",
+    # Read-once only, by shape rather than by decision: the order is a
+    # sequence of presses, not a state that settles, and its `timeout` is
+    # per-press settling rather than a polling deadline.
+    "tab_order": "assert-only: drives a sequence rather than reading a state",
+    # Read-once, on evidence rather than assumption -- but evidence that
+    # did not reproduce a race, which is not the same as proof there is no
+    # window for one. The worry was real: a copy is driven by sending keys
+    # or an action to an application, which sets the selection when it gets
+    # round to it, so a read issued straight after could answer with the
+    # previous owner's content -- the asynchronous case an expect_ exists
+    # for.
+    #
+    # Measured 2026-12-18 on FreeBSD/XFCE, X11 + xclip + Qt 6, copying from
+    # a text field both ways: through the fixture's Edit menu actions, four
+    # rounds, every first read already correct (28-30ms); and through
+    # `^(a)`/`^(c)` chords, first read already correct (115ms). Five
+    # observations, none stale.
+    #
+    # NOT claimed: that the read's own cost rules a race out. An earlier
+    # version of this comment argued exactly that -- `get_clipboard` shells
+    # out to xclip, so a read takes tens of milliseconds and "covers" any
+    # window -- and it does not follow: how long the read takes says
+    # nothing about when the application finishes setting the selection. An
+    # application slower to copy would have been caught by these very
+    # reads, not excluded by them.
+    #
+    # Scope: X11/xclip/Qt only. The portal clipboard on Wayland and the
+    # Windows and macOS paths are unmeasured, and a copy performed by
+    # another application (rather than driven here) is a different question
+    # again. A stale first read on any of those reopens this.
+    "clipboard": "assert-only: a driven copy did not race a following read",
+}
+
+
+class TheAssertAndExpectFamiliesAreClassified(unittest.TestCase):
+    """A new state check cannot be added without deciding about its twin."""
+
+    @staticmethod
+    def _families():
+        public = [
+            name
+            for name, _ in inspect.getmembers(pyguitest.Session)
+            if not name.startswith("_")
+        ]
+        asserts = {n[len("assert_") :] for n in public if n.startswith("assert_")}
+        expects = {n[len("expect_") :] for n in public if n.startswith("expect_")}
+        return asserts, expects
+
+    def test_every_member_of_either_family_has_a_recorded_decision(self):
+        """The guard itself: a new assert_/expect_ must be classified here."""
+        asserts, expects = self._families()
+        self.assertEqual(
+            (asserts | expects) - set(TWIN_DECISIONS),
+            set(),
+            "a new assert_*/expect_* exists with no entry in TWIN_DECISIONS -- "
+            "decide whether it needs its twin (an asynchronous state wants a "
+            "polling expect_; a read-once audit does not) and record which, "
+            "with the reason",
+        )
+
+    def test_no_decision_outlives_the_call_it_describes(self):
+        """So the table cannot rot into a list of names that no longer exist."""
+        asserts, expects = self._families()
+        self.assertEqual(
+            set(TWIN_DECISIONS) - (asserts | expects),
+            set(),
+            "TWIN_DECISIONS names something that is no longer an "
+            "assert_*/expect_* member",
+        )
+
+    def test_a_name_called_paired_really_has_both_halves(self):
+        """And one called polling- or assert-only really has one."""
+        asserts, expects = self._families()
+        for base, reason in TWIN_DECISIONS.items():
+            with self.subTest(base=base):
+                if reason.startswith("paired:"):
+                    self.assertIn(base, asserts, f"assert_{base} is missing")
+                    self.assertIn(base, expects, f"expect_{base} is missing")
+                elif reason.startswith("polling-only:"):
+                    self.assertIn(base, expects)
+                    self.assertNotIn(
+                        base,
+                        asserts,
+                        f"assert_{base} now exists, so this is paired, not "
+                        f"polling-only -- update TWIN_DECISIONS",
+                    )
+                elif reason.startswith("assert-only:"):
+                    self.assertIn(base, asserts)
+                    self.assertNotIn(
+                        base,
+                        expects,
+                        f"expect_{base} now exists, so this is paired, not "
+                        f"assert-only -- update TWIN_DECISIONS",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
