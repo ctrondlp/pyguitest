@@ -4231,15 +4231,32 @@ class TestExpectFocused(unittest.TestCase):
         self.assertEqual(self.gui.expect_focused(name="Name", timeout=0).name, "Name")
 
     def test_an_interval_longer_than_the_timeout_does_not_extend_it(self):
-        # Otherwise the deadline is advisory: with timeout=0.05 and
-        # interval=1 the loop slept a full second and then accepted focus
-        # that arrived nearly a second late, so a caller asking for a tight
-        # deadline silently got a loose one.
+        # Otherwise the deadline is advisory: with a timeout of half a second
+        # and an interval of four, the loop slept the whole four and then
+        # accepted focus that arrived three and a half seconds late, so a
+        # caller asking for a tight deadline silently got a loose one.
+        #
+        # Driven by a frozen clock, and with values that are exact in binary.
+        # An earlier version read the real clock and asserted `<= 0.05`,
+        # which failed on Windows: monotonic there is coarse (~15.6ms), so
+        # both reads inside `expect_focused` land in one tick and `remaining`
+        # is `(t + 0.05) - t` -- 0.05000000004656613 at realistic uptimes,
+        # which is not <= 0.05. The clamp was right; the assertion was
+        # measuring floating-point noise in a clock the test did not own.
+        clock = {"now": 0.0}
         slept = []
-        with mock.patch("pyguitest.time.sleep", side_effect=slept.append):
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            clock["now"] += seconds
+
+        with (
+            mock.patch("pyguitest.time.monotonic", lambda: clock["now"]),
+            mock.patch("pyguitest.time.sleep", side_effect=fake_sleep),
+        ):
             with self.assertRaises(FocusMismatch):
-                self.gui.expect_focused(name="Name", timeout=0.05, interval=1)
-        self.assertTrue(all(s <= 0.05 for s in slept), slept)
+                self.gui.expect_focused(name="Name", timeout=0.5, interval=4.0)
+        self.assertEqual(slept, [0.5], "the poll outlasted the deadline")
 
     def test_role_and_predicate_filters_apply_the_same_as_the_assert(self):
         self.gui.backend.elements[2].focused = True  # "Name", an ENTRY
