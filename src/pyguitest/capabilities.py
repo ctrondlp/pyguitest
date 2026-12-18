@@ -359,25 +359,47 @@ class CapabilitySet(frozenset):
     # TypeError. Set algebra against a list is a mistake, not a shorthand,
     # and NotImplemented is how an operator says so -- Python then reports
     # the unsupported operand types itself.
-    def __ror__(self, other) -> CapabilitySet:
+    #
+    # Each carries `type: ignore[override]`, and the reason is a typeshed
+    # contract no frozenset subclass can satisfy rather than anything these
+    # do wrong. `frozenset.__ror__` and friends are declared as overloads: a
+    # `set[_S]` operand must come back as `set[_S]`, a `frozenset[_S]` one as
+    # `frozenset[_S]`. Nothing is a subtype of both, so no single return
+    # annotation exists -- and returning `Any` to quieten it would throw away
+    # the precise type every caller of these gets today.
+    #
+    # The half that cannot be satisfied is also the half that never runs.
+    # Python resolves `plain_set | caps` through `set.__or__`, which accepts
+    # a frozenset and answers a plain `set`; the reflected method here is
+    # reached only when the left operand is a `frozenset` (or a subclass),
+    # and there `CapabilitySet` IS a `frozenset[_S]`. Measured across the
+    # four: `set | caps`, `set - caps` and `set & caps` each come back
+    # `set`, while `frozenset | caps`, `frozenset - caps` and
+    # `frozenset ^ caps` come back `CapabilitySet`. The signatures therefore
+    # describe every reachable case correctly, and the ignore is scoped to
+    # `[override]` alone, so any other error these grow is still reported.
+    #
+    # Only the newest mypy flags it -- 2.5.0 does, the pinned 2.3.1 does not
+    # -- which is exactly what the advisory lint job exists to surface.
+    def __ror__(self, other) -> CapabilitySet:  # type: ignore[override]
         """Union with `other` on the left, re-wrapped as __or__ is."""
         if not isinstance(other, (set, frozenset)):
             return NotImplemented
         return CapabilitySet(frozenset(other).union(self))
 
-    def __rand__(self, other) -> CapabilitySet:
+    def __rand__(self, other) -> CapabilitySet:  # type: ignore[override]
         """Intersection with `other` on the left, re-wrapped as __or__ is."""
         if not isinstance(other, (set, frozenset)):
             return NotImplemented
         return CapabilitySet(frozenset(other).intersection(self))
 
-    def __rxor__(self, other) -> CapabilitySet:
+    def __rxor__(self, other) -> CapabilitySet:  # type: ignore[override]
         """Symmetric difference with `other` on the left, re-wrapped."""
         if not isinstance(other, (set, frozenset)):
             return NotImplemented
         return CapabilitySet(frozenset(other).symmetric_difference(self))
 
-    def __rsub__(self, other) -> CapabilitySet:
+    def __rsub__(self, other) -> CapabilitySet:  # type: ignore[override]
         """`other` minus this set, re-wrapped as __or__ is."""
         if not isinstance(other, (set, frozenset)):
             return NotImplemented
