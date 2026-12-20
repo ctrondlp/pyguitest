@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.38.0"
+__version__ = "0.38.1"
 
 __all__ = [
     "connect",

@@ -5,7 +5,7 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
-## [Unreleased]
+## [0.38.1] — 2026-12-20
 
 ### Fixed
 
@@ -9537,6 +9537,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.38.1]: https://github.com/ctrondlp/pyguitest/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/ctrondlp/pyguitest/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ctrondlp/pyguitest/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/ctrondlp/pyguitest/compare/v0.36.0...v0.36.1
