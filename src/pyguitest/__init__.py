@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.38.0"
+__version__ = "0.38.1"
 
 __all__ = [
     "connect",
@@ -4687,13 +4687,29 @@ class Session:
         """Whether this desktop actually publishes per-widget keyboard focus.
 
         AT-SPI's FOCUSED state is what focused(), assert_focused() and
-        assert_tab_order() read, and some desktops never set it on
-        individual widgets. Measured live on GNOME Shell 50.4 (Wayland):
-        the only element carrying it anywhere on the desktop was the
-        shell's own toplevel, across three separate toolkits (VTE, GTK4,
-        GTK3), whichever window was active -- so a focus assertion there
-        can never match a real widget, however the application behaves.
-        See docs/validation.md.
+        assert_tab_order() read, and a session that publishes no element
+        tree at all cannot report it: KDE driven through kdotool and uinput
+        with no AT-SPI is the plain case, where focused() answers None.
+
+        **GNOME is not that case, though this docstring claimed it was
+        until 2026-12-18.** The earlier reading -- that the shell's own
+        toplevel was the only element carrying FOCUSED on GNOME Shell 50.4,
+        across VTE, GTK4 and GTK3 -- was this package's own bug rather than
+        the desktop's: *two* elements carry it there, the shell's toplevel
+        and the focused widget, and a root-first tree walk reached the
+        shell's first. Scoping the search to the active window's
+        application fixed that on 2026-09-21, after which GNOME answers
+        True; re-confirmed live on GNOME Wayland 2026-12-18.
+        `docs/validation.md` records both halves of this, marking the first
+        superseded -- quoting only that half is how the stale claim
+        survived here, so read the pair.
+
+        A True answer is not a promise that focused() names the widget you
+        acted on. Where a toolkit leaves FOCUSED set on nodes nobody
+        touched -- twelve claimed it at once on a Qt session, measured
+        2026-12-18 -- focused() returns one of them. Prefer
+        assert_focused()/expect_focused(), which filter first and read the
+        state of what matches.
 
         Deliberately not a Capability: those are static, per-backend facts,
         and this one can only be answered by looking at the tree right now.
@@ -4832,10 +4848,12 @@ class Session:
         does.
 
         Ask focus_tracking_works() first on an unknown desktop: where
-        per-widget focus is not published at all (GNOME Wayland, measured
-        -- see docs/validation.md) this raises for every element, which
-        reads as a test failure rather than the unsupported-desktop
-        answer it actually is.
+        per-widget focus is not published at all -- a session with no
+        element tree, such as KDE through kdotool and uinput -- this raises
+        for every element, which reads as a test failure rather than the
+        unsupported-desktop answer it actually is. GNOME is **not** an
+        example of that, whatever this docstring said before 2026-12-18;
+        see focus_tracking_works() for what that reading really was.
 
             # Where the click should have put focus.
             gui.assert_focused(name="Name", role=Role.ENTRY)

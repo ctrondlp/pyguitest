@@ -5,6 +5,25 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.38.1] — 2026-12-20
+
+### Fixed
+
+- **`focus_tracking_works()` and `assert_focused()` no longer tell readers
+  that GNOME publishes no per-widget focus.** It does. The claim came from a
+  2026-09 reading that `docs/validation.md` itself marks **superseded** --
+  two elements carry `FOCUSED` on GNOME, the shell's toplevel and the
+  focused widget, and a root-first tree walk reached the shell's first, so
+  the reading was this package's bug and was fixed on 2026-09-21 by scoping
+  the search to the active window's application. The docstrings kept quoting
+  the superseded half, which is the whole hazard of a record that pairs a
+  finding with its correction. Re-confirmed live on GNOME Wayland
+  (2026-12-18): `focus_tracking_works()` answers True. They now name a
+  session with no element tree at all -- KDE through kdotool and uinput --
+  as the case that genuinely cannot report focus, and warn that a True
+  answer still does not make `focused()`'s single pick trustworthy where a
+  toolkit leaves `FOCUSED` on nodes nobody touched.
+
 ## [0.38.0] — 2026-12-18
 
 ### Added
@@ -9518,6 +9537,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.38.1]: https://github.com/ctrondlp/pyguitest/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/ctrondlp/pyguitest/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ctrondlp/pyguitest/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/ctrondlp/pyguitest/compare/v0.36.0...v0.36.1
