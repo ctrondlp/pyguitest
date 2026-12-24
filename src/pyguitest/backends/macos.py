@@ -747,6 +747,16 @@ levels deep).
 
 _AX_TRANSIENT = frozenset({-25200, -25204})
 
+_AX_NO_VALUE = -25212
+"""`kAXErrorNoValue`: the attribute exists and holds nothing *right now*.
+
+An answer about the moment, not the element, for a mutable attribute: a
+title can be empty between documents and populated again after. `_fetch`
+therefore does not latch it -- latched, one empty moment left every later
+`_live` read answering nothing while the widget's title had long come back.
+A read that answers no error and a `None` value is treated the same way,
+for the same reason."""
+
 _UNREAD = object()
 """`Element._fetch`'s "no answer" sentinel.
 
@@ -762,8 +772,9 @@ machine from `kAXFocusedApplicationAttribute` on consecutive runs -- and
 Everything else AX can answer is about the element or the attribute and no
 retry changes it: `-25205` (`kAXErrorAttributeUnsupported`, the attribute is
 not published at all -- Finder's malformed window list is read this way),
-`-25212` (`kAXErrorNoValue`), `-25202` (`kAXErrorInvalidUIElement`, the
-element is gone), and the string a refusing binding produces in `_copy`. Told
+`-25202` (`kAXErrorInvalidUIElement`, the element is gone), and the string a
+refusing binding produces in `_copy` -- while `-25212` sits apart again, an
+answer about the moment (see `_AX_NO_VALUE`). Told
 apart because the type of the refusal decides whether `Session.focus_window`
 tries again or gives up: see `_ax_window_match`."""
 
@@ -905,8 +916,11 @@ class Element(SharedElement):
         wrapper lived -- a wrapper a script may well hold across the very wait
         that was giving the application time to finish. So a transient code
         answers `_UNREAD` *without* latching, and only an answer about the
-        element itself -- `-25205`, `-25212`, `-25202`, or the string a
-        refusing binding produces -- is worth remembering.
+        element itself -- `-25205`, `-25202`, or the string a refusing
+        binding produces -- is worth remembering. `-25212` and a no-error
+        `None` are about the *moment* (see `_AX_NO_VALUE`): unlatched too,
+        or one empty instant would blank a mutable attribute's `_live`
+        reads for the life of the wrapper.
         """
         key = str(attribute)
         if key in self._unsupported:
@@ -914,7 +928,13 @@ class Element(SharedElement):
         err, value = self._backend._copy(self.node, attribute)
         if err in _AX_TRANSIENT:
             return _UNREAD
-        if err or value is None:
+        if err == _AX_NO_VALUE or (not err and value is None):
+            # "Nothing there right now" is a value-shaped answer, never
+            # latched: a mutable attribute read through `_live` can hold a
+            # value again on the next call, and latching one empty moment
+            # made every later read answer nothing (see _AX_NO_VALUE).
+            return _UNREAD
+        if err:
             self._unsupported.add(key)
             return _UNREAD
         return value

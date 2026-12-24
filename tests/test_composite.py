@@ -2054,8 +2054,29 @@ class TestWindowIdentityAcrossMembers(unittest.TestCase):
         self.assertEqual(hash(listed), before)
         self.assertIn(listed, held)
         self.assertEqual(listed, watched)
-        # The aux composite still claims its own unclaimed members.
-        self.assertIs(aux.members[1]._identity_scope, aux)
+        # The aux composite's fresh member joins the established scope
+        # rather than starting a second one: given `aux` itself, a Window
+        # from the fresh member compared unequal to the reused lister's
+        # Window for the same handle -- is_window_open answering False
+        # again, from inside one composite this time.
+        self.assertIs(aux.members[1]._identity_scope, self.composite)
+        fresh = Window(handle="{uuid}", backend=aux.members[1], title="Editor")
+        self.assertEqual(fresh, listed)
+        self.assertEqual(hash(fresh), hash(listed))
+
+    def test_two_conflicting_established_scopes_fall_back_to_the_new_one(self):
+        # Members already claimed by *different* composites cannot be
+        # reconciled without rebinding one -- which the first-wins rule
+        # forbids -- so only there does a fresh member take the new
+        # composite's own scope.
+        other = CompositeBackend(
+            [Fake("kdotool", {Capability.WINDOW_LIST}, marker="elsewhere")]
+        )
+        fresh = Fake("capture", {Capability.SCREEN_CAPTURE})
+        merged = CompositeBackend([self.lister, other.members[0], fresh])
+        self.assertIs(self.lister._identity_scope, self.composite)
+        self.assertIs(other.members[0]._identity_scope, other)
+        self.assertIs(fresh._identity_scope, merged)
 
 
 class TestSyncConfirmsTheInjectingMembers(unittest.TestCase):

@@ -2002,6 +2002,41 @@ class TestAWithinSearchCoversTheProcessPopups(UiaTestCase):
         )
         self.assertEqual([e.name for e in found], ["Nested"])
 
+    def test_a_menu_scope_does_not_answer_with_itself(self):
+        # A menu scope is itself a desktop-level popup, so the supplemental
+        # listing rediscovers it -- and the subtree search already covered
+        # it. Unexcluded, find(role="menu", name=scope.name, within=scope)
+        # answered with the scope, and a child lookup could return the very
+        # menu it was scoped to.
+        menu = self._popup()
+        self.add(menu, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        found = self.backend.find_elements(
+            role="menu", name="Context", within=self.element(menu)
+        )
+        self.assertEqual(found, [])
+
+    def test_an_ordinary_window_is_not_walked_as_a_popup_by_a_lying_provider(self):
+        # The desktop listing's conditions are hints exactly as a search's
+        # are (see test_a_provider_that_ignores_the_narrowing_is_still_
+        # checked): a provider may answer them with every toplevel it has,
+        # so eligibility -- the #32768 class or the Menu control type -- is
+        # re-asked per candidate. Trusted, window B's whole subtree was
+        # walked as if it were window A's open popup.
+        window = self._window()
+        other = self.add(
+            self.automation.root,
+            control_type=50032,
+            name="Other",
+            CurrentProcessId=7001,
+        )
+        self.add(other, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        root = self.automation.root
+        root.FindAll = lambda _scope, _condition: FakeArray(list(root.children))
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(window)
+        )
+        self.assertEqual(found, [])
+
     def test_another_windows_popup_stays_out_even_in_the_same_process(self):
         # Two windows of one process, each able to open a menu: a pid test
         # alone would answer a within=A search with window B's open menu

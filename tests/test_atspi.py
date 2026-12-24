@@ -3192,6 +3192,45 @@ class TestWaylandPlacement(AtspiTestCase):
         source = _FakeWindowGeometrySource(4242, (100, 100))
         self.assertEqual(self.placed(source, name="OK"), (108, 170, 80, 30))
 
+    def test_a_gtk_context_menu_surface_itself_refuses(self):
+        # GTK gives a context menu the same `menu` role as a menubar slot
+        # while hanging it under the control it serves -- the parent is
+        # what tells them apart. Not under a menu bar, the asked node IS
+        # the floating surface, and composing its overlay-local rectangle
+        # would be wrong exactly as its items' are.
+        item = FakeNode("Paste", "menu item", position=(4, 4), size=(90, 24))
+        context = FakeNode("Edit Menu", "menu", [item], (0, 0), (98, 60))
+        body = FakeNode("Body", "text", [context], (8, 30), (400, 150))
+        frame = FakeNode("census", "frame", [body], (0, 0), _FIXTURE_FRAME_SIZE)
+        self.install(frame)
+        app = self.atspi_tree_root.children[0]
+        app.get_toolkit_name = lambda: "GTK"
+        for node in (item, context, body, frame):
+            node.get_application = lambda app=app: app
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        with self.assertRaises(CapabilityUnsupported):
+            self.placed(source, name="Edit Menu")
+
+    def test_a_context_menu_rooted_beside_the_window_refuses_too(self):
+        # The shape GTK3 actually uses, measured live on GNOME: a menu
+        # attached to a widget is rooted BESIDE the window, as a direct
+        # child of the application -- so the asked `menu` meets the
+        # application boundary with no parent to decide by, and that is
+        # the surface case (only a menu bar above it makes it a slot).
+        menu_item = FakeNode("Paste Here", "menu item", position=(4, 4), size=(90, 24))
+        context = FakeNode("Context", "menu", [menu_item], (0, 0), (98, 60))
+        frame = FakeNode("census", "frame", [], (0, 0), _FIXTURE_FRAME_SIZE)
+        self.install(frame)
+        app = self.atspi_tree_root.children[0]
+        context.parent = app
+        app.children.append(context)
+        app.get_toolkit_name = lambda: "GTK"
+        for node in (menu_item, context, frame):
+            node.get_application = lambda app=app: app
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        with self.assertRaises(CapabilityUnsupported):
+            self.placed(source, name="Context")
+
     def test_a_gtk_popup_menu_node_itself_refuses(self):
         # A context menu's own node IS the floating surface: its rectangle
         # is the overlay's box in the overlay's space, as unplaceable as

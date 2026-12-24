@@ -716,6 +716,23 @@ def _runtime_key(node):
         return id(node)
 
 
+def _same_element(node, key):
+    """Whether `node`'s runtime identity reads as `key`; unreadable is False.
+
+    The exclusion test `_popup_roots` asks about its own scope: False for an
+    unreadable identity on purpose, since dropping a candidate it cannot
+    identify would exclude a real popup, while keeping the scope itself is
+    only ever a cosmetic self-answer the caller can also get from the
+    subtree walk.
+    """
+    if key is None:
+        return False
+    try:
+        return _runtime_key(node) == key
+    except Exception:  # noqa: BLE001 - unreadable identity keeps the candidate
+        return False
+
+
 def _as_text(value):
     """One string property, with anything that is not a string read as none.
 
@@ -1834,10 +1851,29 @@ class UiaBackend(GUIBackend):
         # dialogs, and every level of its menu tree share -- and None (no
         # hwnd, unreadable chain) keeps the candidate, see `_owner_anchor`.
         anchor = _owner_anchor(_current(within.node, "CurrentNativeWindowHandle", 0))
+        # The anchor rule is deliberately as coarse as ownership allows it to
+        # be. Win32 roots every level of a menu tree at the owner chain's
+        # top -- a submenu is its own #32768 owned by the ROOT owner window,
+        # not by its parent popup (measured on Windows 10) -- so requiring
+        # the chain to pass through the scoped window would cost a dialog
+        # its own submenus. The price is that two sibling dialogs under one
+        # root cannot be told apart by ownership: a popup opened from one
+        # is accepted while searching within the other. Ownership carries no
+        # finer answer; the coarse rule keeps the measured menus findable.
+        try:
+            scope_key = _runtime_key(within.node)
+        except Exception:  # noqa: BLE001 - unreadable identity keeps the root
+            scope_key = None
         roots: list[Any] = []
-        for condition in (
-            self._property_condition(UIA_ClassNamePropertyId, "#32768"),
-            self._property_condition(UIA_ControlTypePropertyId, 50009),
+        for condition, eligible in (
+            (
+                self._property_condition(UIA_ClassNamePropertyId, "#32768"),
+                lambda node: _current(node, "CurrentClassName", "") == "#32768",
+            ),
+            (
+                self._property_condition(UIA_ControlTypePropertyId, 50009),
+                lambda node: _current(node, "CurrentControlType", 0) == 50009,
+            ),
         ):
             if condition is None:
                 continue
@@ -1846,7 +1882,21 @@ class UiaBackend(GUIBackend):
             except PyGUITestError:
                 continue
             for node in candidates:
+                # Re-asked rather than trusted: this backend explicitly
+                # supports providers that ignore a pushed-down condition
+                # (see find_elements' post-filtering), and here the
+                # condition IS the eligibility -- unchecked, a provider
+                # answering every desktop child would hand a same-process
+                # ordinary window to the walk below as if it were a popup.
+                if not eligible(node):
+                    continue
                 if _current(node, "CurrentProcessId", None) != pid:
+                    continue
+                if _same_element(node, scope_key):
+                    # A menu scope is itself a desktop-level popup, so this
+                    # listing rediscovers it -- and the subtree search
+                    # already covered it. Appended anyway, "within this
+                    # menu" answered with the menu itself.
                     continue
                 if anchor:
                     hwnd = _current(node, "CurrentNativeWindowHandle", 0)

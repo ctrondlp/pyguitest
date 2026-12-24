@@ -1767,8 +1767,13 @@ class TestWaitForIdle(unittest.TestCase):
             "pyguitest._process_cpu_seconds",
             side_effect=lambda pid: (time.monotonic(), 0.01),
         ):
+            # Built outside the timed window: session() runs real
+            # environment detection, which on a bare Wayland session can
+            # ask the bus with a multi-second timeout of its own -- time
+            # only the call under test.
+            gui = session()
             started = time.monotonic()
-            self.assertFalse(session().wait_for_idle(1234, timeout=0.05, interval=1.0))
+            self.assertFalse(gui.wait_for_idle(1234, timeout=0.05, interval=1.0))
             self.assertLess(time.monotonic() - started, 0.5)
 
 

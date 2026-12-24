@@ -132,12 +132,15 @@ _OVERLAY_SURFACE_ROLES = ("popup menu", "tool tip")
 `_ascent` counts these as crossing an overlay even when they are the asked
 node itself: a popup menu's or tool tip's own rectangle is the overlay's
 box in the overlay's space, exactly as unplaceable as its items'. `menu`
-is deliberately absent: GTK uses that role for the menubar SLOT that opens
-the popup, and the slot's own rectangle is in the window's plane and
-composes correctly -- measured live on GNOME, KDE and COSMIC, where the
-wayland capture check aims the opener by its extents and the menu opens.
-The popup hangs UNDER the slot, so everything inside it still crosses
-`menu` as an ancestor and refuses."""
+is deliberately absent because the role is ambiguous on its own: GTK uses
+it both for the menubar SLOT that opens a popup -- whose rectangle is in
+the window's plane and composes correctly, measured live on GNOME, KDE and
+COSMIC, where the wayland capture check aims the opener by its extents and
+the menu opens -- and for a context-menu surface hanging under an ordinary
+control. `_ascent` tells them apart by the parent: under a menu bar the
+slot composes, anywhere else the asked `menu` counts as the surface. The
+popup hangs UNDER the slot, so everything inside it still crosses `menu`
+as an ancestor and refuses."""
 
 _APPLICATION_ROLE = "application"
 """The role of the node every toplevel hangs off -- what `_window_frame`
@@ -2646,23 +2649,37 @@ class AtspiBackend(GUIBackend):
         renders as its own surface while hanging it, accessibility-wise,
         under the control that opened it -- or where `node` itself is one
         of `_OVERLAY_SURFACE_ROLES`, the roles that ARE the floating
-        surface. A role-`menu` node asked about directly does NOT count:
-        GTK uses that role for the menubar slot that OPENS the popup, and
+        surface. A role-`menu` node asked about directly is decided by its
+        PARENT: under a menu bar it is GTK's slot that OPENS the popup, and
         the slot's own rectangle is in the window's plane -- measured live
         on GNOME, KDE and COSMIC, where the capture check clicks the
         opener's extents center and the menu opens; refusing it broke that
-        check. The slot's children still cross `menu` as an ancestor. The
-        one walk answers both questions, because the second is only ever
-        asked about geometry the first anchors: see `_placed_extents` for
-        what a GTK overlay does to window-relative coordinates.
+        check. Under anything else it is the floating surface itself -- GTK
+        gives a context menu the same `menu` role while hanging it under
+        the control it serves -- and counts. The slot's children still
+        cross `menu` as an ancestor either way. The one walk answers both
+        questions, because the second is only ever asked about geometry the
+        first anchors: see `_placed_extents` for what a GTK overlay does to
+        window-relative coordinates.
         """
 
         def ascend():
             frame = node
             crossed = False
             asked_node = True
+            asked_menu = False
             for _ in range(_MAX_DEPTH + 1):
                 role_name = frame.roleName
+                if asked_menu:
+                    # The asked node was a bare `menu`, and this level is
+                    # its parent -- which is what tells the two apart: under
+                    # a menu bar it is GTK's SLOT, whose own rectangle is in
+                    # the window's plane; anywhere else it is the floating
+                    # surface itself (a context menu attached to an ordinary
+                    # control), as unplaceable as its items.
+                    asked_menu = False
+                    if role_name != "menu bar":
+                        crossed = True
                 if role_name in Role.WINDOW_ROLES:
                     return frame, crossed
                 if role_name in _OVERLAY_ROLES and (
@@ -2671,10 +2688,11 @@ class AtspiBackend(GUIBackend):
                     # A popup menu or tool tip counts even as the asked
                     # node: its own rectangle is the overlay's box in the
                     # overlay's space, exactly as unplaceable as its
-                    # items'. A `menu` only counts as an ancestor -- asked
-                    # directly it is GTK's menubar slot, in the window's
-                    # plane (see the docstring).
+                    # items'. A `menu` asked about directly is decided one
+                    # level up, by its parent (see `asked_menu`).
                     crossed = True
+                elif asked_node and role_name == "menu":
+                    asked_menu = True
                 asked_node = False
                 try:
                     parent = frame.parent
@@ -2683,7 +2701,9 @@ class AtspiBackend(GUIBackend):
                 if parent is None:
                     return None, crossed
                 if parent.roleName == _APPLICATION_ROLE:
-                    return frame, crossed
+                    # An asked `menu` hanging straight off the application
+                    # has no menu bar above it: the surface case.
+                    return frame, crossed or asked_menu
                 frame = parent
             return None, crossed
 

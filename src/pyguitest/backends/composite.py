@@ -188,9 +188,26 @@ class CompositeBackend(GUIBackend):
         # False about an open window. A member claimed by an earlier
         # composite keeps that scope, which also keeps its old and new
         # Windows comparable with each other.
+        #
+        # Fresh members join the established scope rather than this one,
+        # where exactly one exists: giving them `self` would split one
+        # composite across two scopes, and a Window from the fresh watcher
+        # compared unequal to the established lister's Window for the same
+        # UUID -- is_window_open answering False again, from the other
+        # side. Two members already claimed by *different* composites
+        # cannot be reconciled without rebinding one of them, which the
+        # rule above forbids; only there do fresh members fall back to
+        # `self`, and Windows will not compare across that composite's
+        # member boundary.
+        established = {
+            id(scope): scope
+            for member in self.members
+            if (scope := getattr(member, "_identity_scope", None)) is not None
+        }
+        shared = next(iter(established.values())) if len(established) == 1 else self
         for member in self.members:
             if getattr(member, "_identity_scope", None) is None:
-                member._identity_scope = self
+                member._identity_scope = shared
         self._capture_failed: dict = {}
         """Members whose capture() has already failed, and why.
 

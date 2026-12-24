@@ -2832,6 +2832,20 @@ class TestOneBusyAnswerDoesNotPoisonAnElement(BackendTestCase):
         self.assertEqual(element.name, "")
         self.assertEqual(len(reads), 1)
 
+    def test_a_momentarily_empty_title_is_not_latched_as_unsupported(self):
+        # -25212 (kAXErrorNoValue) answers for the *moment*, not the
+        # element: a title can hold nothing between documents and hold text
+        # again after. Latched into the unsupported cache -- which `_live`
+        # now shares -- one empty instant left every later read blank while
+        # the widget's title had long come back.
+        node = FakeElement(role="AXButton", attrs={"kAXTitleAttribute": "Ready"})
+        element = macos.Element(node, self.backend)
+        self.assertEqual(element.name, "Ready")
+        node.attrs["kAXTitleAttribute"] = None  # the fake answers -25212
+        self.assertEqual(element.name, "")
+        node.attrs["kAXTitleAttribute"] = "Ready"
+        self.assertEqual(element.name, "Ready")
+
     def test_the_general_failure_code_is_retried_too(self):
         # -25200 (`kAXErrorFailure`), the other member of `_AX_TRANSIENT`.
         node = FakeElement(role="AXButton", attrs={"kAXTitleAttribute": "Save"})

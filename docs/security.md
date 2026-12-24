@@ -160,11 +160,16 @@ save time what the file holds.
 **A run can leave two credential-bearing files, not one.** A `--save-session`
 `.json` holds the text that was typed whatever the redaction settings say —
 redaction is applied when a script is *generated*, so that regenerating later
-can still produce a working one — and the generated script itself carries
-every non-password string the recording typed. Both are written mode 0600,
-and a regenerate preserves a wider mode you set deliberately, with one
-exception: `--no-redact` forces 0600 back, because consent to publish the old
-contents is not consent to publish a password the next run writes in clear.
+can still produce a working one; on a recorder older than 0.23.0 the
+withholding flags did not apply to `--regenerate` at all, so regenerating a
+sensitive session there can write secrets as literals — and the generated
+script itself carries every non-password string the recording typed. Both
+are written mode 0600 **when the recorder writes the file itself**: output
+you redirect through the shell (`pyguitest-recorder > script.py`) takes
+whatever mode the shell and your umask give it, typically 0644. A regenerate
+preserves a wider mode you set deliberately, with one exception:
+`--no-redact` forces 0600 back, because consent to publish the old contents
+is not consent to publish a password the next run writes in clear.
 Mode 0600 is a POSIX protection: on Windows the permission bits restrict
 nothing (`os.chmod` there only toggles read-only), and access control comes
 from the destination directory's own ACL — so record into a private

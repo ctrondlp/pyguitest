@@ -103,9 +103,11 @@ All notable changes to pyguitest are recorded here. The format follows
   The menubar OPENER composes too: GTK gives the slot that opens the popup
   role `menu`, but its own rectangle is in the window's plane -- measured
   live on GNOME, KDE and COSMIC, where the wayland capture check aims the
-  opener by its extents and the menu opens -- so `menu` counts only as an
-  ancestor, while a `popup menu` or `tool tip` node is the floating
-  surface itself and refuses even asked about directly.
+  opener by its extents and the menu opens. A bare `menu` asked about
+  directly is therefore decided by its parent -- under a menu bar it is
+  the slot and composes; under anything else it is a context-menu surface
+  and refuses -- while a `popup menu` or `tool tip` node is the floating
+  surface itself and refuses wherever it hangs.
 - **A `within=` search on Windows reaches the window's open menus.** UIA
   roots a Win32 context menu (its own `#32768` toplevel) and a WPF/UWP
   popup (a toplevel Menu) at the desktop, not under the window that opened
@@ -122,7 +124,12 @@ All notable changes to pyguitest are recorded here. The format follows
   the Win32 owner chain, by the window that opened it -- unreadable
   ownership keeps the candidate rather than refusing it); a popup that
   closes mid-walk costs nothing but itself; and a desktop-wide search is
-  unchanged.
+  unchanged. A menu scope -- itself a desktop popup -- is excluded from its
+  own supplemental roots, so a search inside a menu can no longer answer
+  with the menu itself; and the desktop listing's class/control-type
+  conditions are re-checked per candidate, since a provider is free to
+  ignore pushed-down conditions and would otherwise hand an ordinary
+  same-process window to the walk as if it were a popup.
 - **A click on an element whose UIA catch-all action fails degrades to the
   pointer instead of dying.** LegacyIAccessible's `DoDefaultAction` exists
   on nearly every element and fails on the ones with no real action --
@@ -237,14 +244,24 @@ All notable changes to pyguitest are recorded here. The format follows
   identical script passed on Linux and Windows. The mutable identifying
   text is now read fresh (absence is still latched: an element that does
   not publish the attribute at all stays cheap to re-ask), the same split
-  already drawn once for the text/value read.
+  already drawn once for the text/value read. `kAXErrorNoValue` and a
+  no-error `None` are answers about the moment, not the element, and are
+  no longer latched as unsupported -- latched, one empty instant between
+  documents left every later fresh read blank while the title had long
+  come back.
 - **Composing a second composite over a member no longer changes existing
   `Window` hashes.** `CompositeBackend.__init__` rebound every member's
   identity scope, and `Window.__hash__` reads it live -- against its own
   "set once, never changes" promise -- so windows already held in sets
   broke membership silently and stopped comparing equal to the first
   composite's other members' windows (`is_window_open` answering False
-  about an open window). The first composite's claim now stands.
+  about an open window). The first composite's claim now stands, and the
+  second composite's fresh members join that established scope rather than
+  starting one of their own -- split across two scopes, a fresh watcher's
+  Window compared unequal to the reused lister's for the same handle,
+  the same false `is_window_open` from the other side. Only members
+  already claimed by two *different* composites stay apart, since
+  reconciling them would mean rebinding one.
 - **The first click after `connect()` is no longer silently dropped on a
   loaded machine.** The uinput backend slept a flat 0.2s for udev to
   process its new device -- too short on a loaded VM, where the first
