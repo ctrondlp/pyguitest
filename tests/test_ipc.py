@@ -865,6 +865,25 @@ class TestCLIFallback(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertTrue(created[0].stdout.closed)
 
+    def test_sway_cli_ends_options_before_the_command(self):
+        # Regression: a negative coordinate -- what `move_window` builds for
+        # an output laid out left of or above the origin -- was parsed as
+        # swaymsg's own option. Measured on swaymsg 1.12: `swaymsg [con_id=7]
+        # floating enable, move absolute position -100 -50` answered
+        # `swaymsg: invalid option -- '1'` and a usage dump, since GNU getopt
+        # permutes and finds an option anywhere in the argv.
+        seen = []
+
+        def runner(argv):
+            seen.append(argv)
+            return "ok"
+
+        ipc.SwayCLI(runner=runner).run_command(
+            "[con_id=7] floating enable, move absolute position -100 -50"
+        )
+        self.assertEqual(seen[0][:2], ["swaymsg", "--"])
+        self.assertIn("-100", seen[0])
+
     def test_hyprland_cli_parses_json_output(self):
         transport = ipc.HyprlandCLI(
             runner=lambda argv: json.dumps([{"address": "0x1"}])

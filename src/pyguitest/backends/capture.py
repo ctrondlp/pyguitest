@@ -294,15 +294,15 @@ session's desktop answer another's crop."""
 def envelope_hint(source):
     """Lend `logical_envelope` a source it cannot reach on its own.
 
-    `source` is a callable answering `(width, height)` or None, not a
-    value, and that is the point: it is invoked only if the probe below
-    comes up empty *and* a region is actually being cropped, so the
-    desktop that already worked pays nothing for it and a whole-screen
-    capture pays nothing at all.
+    `source` is a callable answering the logical desktop rectangle --
+    `(x, y, width, height)`, the same shape `desktop_region()` reports --
+    or None, not a value, and that is the point: it is invoked only if a
+    region is actually being cropped, so a whole-screen capture pays
+    nothing for it at all.
 
     It exists because the two halves of the question live in different
     places. A capture backend knows pixels -- a screenshot tool answers a
-    file, and so does the Screenshot portal -- while the logical size of
+    file, and so does the Screenshot portal -- while the logical layout of
     the desktop is something a SCREEN_INFO backend knows and a capture
     one has no route to. Only a composite holds both, so
     `CompositeBackend._grab` lends its own answer around the member doing
@@ -323,45 +323,53 @@ def envelope_hint(source):
 
 
 def logical_envelope():
-    """The logical size of the whole desktop, or None when nothing can say.
+    """The logical desktop rectangle, or None when nothing can say.
 
+    `(x, y, width, height)` -- origin included, because a layout's corner
+    is the smallest origin rather than an assumed (0, 0) (see
+    `base.layout_region`), and image pixel (0, 0) is that corner.
     Best-effort by design, and `None` is an ordinary answer.
 
-    Mutter's own DisplayConfig is asked first, because it is the one
-    source that is multi-output aware: it reports every logical monitor's
-    origin as well as its size, so `layout_size` can add them up into a
-    real bounding box. It is core Mutter and needs no extension, no
-    portal and no consent -- and it simply is not there on KDE, wlroots,
-    X11-without-GNOME or a machine without PyGObject.
-    `displayconfig.layout_size` already collapses every way of not
-    knowing into None, so there is nothing to catch here.
+    Whatever a caller lent through `envelope_hint` is asked first -- on a
+    composite, its own SCREEN_INFO member's `desktop_region()`. The lender
+    is the session's own authority, and it outranks the Mutter probe below
+    deliberately: inside a nested compositor on a GNOME host (a headless
+    sway rig, a nested kwin_wayland) the session bus still answers for the
+    *host's* Mutter, so probing it first converted a nested session's crop
+    against the host desktop's layout while the right answer sat in the
+    lent source -- and every non-GNOME session with PyGObject installed
+    paid that doomed D-Bus probe on each region crop besides.
 
-    Where it says nothing, whatever a caller lent through
-    `envelope_hint` answers -- on a composite, its own SCREEN_INFO
-    member. That is how this reaches a scaled KDE or wlroots session at
-    all; asked alone, a capture backend has no second source and the
-    conversion would be a GNOME-only feature.
+    Mutter's own DisplayConfig is the fallback for a capture backend asked
+    with nothing lent -- a bare `portalcapture`, say. It is core Mutter
+    and needs no extension, no portal and no consent -- and it simply is
+    not there on KDE, wlroots, X11-without-GNOME or a machine without
+    PyGObject. `displayconfig.layout_size` already collapses every way of
+    not knowing into None, so there is nothing to catch around it; Mutter
+    normalises its layout to (0, 0), so its size is the whole rectangle.
 
     Asked per region capture rather than cached, for the reason a monitor
     can be plugged in halfway through a run: the answer is a fact about
     the moment, and the call costs one bus round trip against a crop that
     spawns ImageMagick.
     """
+    source = getattr(_LENT, "source", None)
+    if source is not None:
+        # Best-effort for the same reason the probe below is: the envelope
+        # improves a crop that already worked without one, so a lender whose
+        # own lookup fails -- kscreen not running, a compositor that dropped
+        # the connection -- must leave the capture doing what it did before,
+        # not turn a working screenshot into an error.
+        try:
+            lent = source()
+        except Exception:  # noqa: BLE001 -- see above
+            lent = None
+        if lent is not None:
+            return lent
     measured = _displayconfig.layout_size()
     if measured is not None:
-        return measured
-    source = getattr(_LENT, "source", None)
-    if source is None:
-        return None
-    # Best-effort for the same reason the probe above is: the envelope
-    # improves a crop that already worked without one, so a lender whose
-    # own lookup fails -- kscreen not running, a compositor that dropped
-    # the connection -- must leave the capture doing what it did before,
-    # not turn a working screenshot into an error.
-    try:
-        return source()
-    except Exception:  # noqa: BLE001 -- see above
-        return None
+        return (0, 0, *measured)
+    return None
 
 
 def capture_scale(size, envelope):
@@ -521,14 +529,18 @@ def fit_to_capture(image, region, source):
     belong to, so the fit passed and the crop answered with the wrong
     rectangle under a success.
 
-    So the scale is derived rather than assumed -- the logical desktop
-    Mutter reports against the image's own IHDR -- and the region is
-    converted before it is cropped. The fit then runs twice, which is
-    deliberate: once in logical units against the logical desktop, because
-    the covering in `check_region` can put a region one *logical* pixel
-    past an edge and one logical pixel is `scale` device pixels, more than
-    the one pixel a fit allows; and once in device units against the image,
-    which catches the rounding in the conversion.
+    So the scale is derived rather than assumed -- the logical desktop the
+    session's own authority reports against the image's own IHDR -- and
+    the region is converted before it is cropped. The envelope arrives as
+    a rectangle, origin included, and the region is re-based onto that
+    origin first: image pixel (0, 0) is the layout's corner, which an
+    output left of or above the primary puts somewhere other than (0, 0).
+    The fit then runs twice, which is deliberate: once in logical units
+    against the logical desktop, because the covering in `check_region`
+    can put a region one *logical* pixel past an edge and one logical
+    pixel is `scale` device pixels, more than the one pixel a fit allows;
+    and once in device units against the image, which catches the rounding
+    in the conversion.
 
     Where the two sizes cannot be reconciled at all this raises
     `CaptureRegionUnsupported` rather than cropping something -- see
@@ -543,6 +555,18 @@ def fit_to_capture(image, region, source):
         return region
     envelope = logical_envelope()
     if envelope is not None:
+        origin_x, origin_y, *extent = envelope
+        envelope = tuple(extent)
+        if origin_x or origin_y:
+            # Image pixel (0, 0) is the layout's corner, which is the
+            # smallest origin rather than (0, 0) -- an output left of or
+            # above the primary puts it negative (see base.layout_region).
+            # A region arrives in absolute screen coordinates, so it is
+            # re-based onto that corner before any fit or scale: without
+            # this, a desktop whose layout starts at (-1000, 0) cropped a
+            # rectangle 1000 logical units right of the one asked for.
+            x, y, width, height = region
+            region = (x - origin_x, y - origin_y, width, height)
         scale = capture_scale(size, envelope)
         if scale is None:
             # CaptureRegionUnsupported, not the base class: this says

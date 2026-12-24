@@ -26,6 +26,7 @@ below instead of generated.
 """
 
 import contextlib
+import time
 import warnings
 
 from ..capabilities import Capability, CapabilitySet
@@ -75,7 +76,9 @@ _DISPATCH = {
     "press_key": Capability.KEY_EVENT,
     "release_key": Capability.KEY_EVENT,
     "type_text": Capability.TEXT_ENTRY,
-    "sync": Capability.INPUT_SYNC,
+    # sync is NOT here: routing it by capability alone could ping a member
+    # other than the one that injected the caller's input, confirming
+    # nothing -- it is written out by hand below, like capture.
     "wait_for_pointer_activation": Capability.INPUT_CAPTURE,
     "windows": Capability.WINDOW_LIST,
     "active_window": Capability.WINDOW_STATE,
@@ -174,8 +177,37 @@ class CompositeBackend(GUIBackend):
         # kdotool lists and KWinEventsBackend watches, both speaking the
         # same KWin UUIDs, and without this a watched window compared
         # unequal to the identical listed one.
+        #
+        # First composite wins. Window.__hash__ reads the scope live and
+        # promises it is "set once ... and never changes afterwards", so a
+        # second composite built over a member that already issued Windows
+        # (CompositeBackend and member() are both public) must not rebind
+        # it: doing so changed those Windows' hashes while they sat in
+        # callers' sets, and un-equated them from every Window the first
+        # composite's other members had issued -- is_window_open answering
+        # False about an open window. A member claimed by an earlier
+        # composite keeps that scope, which also keeps its old and new
+        # Windows comparable with each other.
+        #
+        # Fresh members join the established scope rather than this one,
+        # where exactly one exists: giving them `self` would split one
+        # composite across two scopes, and a Window from the fresh watcher
+        # compared unequal to the established lister's Window for the same
+        # UUID -- is_window_open answering False again, from the other
+        # side. Two members already claimed by *different* composites
+        # cannot be reconciled without rebinding one of them, which the
+        # rule above forbids; only there do fresh members fall back to
+        # `self`, and Windows will not compare across that composite's
+        # member boundary.
+        established = {
+            id(scope): scope
+            for member in self.members
+            if (scope := getattr(member, "_identity_scope", None)) is not None
+        }
+        shared = next(iter(established.values())) if len(established) == 1 else self
         for member in self.members:
-            member._identity_scope = self
+            if getattr(member, "_identity_scope", None) is None:
+                member._identity_scope = shared
         self._capture_failed: dict = {}
         """Members whose capture() has already failed, and why.
 
@@ -194,14 +226,20 @@ class CompositeBackend(GUIBackend):
 
     @property
     def capabilities(self):
-        """The union of every member's capabilities, less what no Window carries.
+        """The union of every member's capabilities, less what a union gets wrong.
 
         A union is right for a capability that names something a member can
         *do*: one member types, another captures, and the session can do both.
-        It is wrong for one that describes what a `Window` carries, because
-        only the member that *issues* windows decides that -- and a union
-        answers yes on the strength of a member whose windows the caller never
-        sees. See `_WINDOW_LISTER_BOUND`.
+        It is wrong for one that describes a *relationship* to another
+        capability's provider:
+
+        - what a `Window` carries is decided only by the member that issues
+          windows, and a union answers yes on the strength of a member whose
+          windows the caller never sees (`_WINDOW_LISTER_BOUND`);
+        - INPUT_SYNC is a claim about the input this session injected, and a
+          union answers yes on the strength of a member that did not inject
+          it -- see `sync` below, and `_sync_members` for when the claim is
+          honest.
         """
         merged = set()
         for member in self.members:
@@ -213,6 +251,8 @@ class CompositeBackend(GUIBackend):
                 for capability in self._WINDOW_LISTER_BOUND
                 if capability not in lister.capabilities
             }
+        if Capability.INPUT_SYNC in merged and not self._sync_members():
+            merged.discard(Capability.INPUT_SYNC)
         return CapabilitySet(merged)
 
     # -- send_keys() key-name tables ---------------------------------------
@@ -260,6 +300,74 @@ class CompositeBackend(GUIBackend):
         if provider is None:
             return super().resolve_char_key(char)
         return provider.resolve_char_key(char)
+
+    # The capabilities whose provider actually injects input through this
+    # composite -- the members whose events sync() is answerable for.
+    _INPUT_INJECTION = (
+        Capability.KEY_EVENT,
+        Capability.TEXT_ENTRY,
+        Capability.POINTER_MOVE,
+        Capability.POINTER_BUTTON,
+        Capability.POINTER_SCROLL,
+    )
+
+    def _sync_members(self):
+        """The members whose injected input sync() must confirm, or None.
+
+        One distinct entry per member that provides an input-injection
+        capability this composite serves. None -- "the claim cannot be made"
+        -- when any injecting member cannot sync itself: a round trip
+        through a *different* member proves nothing about that member's
+        events, so the composite must not advertise INPUT_SYNC on the
+        strength of it. The live shape: an EIS keyboard arriving without a
+        keymap makes eiinput withhold KEY_EVENT/TEXT_ENTRY while keeping
+        POINTER_* and INPUT_SYNC, so send_keys dispatched to uinput while
+        sync() pinged eiinput -- returning True before the keystrokes were
+        consumed, reopening the exact race sync() exists to close.
+
+        An empty list means nothing here injects at all, and there is
+        nothing for a sync to confirm; `capabilities` withholds INPUT_SYNC
+        for that too.
+        """
+        members = []
+        for capability in self._INPUT_INJECTION:
+            provider = self.provider(capability)
+            if provider is None:
+                continue
+            if Capability.INPUT_SYNC not in provider.capabilities:
+                return None
+            if not self._implements(provider, "sync"):
+                return None
+            if provider not in members:
+                members.append(provider)
+        return members
+
+    def sync(self, timeout=1.0):
+        """Block until every injecting member's events are consumed.
+
+        Written out by hand rather than capability-routed, like `capture`:
+        the member that can answer a ping is not necessarily the member
+        that injected the caller's input, and a confirmation from anyone
+        else is a True that proves nothing (see `_sync_members`). Each
+        injecting member is pinged in turn under one shared deadline, so
+        the call keeps `sync(timeout=...)`'s contract: True only once every
+        member whose events this composite routed has confirmed them, False
+        the moment the budget runs out or any member says no.
+        """
+        members = self._sync_members()
+        if not members:
+            raise CapabilityUnsupported(
+                Capability.INPUT_SYNC,
+                self.name,
+                "no member that injects input through this composite can "
+                "confirm its own events, so a sync would prove nothing",
+            )
+        deadline = time.monotonic() + timeout
+        for member in members:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not member.sync(timeout=remaining):
+                return False
+        return True
 
     def provider(self, capability):
         """The member that serves `capability`, or None."""
@@ -768,45 +876,67 @@ class CompositeBackend(GUIBackend):
             and self._implements(member, "capture")
         ]
 
+    @property
+    def desktop_region_spans_desktop(self):
+        """The SCREEN_INFO member's own answer; True with no member to ask.
+
+        See `GUIBackend.desktop_region_spans_desktop`. Asked of the same
+        member `desktop_region()` is routed to (`_DISPATCH` sends it to the
+        SCREEN_INFO provider), so this flag can never describe a different
+        region than the one the caller just read through this composite.
+        With no provider at all, `desktop_region()` is the inherited None
+        and nothing reads the flag; True keeps the default.
+        """
+        member = self.provider(Capability.SCREEN_INFO)
+        if member is None:
+            return True
+        return getattr(member, "desktop_region_spans_desktop", True)
+
     def _lent_envelope(self):
-        """The logical size of the desktop, for the member doing the crop.
+        """The logical desktop rectangle, for the member doing the crop.
 
         The half a capture backend cannot know. A region is measured in
         the logical units `geometry()` and `screens()` answer in, and a
         screenshot is pixels; on a scaled session those are different
-        units, and converting between them needs a logical desktop size
-        that no screenshot tool and no portal will ever report. Mutter's
-        DisplayConfig is the one source a capture backend can ask by
-        itself, which is why the conversion reached GNOME and nowhere
+        units, and converting between them needs a logical desktop
+        rectangle that no screenshot tool and no portal will ever report.
+        Mutter's DisplayConfig is the one source a capture backend can ask
+        by itself, which is why the conversion reached GNOME and nowhere
         else -- a KDE session at 150% cropped the wrong rectangle, with a
         zero exit and a plausible-looking image.
 
         This composite holds the other half already: its SCREEN_INFO
-        member reports logical sizes on every backend that provides them.
-        So it answers from `screens()` where exactly **one** output is
-        reported, and None otherwise.
-
-        One output and no more, deliberately. `Screen` carries a size and
-        no origin, so two of them cannot be added into a bounding box:
-        the same pair of sizes describes outputs side by side, stacked,
-        and mirrored, and each gives a different envelope. Inventing one
-        would put a wrong rectangle back where a right-or-nothing answer
-        belongs, so a multi-output session with no Mutter keeps the old
-        behavior -- the honest gap, and the thing `desktop_region()`
-        would close if a Linux backend grew one (today only win32 and
-        macos override it, and its origin would need handling too).
+        member. `desktop_region()` is the preferred answer -- `(x, y,
+        width, height)`, origin included -- because it is multi-output
+        aware: every backend that reports screens at all now implements it
+        (kscreen, cosmic, sway, hyprland, niri, gnomeshell, win32, macos
+        -- see `GUIBackend.desktop_region`), which retired the reasoning
+        an earlier version of this method rested on. That version answered
+        only where `screens()` reported exactly **one** output, because a
+        `Screen` carries no origin and two of them cannot be merged into a
+        bounding box -- so a dual-monitor KDE session at 150% kept the
+        very wrong-rectangle crop this mechanism was built to prevent,
+        while the member's own `desktop_region()` sat unasked. The
+        single-`screens()` reading stays only as the fallback for a member
+        that predates `desktop_region` or declines it.
 
         Called at most once per region crop, and only where the probe in
         `capture.logical_envelope` came up empty -- it is handed over as
         a callable for exactly that reason.
         """
         member = self.provider(Capability.SCREEN_INFO)
-        if member is None or not self._implements(member, "screens"):
+        if member is None:
+            return None
+        if self._implements(member, "desktop_region"):
+            region = member.desktop_region()
+            if region is not None:
+                return region
+        if not self._implements(member, "screens"):
             return None
         screens = member.screens()
         if len(screens) != 1:
             return None
-        return (screens[0].width, screens[0].height)
+        return (0, 0, screens[0].width, screens[0].height)
 
     def _grab(self, path, region):
         """Capture through the first member that succeeds.

@@ -22,7 +22,7 @@ from collections import namedtuple
 from ..capabilities import Capability, CapabilitySet
 from ..errors import CapabilityUnsupported, PyGUITestError, WindowNotFound
 from ..ipc import DEFAULT_TIMEOUT
-from .base import GUIBackend, Screen, Window, layout_region
+from .base import GUIBackend, Screen, Window, layout_region, rect_contains
 
 __all__ = [
     "SwayBackend",
@@ -44,14 +44,20 @@ def _logical(size, scale):
 
     The conversion `base.Screen` needs from a compositor that reports a
     panel's pixel count while answering every coordinate in its own scaled
-    layout space -- Hyprland here, `kscreen` on KWin.
+    layout space -- Hyprland here, and `kscreen` on KWin, which imports
+    this rather than keeping the copy it used to: two bodies pledged
+    identical by hand are two bodies that drift, and a divergence here is
+    KDE and Hyprland reporting different logical sizes for the same panel.
+
+    Rounded rather than truncated, since a fractional scale rarely divides
+    exactly and `int()` on a value a hair under the integer loses a pixel
+    off the edge a caller is aiming at. KWin rounds in both orientations,
+    measured; the ceiling `kscreen-doctor -o` prints is the tool's own
+    display and not the space windows are laid out in.
 
     A scale of zero, None, or anything that is not a number is a
     compositor saying nothing rather than a 1:1 output, so the size is
-    passed through instead of being divided by a guess. `kscreen._logical`
-    is the same function, non-numeric case included: the two are read side
-    by side and a reader should not have to check which of them is the
-    forgiving one.
+    passed through instead of being divided by a guess.
     """
     try:
         factor = float(scale)
@@ -121,8 +127,8 @@ class _WindowBackend(GUIBackend):
         """
         self.require(Capability.WINDOW_AT_POINT)
         match = None
-        for window, (wx, wy, width, height) in self._windows_with_geometry():
-            if wx <= x < wx + width and wy <= y < wy + height:
+        for window, geometry in self._windows_with_geometry():
+            if rect_contains(geometry, x, y):
                 match = window
         return match
 
@@ -204,9 +210,21 @@ class SwayBackend(_WindowBackend):
         window_at's default calls geometry() once per window, and each of
         those re-fetches and re-walks the entire tree -- n round trips and
         O(n^2) parsing for one hit-test.
+
+        Visible views only, which `windows()` deliberately is not: `_views`
+        yields every view in the tree, and a window on an *inactive*
+        workspace of the same output -- or parked in the scratchpad --
+        keeps a rect in the same output coordinates as the visible one
+        under the pointer. window_at takes the last match, so for a point
+        inside both it could answer a window a click there cannot hit,
+        breaking the documented "what will a click here actually hit"
+        contract. The same line HyprlandBackend's `_viewable` draws, read
+        off the same per-view `visible` field `is_window_viewable` trusts.
         """
         result = []
         for node in self._views(self.transport.get_tree()):
+            if not node.get("visible", True):
+                continue
             rect = node["rect"]
             geometry = (rect["x"], rect["y"], rect["width"], rect["height"])
             result.append((self._window(node), geometry))
@@ -313,11 +331,25 @@ class SwayBackend(_WindowBackend):
         hidden holding area. Restoring raises the window on the current
         workspace, which is close to but not identical to un-minimizing in
         place.
+
+        Restore checks the window's state first, because sway's own
+        `scratchpad show` is a *toggle* for a criteria-matched scratchpad
+        window: shown-and-focused, it is hidden back into the scratchpad.
+        `Session` presents restore as a plain state request, so a suite
+        calling it defensively to ensure visibility got the exact opposite
+        -- the second restore vanished the window under a success reply and
+        the clicks that followed landed on whatever was underneath. A
+        window that is already visible is therefore left alone, which also
+        covers one that was never minimized: sway refuses `scratchpad show`
+        for those ("not in the scratchpad"), and a state request that is
+        already satisfied is not an error.
         """
         self.require(Capability.WINDOW_MINIMIZE)
-        return self._command(
-            window, "move scratchpad" if minimized else "scratchpad show"
-        )
+        if minimized:
+            return self._command(window, "move scratchpad")
+        if self.is_window_viewable(window):
+            return None
+        return self._command(window, "scratchpad show")
 
     def close_window(self, window):
         """Ask sway to close a window, via `kill`.
@@ -490,71 +522,26 @@ class SwayBackend(_WindowBackend):
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` appears.
 
-        Checks existing windows first, so one already open is not missed --
-        the race the polled version had. `timeout` is a bound in seconds on
-        the total wait; None (the default) blocks indefinitely. Previously
-        accepted and silently ignored -- an editor that never launched hung
-        the caller forever with no way out.
-
-        The *last* match among the existing windows, not the first, because
-        `Session.find_window` is `find_windows(...)[-1]` over this same
-        `windows()` list -- so taking the last is what makes a title several
-        windows share mean the same window through both calls. See
-        `win32.Win32Backend.wait_for_window`, where the convention is
-        written out in full.
-
-        Subscribes *before* it reads `windows()`, which is the half the
-        "checks existing windows first" above left open: the scan and the
-        subscription are two answers about two instants, and asked in the
-        other order there was a gap between them that a window could open
-        in -- too late for the list, too early for the stream -- and the
-        call then waited out its whole timeout for an event that had
-        already been and gone. The eager pair
-        (`_subscribe_window_events`/`_window_event_stream`) is used rather
-        than the public `window_events`, which subscribes only once it is
-        iterated: the ordering this method needs is exactly the one that
-        method must not impose on everybody. `contextlib.closing` drops the
-        subscription on the early return, where a bare loop over the
-        generator would leave it to garbage collection.
-
-        **A queued match is checked against the window list before it is
-        returned.** The subscription's backlog can name a window that has
-        already closed: a window that opens and closes between the
-        subscribe and the scan is in neither answer, and its `new` is then
-        the first event read -- measured on live sway 1.12, where this
-        returned a `Window` whose very next `geometry()` raised
-        `WindowNotFound`. A handle that sway no longer lists is not an
-        answer to "wait until this window appears", so the wait goes on
-        within its original deadline instead. One extra `get_tree`, and
-        only for an event that actually matched the title: the same shape
-        `NiriBackend._live_handle` gives its own liveness check, and the
-        question `cosmic.window_events` answers from its local `closed`
-        flag. `window_events` is deliberately left alone -- there is no
-        local state there to consult, so the check would cost a round trip
-        per event, and the `close` that follows tells a subscriber the
-        truth anyway.
+        `GUIBackend._wait_for_window_via_events` is the whole algorithm --
+        subscribe before scanning, last existing match first, a stale
+        backlog event rechecked against the live list -- shared with the
+        GNOME, KWin and COSMIC event backends, because the hand copies of
+        it drifted fix by fix (the sway 1.12 stale-backlog measurement and
+        the deadline-capped recheck both landed here at different times
+        than on the siblings). What stays sway's own is in the hooks:
+        `_subscribe_window_events` on why the subscription really is on
+        the wire when it returns, and `_still_open` on the capped
+        `get_tree` recheck. `timeout`, in seconds, bounds the total wait;
+        None (the default) blocks indefinitely -- previously accepted and
+        silently ignored, so an editor that never launched hung the caller
+        forever with no way out.
         """
-        self.require(Capability.WINDOW_EVENTS)
-        pattern = re.compile(title)
-        # The caller's own budget, so the liveness check below cannot
-        # outlast it: that check is another round trip, with a timeout of
-        # its own.
-        deadline = None if timeout is None else time.monotonic() + timeout
+        return self._wait_for_window_via_events(title, timeout)
+
+    def _opened_window_events(self, timeout=None):
+        """The eager subscription `_wait_for_window_via_events` scans under."""
         subscriber, payloads = self._subscribe_window_events(timeout)
-        with contextlib.closing(
-            self._window_event_stream(subscriber, payloads)
-        ) as events:
-            existing = [w for w in self.windows() if pattern.search(w.title)]
-            if existing:
-                return existing[-1]
-            for event in events:
-                if (
-                    event.change in ("new", "title")
-                    and pattern.search(event.window.title)
-                    and self._still_open(event.window, deadline)
-                ):
-                    return event.window
-        return None
+        return self._window_event_stream(subscriber, payloads)
 
     def _still_open(self, window, deadline=None):
         """Whether sway still lists `window`, asked by handle.
@@ -1031,7 +1018,7 @@ class HyprlandBackend(_WindowBackend):
         hair under the integer loses a pixel off the edge a caller is
         aiming at. (Hyprland is also reported to adjust a fractional scale
         until the logical size comes out integral, which would make the
-        rounding moot here; it is not relied on. `kscreen._logical` is the
+        rounding moot here; it is not relied on. `kscreen` imports this
         same function, measured on KWin, and `cosmic` deliberately floors
         instead -- see its `_Output.logical_width`.)
 
@@ -1201,6 +1188,27 @@ class NiriBackend(_WindowBackend):
         """
         return sorted(records, key=lambda record: bool(record.get("is_focused")))
 
+    def _records(self):
+        """The window records niri reports, or a typed refusal.
+
+        `NiriCLI._json` runs `json.loads(output or "null")`, so a
+        `niri msg --json windows` that exits 0 with empty stdout answers
+        None -- "nothing is known", which is not the same answer as the
+        empty list's "no window is open". `_live_handle` and the workspace
+        reads already keep that split; the listing paths did not, and
+        iterating or sorting the None raised a bare TypeError out of
+        `Session.windows()`/`find_window()` where every other transport
+        failure in this module arrives typed.
+        """
+        records = self.transport.windows()
+        if records is None:
+            raise PyGUITestError(
+                "niri answered a window listing with nothing at all (an "
+                "empty IPC reply), so the window list is unknown rather "
+                "than empty"
+            )
+        return records
+
     def _ordered_records(self):
         """The window records niri reports, the focused one last.
 
@@ -1213,7 +1221,7 @@ class NiriBackend(_WindowBackend):
         same reason: a match taken from it has to be the one
         `Session.find_window` would name.
         """
-        return self._focus_last(self.transport.windows())
+        return self._focus_last(self._records())
 
     def _output_origins(self):
         """Workspace id -> the (x, y) origin of the output holding it.
@@ -1264,7 +1272,7 @@ class NiriBackend(_WindowBackend):
         self.require(Capability.WINDOW_GEOMETRY)
         handle = self._handle(window)
         origins = self._output_origins()
-        for record in self.transport.windows():
+        for record in self._records():
             if record["id"] == handle:
                 rect = self._rect(
                     record, origins.get(record.get("workspace_id"), (0, 0))
@@ -1340,7 +1348,7 @@ class NiriBackend(_WindowBackend):
         """
         self.require(Capability.WINDOW_STATE)
         handle = self._handle(window)
-        records = self.transport.windows()
+        records = self._records()
         for record in records:
             if record["id"] != handle:
                 continue
@@ -1391,7 +1399,7 @@ class NiriBackend(_WindowBackend):
     def active_window(self):
         """The focused window, or None."""
         self.require(Capability.WINDOW_STATE)
-        for record in self.transport.windows():
+        for record in self._records():
             if record.get("is_focused"):
                 return self._window(record)
         return None
@@ -1776,17 +1784,59 @@ class KdotoolBackend(_WindowBackend):
         return [line.strip() for line in output.splitlines() if line.strip()]
 
     def windows(self):
-        """Every open window."""
+        """Every open window.
+
+        Three subprocess spawns for the whole listing, not 1 + 2N: each
+        kdotool invocation is a fork/exec plus KWin's D-Bus scripting round
+        trip (~50-200ms), so reading every window's title and class with
+        its own call made a 10-toplevel listing cost ~21 spawns and 1-4
+        seconds -- paid by every find_window() poll (whose 0.5s interval
+        the listing alone overran) and by the recorder's per-new-window
+        checks. kdotool chains commands the way xdotool does, so one
+        invocation reads one field for every handle; see `_chained` for
+        the alignment check that keeps the batch honest and the per-window
+        fallback when it cannot be.
+        """
         self.require(Capability.WINDOW_LIST)
+        handles = self._lines(["kdotool", "search", "."])
+        if not handles:
+            return []
+        titles = self._chained(handles, "getwindowname")
+        app_ids = self._chained(handles, "getwindowclassname")
+        if titles is None:
+            titles = [self._name_of(handle) for handle in handles]
+        if app_ids is None:
+            app_ids = [self._app_id_of(handle) for handle in handles]
         return [
-            Window(
-                handle=handle,
-                backend=self,
-                title=self._name_of(handle),
-                app_id=self._app_id_of(handle),
-            )
-            for handle in self._lines(["kdotool", "search", "."])
+            Window(handle=handle, backend=self, title=title, app_id=app_id)
+            for handle, title, app_id in zip(handles, titles, app_ids, strict=True)
         ]
+
+    def _chained(self, handles, command):
+        """One field for every handle in a single invocation, or None.
+
+        `kdotool <command> <id> <command> <id> ...` -- the xdotool-style
+        chaining kdotool implements -- prints one line per command, in
+        order. The answer is trusted only when the line count matches the
+        handle count exactly: `splitlines()` unfiltered, so an empty title
+        keeps its (empty) line and its place. Anything else -- a title
+        carrying its own newline, a kdotool that answers differently, any
+        error at all -- is None, and the caller falls back to the
+        per-window reads this batch replaces, trading the speed back for
+        the old, known-correct shape rather than risking the fields of two
+        windows swapping.
+        """
+        argv = ["kdotool"]
+        for handle in handles:
+            argv += [command, handle]
+        try:
+            output = self._runner(argv) or ""
+        except Exception:  # noqa: BLE001 - best-effort; the fallback answers
+            return None
+        values = [line.strip() for line in output.splitlines()]
+        if len(values) != len(handles):
+            return None
+        return values
 
     def geometry(self, window):
         """Parse xdotool-style geometry output.

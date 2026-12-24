@@ -38,7 +38,15 @@ OUT = ROOT / "docs" / "api.md"
 # CompositeBackend picks a member for it by hand, because a capture that
 # fails must fall back to the next member rather than raise, so it never
 # went in the dispatch table.
-EXTRA_DISPATCH = {"capture": Capability.SCREEN_CAPTURE}
+# Methods the composite routes by hand rather than through _DISPATCH -- the
+# scan below reads that table, so a method that leaves it silently loses its
+# capability column in the index. `sync` left it in 0.39.0 (routing by
+# capability alone could ping a member other than the one that injected),
+# and its INPUT_SYNC cell went blank until this row put it back.
+EXTRA_DISPATCH = {
+    "capture": Capability.SCREEN_CAPTURE,
+    "sync": Capability.INPUT_SYNC,
+}
 
 # Helpers a Session method hands the work to, which the analysis below cannot
 # see through: it follows `self.<name>(...)` calls and backend attributes, and
@@ -1587,14 +1595,19 @@ def render_key_names(out: list[str]) -> None:
         "%": "Alt / Option.",
         "+": "Shift.",
         "#": (
-            "The `Meta_L` keysym on the Unix backends, which is **not** the "
-            "Super/Windows key -- use `{LSK}`/`{RSK}` for that. On Windows "
-            "it is the Windows key."
+            "The Super/Windows key (Command on macOS) on every backend. "
+            "For the literal `Meta_L`/`Meta_R` keysyms, use `{LMA}`/`{RMA}`."
         ),
         "&": (
-            "AltGr, for a third-level character. **Not available on macOS**: "
-            "`MacquartzBackend` has no `&` modifier, so `&` there is typed "
-            "as a literal ampersand rather than held."
+            "AltGr, for a third-level character, and the one prefix that "
+            "is not the same key everywhere. **Refused on macOS**: "
+            "`MacquartzBackend` has no `&` modifier, and rather than typing "
+            "a literal ampersand -- which is what it used to do, silently "
+            "turning a chord into text -- `send_keys` raises "
+            "`CapabilityUnsupported`. **Half a chord on Windows**: `&` is "
+            "`VK_RMENU`, the right Alt, while Windows forms AltGr from Ctrl "
+            "plus right Alt, so press the Ctrl alongside it or use "
+            "`type_text()` for the character itself."
         ),
     }
     for prefix, key in GUIBackend.MODIFIER_KEYS.items():

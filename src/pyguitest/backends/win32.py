@@ -114,7 +114,7 @@ from ..errors import (
     WindowNotFound,
 )
 from . import _winapi
-from .base import GUIBackend, Screen, Window, check_region, fit_region
+from .base import GUIBackend, Screen, Window, check_region, fit_region, rect_contains
 from .windows import WindowEvent
 
 __all__ = [
@@ -310,9 +310,9 @@ _MODIFIER_KEYS = {
 }
 """send_keys()'s modifier characters, as virtual keys.
 
-`#` is Meta, which is this package's own addition to the X11 lineage --
-`compat.py` records that the original omitted it -- and on Windows Meta is
-the Windows key. `&` (AltGr) is the one that does not fit: on Windows AltGr
+`#` is the Super prefix, which is this package's own addition to the X11
+lineage -- `compat.py` records that the original omitted it -- and on Windows
+that key is `VK_LWIN`. `&` (AltGr) is the one that does not fit: on Windows AltGr
 is a Ctrl-and-Alt combination the layout generates, not a key of its own, so
 a backend must either expand an `&(...)` group to both modifiers or refuse it
 with a typed error. Sending this key alone would silently do something else,
@@ -1055,7 +1055,11 @@ class Win32Backend(GUIBackend):
         right or below rather than to this one.
         """
         rect = self._rect(handle)
-        return rect.left <= x < rect.right and rect.top <= y < rect.bottom
+        return rect_contains(
+            (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+            x,
+            y,
+        )
 
     # -- screens (T2) ------------------------------------------------------
 

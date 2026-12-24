@@ -17,6 +17,7 @@ from unittest import mock
 
 from pyguitest import Capability, backends, connect, tools
 from pyguitest.backends import NullBackend, available, select
+from pyguitest.backends import input as input_module
 from pyguitest.backends.base import numeric_value
 from pyguitest.errors import (
     BackendUnavailable,
@@ -729,9 +730,7 @@ class TestInputFactoryRanking(unittest.TestCase):
             with mock.patch("pyguitest.backends.uinput.available", return_value=False):
                 # The ydotool construction probe asks the real binary; these
                 # tests rank pretend-installed tools on machines without it.
-                with mock.patch.object(
-                    backends.ToolInputBackend, "_require_modern_ydotool"
-                ):
+                with mock.patch.object(input_module, "_require_modern_ydotool"):
                     return backends._input_factory(environment)
 
     def test_a_keymap_safe_tool_wins_over_an_unsafe_one(self):
@@ -807,6 +806,42 @@ class TestInputFactoryRanking(unittest.TestCase):
         self.assertIs(backend, fake)
 
 
+class TestKScreenFactoryIsWaylandOnly(unittest.TestCase):
+    """`Compositor.KWIN` also names Plasma on X11, where kscreen must stand aside.
+
+    kscreen-doctor still answers there, in scale-divided logical units --
+    not the physical X-root space the session's windows, captures and
+    pointer live in. Composed, it outranked `x11` (priority 56 against 40)
+    as the SCREEN_INFO provider, so `desktop_region()` answered a logical
+    rectangle against physical captures: locate_image shrank every match
+    by the global scale and the follow-up click landed short.
+    """
+
+    def test_declines_a_plain_x11_plasma_session(self):
+        with mock.patch("pyguitest.backends.kscreen.available", return_value=True):
+            self.assertIsNone(
+                backends._kscreen_factory(
+                    _env(session_type=SessionType.X11, compositor=Compositor.KWIN)
+                )
+            )
+
+    def test_still_builds_on_kwin_wayland(self):
+        with mock.patch("pyguitest.backends.kscreen.available", return_value=True):
+            built = backends._kscreen_factory(
+                _env(session_type=SessionType.WAYLAND, compositor=Compositor.KWIN)
+            )
+        self.assertIsNotNone(built)
+
+    def test_still_builds_on_kwin_xwayland(self):
+        # XWAYLAND is a real Wayland session (a compositor plus an X
+        # socket), where KScreen's logical layout is the right space.
+        with mock.patch("pyguitest.backends.kscreen.available", return_value=True):
+            built = backends._kscreen_factory(
+                _env(session_type=SessionType.XWAYLAND, compositor=Compositor.KWIN)
+            )
+        self.assertIsNotNone(built)
+
+
 class TestPointerFactory(unittest.TestCase):
     """The pointer factory fills exactly the gap a typing-only winner leaves.
 
@@ -826,9 +861,7 @@ class TestPointerFactory(unittest.TestCase):
             with mock.patch(
                 "pyguitest.backends.uinput.available", return_value=uinput_available
             ):
-                with mock.patch.object(
-                    backends.ToolInputBackend, "_require_modern_ydotool"
-                ):
+                with mock.patch.object(input_module, "_require_modern_ydotool"):
                     return backends._pointer_factory(environment)
 
     def test_cosmic_with_wtype_gets_ydotool_for_the_pointer(self):
@@ -1037,6 +1070,13 @@ class TestScreenSize(unittest.TestCase):
         self.addCleanup(env.stop)
         for var in ("NIRI_SOCKET", "SWAYSOCK", "I3SOCK", "HYPRLAND_INSTANCE_SIGNATURE"):
             os.environ.pop(var, None)
+        # And the protocol itself: `_wayland_size` binds wl_output over the
+        # session's real socket -- on this GNOME box it answers the live
+        # layout (measured: 1920x955) in place of the fallback these tests
+        # are about. Its own test below puts it back.
+        wayland = mock.patch.object(backends, "_wayland_size", return_value=None)
+        wayland.start()
+        self.addCleanup(wayland.stop)
 
     def test_it_falls_back_rather_than_raising_when_nothing_answers(self):
         with mock.patch("shutil.which", return_value=None):
@@ -1301,26 +1341,93 @@ class TestScreenSize(unittest.TestCase):
                 )
         self.assertEqual(size, backends._FALLBACK_SCREEN_SIZE)
 
-    def test_kscreen_doctor_output_is_parsed(self):
-        # Colour escapes are part of real kscreen-doctor output whether or
-        # not stdout is a terminal, and a disabled output's invalid
-        # geometry must not corrupt the box.
-        listing = (
-            "Output: 1 DP-1\n"
-            "\t\x1b[33mGeometry: \x1b[0m0,0 1920x1080\n"
-            "Output: 2 HDMI-1\n"
-            "\t\x1b[33mGeometry: \x1b[0m1920,0 1280x1024\n"
-            "Output: 3 DP-2\n"
-            "\t\x1b[33mGeometry: \x1b[0m0,0 0x0\n"
+    def test_kscreen_layout_comes_from_the_json_reader(self):
+        # `_kscreen_size` delegates to KScreenBackend's `--json` reader --
+        # pos, size, scale, the arithmetic `screens()`/`desktop_region()`
+        # already rest on -- rather than regex-scraping the colour-coded
+        # human listing, which a wording change broke silently (finditer
+        # matched nothing and the 1920x1080 constant came back with zero
+        # diagnostics, masked by the JSON reader still answering screens()
+        # on the same box). A disabled output contributes nothing; the
+        # scaled one is divided into logical units.
+        report = json.dumps(
+            {
+                "outputs": [
+                    {
+                        "enabled": True,
+                        "size": {"width": 1920, "height": 1080},
+                        "scale": 1.0,
+                        "pos": {"x": 0, "y": 0},
+                    },
+                    {
+                        "enabled": True,
+                        "size": {"width": 2560, "height": 2048},
+                        "scale": 2.0,
+                        "pos": {"x": 1920, "y": 0},
+                    },
+                    {"enabled": False},
+                ]
+            }
         )
         with mock.patch("shutil.which", self._which("kscreen-doctor")):
             with mock.patch(
-                "subprocess.run", return_value=SimpleNamespace(stdout=listing)
+                "subprocess.run",
+                return_value=SimpleNamespace(stdout=report, returncode=0, stderr=""),
             ):
                 size = backends._screen_size(
                     _env(session_type=SessionType.WAYLAND, compositor=Compositor.KWIN)
                 )
         self.assertEqual(size, (3200, 1080))
+
+    def test_a_wlroots_compositor_with_no_cli_asks_the_protocol(self):
+        # river, Wayfire and labwc are classified WLROOTS and ship none of
+        # the three CLIs the probe chain knows, so the uinput device was
+        # declared for the 1920x1080 constant and every commanded pointer
+        # position landed at a scaled-off point. The layout is now read
+        # off the protocol itself -- wl_output/xdg_output over the
+        # session's own socket -- wherever the per-compositor source has
+        # nothing.
+        with mock.patch("shutil.which", return_value=None):
+            with mock.patch.object(
+                backends, "_wayland_size", return_value=(2560, 1440)
+            ):
+                size = backends._screen_size(
+                    _env(
+                        session_type=SessionType.WAYLAND,
+                        compositor=Compositor.WLROOTS,
+                    )
+                )
+        self.assertEqual(size, (2560, 1440))
+
+    def test_plain_x11_kde_never_asks_kscreen(self):
+        # kscreen-doctor still answers on X11 Plasma, in scale-divided
+        # logical units -- not the physical X-root space the session's
+        # windows and pointer live in. A uinput device declared for that
+        # smaller space mis-aims exactly like the niri case, so on a plain
+        # X11 session the X sources answer instead. The source itself is
+        # mocked to a conflicting, impossible-to-miss answer: hiding the
+        # CLI instead would let a regression consult KScreen, get None, and
+        # fall through to xrandr's right answer -- the prohibited lookup
+        # passing the test that exists to catch it.
+        with mock.patch("shutil.which", self._which("xrandr")):
+            with (
+                mock.patch(
+                    "subprocess.run",
+                    return_value=SimpleNamespace(
+                        stdout="Screen 0: current 1920 x 1080",
+                        returncode=0,
+                        stderr="",
+                    ),
+                ),
+                mock.patch.object(
+                    backends, "_kscreen_size", return_value=(960, 540)
+                ) as kscreen,
+            ):
+                size = backends._screen_size(
+                    _env(session_type=SessionType.X11, compositor=Compositor.KWIN)
+                )
+        self.assertEqual(size, (1920, 1080))
+        kscreen.assert_not_called()
 
     def test_a_compositor_native_answer_is_preferred_over_xrandr(self):
         # Under fractional scaling, GNOME sizes XWayland's X root to its own

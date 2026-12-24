@@ -51,6 +51,45 @@ def available():
     return _evdev() is not None
 
 
+_CONSUMER_DELAY = 0.2
+"""Seconds for the device's consumer to open it, after `_udev_settle`.
+
+The historical constant, and the second half of readiness that `udevadm
+settle` never promises: settled means udev has processed the new node
+(permissions, seat/uaccess tags), not that the compositor has noticed the
+device and opened it -- and events written before it has are silently
+dropped, an unreproducible first-action flake with no error anywhere.
+Nothing announces that open, so the fixed sleep stays even after a clean
+settle; where udevadm cannot run at all it also stands in, blind, for the
+udev half settle would have bounded."""
+
+
+def _udev_settle() -> bool:
+    """Wait until udev has processed the new device; False to use the fallback.
+
+    `udevadm settle` returns the moment udev's event queue is empty, which
+    is the condition the fixed sleep below approximates blind: on an idle
+    machine that is a few milliseconds (against the fallback's flat 0.2s
+    tax on every connect), and on a loaded VM it is however long udev
+    actually needs (against the fallback expiring early and the first
+    injected event vanishing). The bound is only the ceiling. False -- no
+    udevadm on PATH (a minimal container), a queue still busy at the
+    deadline, any other failure -- sends the caller to the fixed sleep
+    rather than proceeding unsettled.
+    """
+    import subprocess
+
+    try:
+        completed = subprocess.run(
+            ["udevadm", "settle", "--timeout=5"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
+
+
 # ASCII to evdev key name, with whether shift is required. This table is what
 # makes typing layout-dependent: it names US-layout positions, and the
 # compositor maps those positions through whatever layout is actually active.
@@ -326,11 +365,16 @@ class UinputBackend(GUIBackend):
             ) from exc
         except Exception as exc:
             raise BackendUnavailable(f"cannot create a uinput device: {exc}") from exc
-        # A freshly created uinput device is not immediately usable: udev has
-        # not finished processing it yet, and events written in that window
-        # are routinely dropped. This is the first thing a caller does, so
-        # it is the action most likely to silently vanish without the wait.
-        time.sleep(0.2)
+        # A freshly created uinput device is not immediately usable, and
+        # readiness has two halves. udev first: events written before it has
+        # processed the node are routinely dropped, and `udevadm settle`
+        # bounds that half deterministically where a fixed sleep guessed.
+        # Then the consumer: settle says nothing about the compositor having
+        # noticed and opened the device, so the fixed sleep stays even after
+        # a clean settle -- it is the only cover that half has ever had, and
+        # the first injected event is the one most likely to vanish into it.
+        _udev_settle()
+        time.sleep(_CONSUMER_DELAY)
         return device
 
     def _declares_key(self, code):

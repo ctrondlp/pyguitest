@@ -201,6 +201,7 @@ _PROPERTY_READERS = {
     uia.UIA_IsEnabledPropertyId: ("CurrentIsEnabled", True),
     uia.UIA_IsOffscreenPropertyId: ("CurrentIsOffscreen", False),
     uia.UIA_HelpTextPropertyId: ("CurrentHelpText", ""),
+    uia.UIA_ClassNamePropertyId: ("CurrentClassName", ""),
 }
 """Property id -> (the attribute a provider reads, what a refusal means).
 
@@ -1864,6 +1865,33 @@ class TestClickWithoutAPattern(UiaTestCase):
             element.click()
         self.assertEqual(session.clicked, [])
 
+    def test_a_failing_legacy_catch_all_degrades_to_the_pointer(self):
+        # The one exception to the loud-failure policy, and the live case that
+        # forced the split: LegacyIAccessible exists on nearly every element,
+        # and its DoDefaultAction fails on the ones with no real action --
+        # measured on Windows 10 19045, where a recorded click on a plain
+        # label replayed into COR_E_INVALIDOPERATION and the generated script
+        # died, though the human click it transcribed works on any element. A
+        # failing catch-all is the same answer as a missing one; Invoke and
+        # Toggle above keep raising, because theirs is a real refusal.
+        session = FakeSession()
+        node = self.node(name="Gamma")
+        node.add_pattern("legacy", FakePattern()).fail("DoDefaultAction")
+        element = self.element(node, session)
+        element.click()
+        self.assertEqual(session.clicked, [element])
+
+    def test_a_failing_legacy_catch_all_still_raises_under_via_action(self):
+        # via='action' forbids the pointer, so the failure must surface
+        # rather than be swallowed into a silent no-op.
+        node = self.node(name="Gamma")
+        node.add_pattern("legacy", FakePattern()).fail("DoDefaultAction")
+        session = mock.Mock(click_via="auto")
+        element = self.element(node, session=session)
+        with self.assertRaises(CapabilityUnsupported):
+            element.click(via="action")
+        session.click_element.assert_not_called()
+
     def test_a_combo_boxes_expand_refusal_is_not_fallen_through_either(self):
         # The reordered route is still a refusal: an element that *published*
         # something and had it fail is never handed to the pointer.
@@ -1878,6 +1906,228 @@ class TestClickWithoutAPattern(UiaTestCase):
         with self.assertRaises(CapabilityUnsupported):
             self.element(node, session).click()
         self.assertEqual(session.clicked, [])
+
+
+class TestAWithinSearchCoversTheProcessPopups(UiaTestCase):
+    """`within=` finds what Windows parks outside the window: open menus.
+
+    A Win32 context menu is its own `#32768` toplevel and a WPF/UWP popup a
+    toplevel Menu, both rooted at the desktop -- unlike AT-SPI, which parents
+    an application's menus inside its own tree. Measured on Windows 10 19045:
+    a generated script's `gui.menu_item("Do Thing", within=window)` --
+    transcribed from a real recorded click in that window's own context menu
+    -- raised ElementNotFound on replay, because the subtree walk can never
+    reach the popup.
+    """
+
+    def _window(self, pid=7001):
+        return self.add(
+            self.automation.root,
+            control_type=50032,
+            name="App",
+            CurrentProcessId=pid,
+        )
+
+    def _popup(self, pid=7001, class_name="#32768", control_type=50009):
+        return self.add(
+            self.automation.root,
+            control_type=control_type,
+            name="Context",
+            CurrentProcessId=pid,
+            CurrentClassName=class_name,
+        )
+
+    def test_a_menu_item_in_a_32768_popup_is_found_within_the_window(self):
+        window = self._window()
+        popup = self._popup()
+        self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(window)
+        )
+        self.assertEqual([e.name for e in found], ["Do Thing"])
+
+    def test_a_toplevel_menu_popup_counts_even_without_the_win32_class(self):
+        # The WPF/UWP shape: a toplevel whose control type is Menu, with an
+        # ordinary class name. The popup root itself is a candidate too.
+        window = self._window()
+        self._popup(class_name="PopupHost", control_type=50009)
+        found = self.backend.find_elements(
+            role="menu", name="Context", within=self.element(window)
+        )
+        self.assertEqual([e.name for e in found], ["Context"])
+
+    def test_another_processes_popup_stays_out_of_the_answer(self):
+        window = self._window(pid=7001)
+        popup = self._popup(pid=9999)
+        self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=9999)
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(window)
+        )
+        self.assertEqual(found, [])
+
+    def test_an_in_window_match_still_wins_over_the_popup(self):
+        window = self._window()
+        inside = self.add(
+            window, control_type=50011, name="Do Thing", CurrentProcessId=7001
+        )
+        popup = self._popup()
+        self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(window)
+        )
+        self.assertEqual(len(found), 2)
+        self.assertIs(found[0].node, inside)
+
+    def test_a_non_window_scope_stays_its_own_subtree(self):
+        # "Within this entry" means the entry's subtree and nothing more: a
+        # floating menu is no part of a text field, and matching one there
+        # would answer a search with an element the caller scoped away.
+        window = self._window()
+        entry = self.add(window, control_type=50004, name="Name", CurrentProcessId=7001)
+        popup = self._popup()
+        self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(entry)
+        )
+        self.assertEqual(found, [])
+
+    def test_a_menu_scope_sees_its_sibling_submenu_popups(self):
+        # A submenu is its own #32768 toplevel, exactly like its parent menu
+        # -- so walking an open menu has to see the submenu it spawned.
+        parent = self._popup()
+        submenu = self._popup()
+        self.add(submenu, control_type=50011, name="Nested", CurrentProcessId=7001)
+        found = self.backend.find_elements(
+            role="menu item", name="Nested", within=self.element(parent)
+        )
+        self.assertEqual([e.name for e in found], ["Nested"])
+
+    def test_a_menu_scope_does_not_answer_with_itself(self):
+        # A menu scope is itself a desktop-level popup, so the supplemental
+        # listing rediscovers it -- and the subtree search already covered
+        # it. Unexcluded, find(role="menu", name=scope.name, within=scope)
+        # answered with the scope, and a child lookup could return the very
+        # menu it was scoped to.
+        menu = self._popup()
+        self.add(menu, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        found = self.backend.find_elements(
+            role="menu", name="Context", within=self.element(menu)
+        )
+        self.assertEqual(found, [])
+
+    def test_an_ordinary_window_is_not_walked_as_a_popup_by_a_lying_provider(self):
+        # The desktop listing's conditions are hints exactly as a search's
+        # are (see test_a_provider_that_ignores_the_narrowing_is_still_
+        # checked): a provider may answer them with every toplevel it has,
+        # so eligibility -- the #32768 class or the Menu control type -- is
+        # re-asked per candidate. Trusted, window B's whole subtree was
+        # walked as if it were window A's open popup.
+        window = self._window()
+        other = self.add(
+            self.automation.root,
+            control_type=50032,
+            name="Other",
+            CurrentProcessId=7001,
+        )
+        self.add(other, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        root = self.automation.root
+        root.FindAll = lambda _scope, _condition: FakeArray(list(root.children))
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(window)
+        )
+        self.assertEqual(found, [])
+
+    def test_another_windows_popup_stays_out_even_in_the_same_process(self):
+        # Two windows of one process, each able to open a menu: a pid test
+        # alone would answer a within=A search with window B's open menu
+        # item. Ownership is the discriminator -- a popup is owned by the
+        # window that opened it.
+        anchors = {100: 100, 200: 200, 300: 200}
+        with mock.patch.object(uia, "_owner_anchor", anchors.get):
+            window_a = self.add(
+                self.automation.root,
+                control_type=50032,
+                name="A",
+                CurrentProcessId=7001,
+                CurrentNativeWindowHandle=100,
+            )
+            popup_of_b = self._popup()
+            popup_of_b.CurrentNativeWindowHandle = 300  # owned by window B
+            self.add(
+                popup_of_b, control_type=50011, name="Do Thing", CurrentProcessId=7001
+            )
+            found = self.backend.find_elements(
+                role="menu item", name="Do Thing", within=self.element(window_a)
+            )
+        self.assertEqual(found, [])
+
+    def test_an_unowned_popup_is_kept_as_unverifiable(self):
+        # WPF parents a menu's popup to a window only when it can connect
+        # to the foreground window, so a menu opened from a background
+        # window is a desktop toplevel with a real HWND and NO owner: it
+        # anchors to itself, which must read as "cannot tell", never as
+        # "another window's".
+        anchors = {100: 100, 300: 300}  # the popup's chain roots at itself
+        with mock.patch.object(uia, "_owner_anchor", anchors.get):
+            window = self.add(
+                self.automation.root,
+                control_type=50032,
+                name="App",
+                CurrentProcessId=7001,
+                CurrentNativeWindowHandle=100,
+            )
+            popup = self._popup()
+            popup.CurrentNativeWindowHandle = 300
+            self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+            found = self.backend.find_elements(
+                role="menu item", name="Do Thing", within=self.element(window)
+            )
+        self.assertEqual([e.name for e in found], ["Do Thing"])
+
+    def test_unreadable_ownership_keeps_the_popup(self):
+        # "Cannot tell" must not cost the common case its answer: a popup
+        # with no hwnd (or an unreadable owner chain) anchors to None and is
+        # kept, exactly as the whole search behaves where user32 cannot be
+        # asked at all.
+        anchors = {100: 100}
+        with mock.patch.object(uia, "_owner_anchor", anchors.get):
+            window = self.add(
+                self.automation.root,
+                control_type=50032,
+                name="App",
+                CurrentProcessId=7001,
+                CurrentNativeWindowHandle=100,
+            )
+            popup = self._popup()  # no CurrentNativeWindowHandle at all
+            self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+            found = self.backend.find_elements(
+                role="menu item", name="Do Thing", within=self.element(window)
+            )
+        self.assertEqual([e.name for e in found], ["Do Thing"])
+
+    def test_a_popup_that_dies_mid_walk_keeps_the_subtree_answer(self):
+        # Menus close between discovery and the walk -- supplemental means
+        # supplemental, so the within-subtree matches must stand whatever a
+        # popup does.
+        window = self._window()
+        inside = self.add(
+            window, control_type=50011, name="Do Thing", CurrentProcessId=7001
+        )
+        popup = self._popup()
+        popup.find_failure = ComFailure("0x80070005: the popup is gone")
+        found = self.backend.find_elements(
+            role="menu item", name="Do Thing", within=self.element(window)
+        )
+        self.assertEqual(len(found), 1)
+        self.assertIs(found[0].node, inside)
+
+    def test_a_desktop_wide_search_is_unchanged(self):
+        # With no `within` the popups are already under the desktop root, so
+        # the extra walk must not run and must not duplicate them.
+        popup = self._popup()
+        self.add(popup, control_type=50011, name="Do Thing", CurrentProcessId=7001)
+        found = self.backend.find_elements(role="menu item", name="Do Thing")
+        self.assertEqual([e.name for e in found], ["Do Thing"])
 
 
 class TestTreesThatLie(UiaTestCase):

@@ -74,6 +74,7 @@ def encode_rgb(width, height, rows, compresslevel=6):
 
     compressor = zlib.compressobj(compresslevel)
     stride = width * 3
+    filter_byte = bytes([_FILTER_NONE])
     parts = []
     written = 0
     for row in rows:
@@ -82,7 +83,13 @@ def encode_rgb(width, height, rows, compresslevel=6):
                 f"scanline {written} is {len(row)} bytes, expected {stride} "
                 f"({width} pixels of RGB)"
             )
-        parts.append(compressor.compress(bytes([_FILTER_NONE]) + bytes(row)))
+        # Two compress() calls, not one over a concatenation: zlib streams,
+        # so prepending the filter byte by building `filter + row` allocated
+        # and copied a fresh stride+1-byte buffer per scanline -- ~12MB of
+        # pure copy overhead on a 1080p capture, ~25MB on 4K, paid by every
+        # screenshot() and locate_image().
+        parts.append(compressor.compress(filter_byte))
+        parts.append(compressor.compress(row))
         written += 1
     if written != height:
         raise ValueError(f"got {written} scanlines, expected {height}")

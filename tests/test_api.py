@@ -1689,6 +1689,38 @@ class TestWaitForProcess(unittest.TestCase):
             gui.wait_for_process("no-such-process-xyz", timeout=0.05, interval=0.01)
         )
 
+    def test_a_plain_string_matches_itself_literally(self):
+        # The docstring promises find_window-style matching, so a plain
+        # string goes through _title_pattern's re.escape. Compiled raw,
+        # "notepad++" raised re.error('multiple repeat') instead of
+        # waiting, and "run (dev).sh" read `(dev)` as a capture group --
+        # matching a command line that does not exist and timing out on
+        # the one that does.
+        gui = session()
+        table = {41: "/usr/bin/notepad++ --profile", 42: "bash run (dev).sh now"}
+        with mock.patch("pyguitest._process_table", return_value=table):
+            self.assertEqual(
+                gui.wait_for_process("notepad++", timeout=0.05, interval=0.01), 41
+            )
+            self.assertEqual(
+                gui.wait_for_process("run (dev).sh", timeout=0.05, interval=0.01), 42
+            )
+            # `(dev)` must not match as a regex group would ("run dev.sh").
+            self.assertIsNone(
+                gui.wait_for_process("run dev.sh", timeout=0.05, interval=0.01)
+            )
+
+    def test_a_compiled_pattern_keeps_real_regex_power(self):
+        gui = session()
+        table = {7: "bash run-dev.sh now"}
+        with mock.patch("pyguitest._process_table", return_value=table):
+            self.assertEqual(
+                gui.wait_for_process(
+                    re.compile(r"run-\w+\.sh"), timeout=0.05, interval=0.01
+                ),
+                7,
+            )
+
 
 class TestWaitForIdle(unittest.TestCase):
     """Driven entirely against a mocked _process_cpu_seconds.
@@ -1722,6 +1754,27 @@ class TestWaitForIdle(unittest.TestCase):
             side_effect=lambda pid: (time.monotonic(), 0.01),
         ):
             self.assertFalse(session().wait_for_idle(1234, timeout=0.05, interval=0.01))
+
+    def test_the_timeout_is_not_overshot_by_a_sleeping_interval(self):
+        # The same defect `_poll_until`'s docstring records fixing: a full
+        # interval slept on the last pass overshot the documented bound by
+        # up to one interval -- timeout=0.05 against interval=1.0 returned
+        # after ~1s, a twentyfold overrun. No room for one full sampling
+        # window means False now; a truncated window is no use, since the
+        # delta divides by `interval` and would under-read a busy process
+        # as idle.
+        with mock.patch(
+            "pyguitest._process_cpu_seconds",
+            side_effect=lambda pid: (time.monotonic(), 0.01),
+        ):
+            # Built outside the timed window: session() runs real
+            # environment detection, which on a bare Wayland session can
+            # ask the bus with a multi-second timeout of its own -- time
+            # only the call under test.
+            gui = session()
+            started = time.monotonic()
+            self.assertFalse(gui.wait_for_idle(1234, timeout=0.05, interval=1.0))
+            self.assertLess(time.monotonic() - started, 0.5)
 
 
 class TestIdleIsHonestAboutWhatItCanMeasure(unittest.TestCase):

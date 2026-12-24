@@ -42,7 +42,7 @@ from typing import ClassVar, Literal
 from .. import png as _png
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, CapabilityUnsupported, WindowNotFound
-from .base import GUIBackend, Screen, Window, check_region, fit_region
+from .base import GUIBackend, Screen, Window, check_region, fit_region, rect_contains
 
 __all__ = ["X11Backend", "available"]
 
@@ -3565,13 +3565,13 @@ class X11Backend(GUIBackend):
             except Exception:  # noqa: BLE001,S112 - best-effort; the failure is handled here, not propagated
                 continue
             try:
-                wx, wy, width, height = self.geometry(window)
+                rect = self.geometry(window)
             except WindowNotFound:
                 # A window closing between the listing above and this
                 # per-window read is ordinary -- one gone window unrelated
                 # to the point asked about must not fail the whole hit
                 # test for every other window still open.
                 continue
-            if wx <= x < wx + width and wy <= y < wy + height:
+            if rect_contains(rect, x, y):
                 match = window
         return match

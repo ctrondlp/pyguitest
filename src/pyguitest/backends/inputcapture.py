@@ -35,6 +35,15 @@ from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, PermissionRequired, PyGUITestError
 from .base import GUIBackend
 
+# eiinput's probe, not a copy of it: the two backends must agree on which
+# sessions python-libei is usable on, and a fix to the probe (a tightened
+# except, a new is_available() signature when the python-libei floor moves)
+# applied to one hand copy and not the other would advertise INPUT_CAPTURE
+# and refuse injection -- or the reverse -- on the same box. See that
+# function's docstring for why both failure modes (python-libei absent,
+# PyGObject absent) collapse to the same None.
+from .eiinput import _portal
+
 __all__ = ["InputCaptureBackend", "available"]
 
 _POINTER = 2
@@ -44,25 +53,6 @@ Named rather than spelled 2 twice: it is both what this backend asks for
 and the one bit its single operation needs granted."""
 
 _DEFAULT_CAPABILITIES = _POINTER
-
-
-def _portal():
-    """Import libei.portal, or return None if it cannot negotiate here.
-
-    Mirrors eiinput.py's own `_portal()` exactly -- see that function's
-    docstring for why both failure modes (python-libei absent, PyGObject
-    absent) collapse to the same None.
-    """
-    try:
-        from libei import portal
-    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
-        return None
-    try:
-        if not portal.is_available():
-            return None
-    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
-        return None
-    return portal
 
 
 def available():

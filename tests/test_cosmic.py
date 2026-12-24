@@ -1380,5 +1380,143 @@ class TestEventQueueLifecycle(unittest.TestCase):
         self.assertEqual(conn._subscribers, 0)
 
 
+class TestWaylandLayoutSize(unittest.TestCase):
+    """`wayland_layout_size`: the compositor-agnostic layout probe.
+
+    The outputs-only handshake binds wl_output (core) and zxdg_output_v1
+    (stable) and nothing COSMIC-specific, so it answers on any Wayland
+    session -- the fallback that makes `_screen_size`'s per-CLI probe
+    list's next omission (river, Wayfire, labwc today) a non-event.
+
+    Object ids here follow the outputs-only allocation order: registry 2,
+    first sync callback 3, the bound wl_output 4, then -- where the
+    manager is advertised -- zxdg_output_manager_v1 5 and its
+    zxdg_output_v1 6, with the final sync callback one past the last.
+    """
+
+    def _probe(self, script):
+        from pyguitest.backends import cosmic
+
+        server, client = socket.socketpair()
+        client.settimeout(2.0)
+        server.sendall(script)
+        self.addCleanup(server.close)
+        with mock.patch.object(cosmic, "_open_wayland_socket", return_value=client):
+            return cosmic.wayland_layout_size()
+
+    def test_mode_over_integer_scale_without_xdg_output(self):
+        script = bytearray()
+        script += _msg(REGISTRY, 0, ("u", 1), ("s", "wl_output"), ("u", 4))
+        script += _done(3)
+        script += _msg(
+            4,
+            0,
+            ("i", 100),
+            ("i", 50),
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("s", "make"),
+            ("s", "model"),
+            ("i", 0),
+        )
+        script += _msg(4, 1, ("u", 1), ("i", 1920), ("i", 1080), ("i", 60000))
+        script += _msg(4, 3, ("i", 2))  # integer scale 2
+        script += _msg(4, 2)  # done
+        script += _done(5)
+        # Origin is logical (100, 50); the mode divides by the scale.
+        self.assertEqual(self._probe(bytes(script)), (1060, 590))
+
+    def test_xdg_outputs_logical_size_is_preferred(self):
+        # Exact at a fractional scale, where the integer division cannot be.
+        script = bytearray()
+        script += _msg(REGISTRY, 0, ("u", 1), ("s", "wl_output"), ("u", 4))
+        script += _msg(REGISTRY, 0, ("u", 2), ("s", "zxdg_output_manager_v1"), ("u", 3))
+        script += _done(3)
+        script += _msg(
+            4,
+            0,
+            ("i", 100),
+            ("i", 50),
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("s", "make"),
+            ("s", "model"),
+            ("i", 0),
+        )
+        script += _msg(4, 1, ("u", 1), ("i", 1920), ("i", 1080), ("i", 60000))
+        script += _msg(4, 3, ("i", 2))
+        script += _msg(4, 2)
+        script += _msg(6, 1, ("i", 1280), ("i", 720))  # xdg logical_size
+        script += _done(7)
+        self.assertEqual(self._probe(bytes(script)), (1380, 770))
+
+    def test_xdg_logical_position_is_the_origin_where_geometry_lies(self):
+        # Measured on headless sway: wl_output.geometry reports x/y (0, 0)
+        # for an output moved to (-1000, -50), and only
+        # xdg_output.logical_position carries the layout -- discarded, the
+        # probe read the moved output as sitting at the corner and the
+        # far edge came out an output short.
+        script = bytearray()
+        script += _msg(REGISTRY, 0, ("u", 1), ("s", "wl_output"), ("u", 4))
+        script += _msg(REGISTRY, 0, ("u", 2), ("s", "zxdg_output_manager_v1"), ("u", 3))
+        script += _done(3)
+        script += _msg(
+            4,
+            0,
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("s", "make"),
+            ("s", "model"),
+            ("i", 0),
+        )  # geometry claims the corner
+        script += _msg(4, 1, ("u", 1), ("i", 1280), ("i", 720), ("i", 60000))
+        script += _msg(4, 3, ("i", 1))
+        script += _msg(4, 2)
+        script += _msg(6, 0, ("i", -1000), ("i", -50))  # xdg logical_position
+        script += _msg(6, 1, ("i", 1280), ("i", 720))  # xdg logical_size
+        script += _done(7)
+        # (280, 670) is the far corner, not the 1280x720 box: the probe's
+        # documented contract is the span a (0, 0)-anchored injection
+        # surface must declare, and the slice below zero is out of such a
+        # device's reach regardless -- see `wayland_layout_size`.
+        self.assertEqual(self._probe(bytes(script)), (280, 670))
+
+    def test_a_compositor_without_cosmic_globals_still_answers(self):
+        # The point of outputs_only: the full handshake raises for a
+        # compositor without COSMIC's toplevel protocols, and this must not.
+        script = bytearray()
+        script += _msg(REGISTRY, 0, ("u", 1), ("s", "wl_output"), ("u", 4))
+        script += _msg(REGISTRY, 0, ("u", 2), ("s", "wl_seat"), ("u", 9))
+        script += _done(3)
+        script += _msg(
+            4,
+            0,
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("i", 0),
+            ("s", "make"),
+            ("s", "model"),
+            ("i", 0),
+        )
+        script += _msg(4, 1, ("u", 1), ("i", 800), ("i", 600), ("i", 60000))
+        script += _msg(4, 3, ("i", 1))
+        script += _msg(4, 2)
+        script += _done(5)
+        self.assertEqual(self._probe(bytes(script)), (800, 600))
+
+    def test_no_socket_is_none(self):
+        from pyguitest.backends import cosmic
+
+        with mock.patch.object(cosmic, "_open_wayland_socket", return_value=None):
+            self.assertIsNone(cosmic.wayland_layout_size())
+
+
 if __name__ == "__main__":
     unittest.main()

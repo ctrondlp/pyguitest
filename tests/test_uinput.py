@@ -154,7 +154,11 @@ class TestDeclaredAbsoluteRange(unittest.TestCase):
         from pyguitest.backends import uinput
 
         with mock.patch("os.path.exists", return_value=False):
-            with mock.patch("time.sleep"):
+            # _udev_settle too, so no host udevadm is spawned from a test.
+            with (
+                mock.patch("time.sleep"),
+                mock.patch.object(uinput, "_udev_settle", return_value=False),
+            ):
                 uinput.UinputBackend(screen_size=screen_size)
         return dict(captured[module.ecodes.EV_ABS]), module.ecodes
 
@@ -220,7 +224,11 @@ class TestDeclaredKeyCapabilities(unittest.TestCase):
         from pyguitest.backends import uinput
 
         with mock.patch("os.path.exists", return_value=False):
-            with mock.patch("time.sleep"):
+            # _udev_settle too, so no host udevadm is spawned from a test.
+            with (
+                mock.patch("time.sleep"),
+                mock.patch.object(uinput, "_udev_settle", return_value=False),
+            ):
                 uinput.UinputBackend(screen_size=(1920, 974))
 
         declared = captured[module.ecodes.EV_KEY]
@@ -620,6 +628,48 @@ class TestLifecycle(UinputTestCase):
     def test_close_releases_the_device(self):
         self.gui.close()
         self.assertTrue(self.device.closed)
+
+
+class TestDeviceReadiness(unittest.TestCase):
+    """Creation waits for both halves: udev settled, then the consumer.
+
+    `udevadm settle` only empties udev's queue; the compositor still has to
+    notice the new device and open it, and nothing announces when it has.
+    The fixed sleep is the only cover that second half has ever had, so a
+    clean settle must not skip it -- skipping it is how the session's first
+    injected event silently vanished on CodeRabbit's reading of 0.39.0's
+    settle change, and this pins the repair.
+    """
+
+    def _create(self, settle_result):
+        patcher = fake_evdev()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        module = sys.modules["evdev"]
+        module.ecodes.KEY_COMPOSE = 127
+        module.ecodes.REL_HWHEEL = 6
+        module.UInput = lambda *_a, **_kw: FakeDevice()
+        from pyguitest.backends import uinput
+
+        with mock.patch("os.path.exists", return_value=False):
+            with (
+                mock.patch("time.sleep") as slept,
+                mock.patch.object(
+                    uinput, "_udev_settle", return_value=settle_result
+                ) as settled,
+            ):
+                uinput.UinputBackend(screen_size=(1920, 1080))
+        return settled, slept, uinput
+
+    def test_a_clean_settle_still_waits_for_the_consumer(self):
+        settled, slept, uinput = self._create(settle_result=True)
+        settled.assert_called_once()
+        slept.assert_called_once_with(uinput._CONSUMER_DELAY)
+
+    def test_no_udevadm_still_waits_the_same_delay(self):
+        settled, slept, uinput = self._create(settle_result=False)
+        settled.assert_called_once()
+        slept.assert_called_once_with(uinput._CONSUMER_DELAY)
 
 
 class TestUnavailable(unittest.TestCase):

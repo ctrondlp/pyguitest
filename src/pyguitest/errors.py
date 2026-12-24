@@ -198,6 +198,23 @@ class ElementNotFound(PyGUITestError):
     """
 
 
+class ElementGone(PyGUITestError):
+    """The element's application stopped serving the accessibility bus.
+
+    Raised when a read or an action on an element this wrapper already
+    holds fails because the owning application has left the bus: it
+    crashed, exited, or the bus dropped it for not replying. Unlike
+    ElementNotFound the element was found -- the failure is that nobody
+    owns it any more -- and unlike BackendCallTimeout the call did
+    return, carrying the bus's own word for a dead peer (GDBus's
+    "Message recipient disconnected", libatspi's "The application no
+    longer exists"). Measured live against a Qt fixture dying mid-walk:
+    the raw GLib.GError previously escaped through `Element.role`
+    untyped, so a script could not tell a crashed application from a
+    bug in its own harness without parsing D-Bus error text.
+    """
+
+
 class WindowNotFound(PyGUITestError):
     """No window matched, or a handle refers to a window that has closed."""
 

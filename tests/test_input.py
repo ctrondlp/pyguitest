@@ -43,14 +43,19 @@ class TestCommandConstruction(unittest.TestCase):
             [
                 ["wdotool", "mousemove", "--", "100", "200"],
                 ["wdotool", "mousedown", "1"],
-                ["wdotool", "type", "--", "hello"],
+                # --delay 0 is explicit: with no flag, the tool applies its
+                # own 12ms-per-key default in place of the documented 0.
+                ["wdotool", "type", "--delay", "0", "--", "hello"],
             ],
         )
 
     def test_type_uses_a_double_dash_so_text_is_never_read_as_flags(self):
         gui = self._backend("wdotool")
         gui.type_text("--version")
-        self.assertEqual(self.runner.calls[0], ["wdotool", "type", "--", "--version"])
+        self.assertEqual(
+            self.runner.calls[0],
+            ["wdotool", "type", "--delay", "0", "--", "--version"],
+        )
 
     def test_ydotool_uses_evdev_button_codes_not_x11_numbers(self):
         gui = self._backend("ydotool")
@@ -143,6 +148,16 @@ class TestSendKeysMapping(unittest.TestCase):
         self.assertEqual(gui.resolve_char_key("A"), ("30", True))
         self.assertEqual(gui.resolve_char_key("1"), ("2", False))
         self.assertEqual(gui.resolve_char_key("!"), ("2", True))
+
+    def test_ydotool_sends_enter_for_both_newline_spellings(self):
+        # \n and \r both send Enter -- the contract base.py, x11 and uinput
+        # already state in their own tables. Without \r here, send_keys on
+        # CRLF text (quote_for_type passes \r through untouched) raised
+        # ValueError mid-string on this backend alone, leaving the text
+        # half-typed where every other backend typed Enter.
+        gui = self._backend("ydotool")
+        self.assertEqual(gui.resolve_char_key("\n"), ("28", False))
+        self.assertEqual(gui.resolve_char_key("\r"), ("28", False))
 
     def test_ydotool_uncertain_aliases_are_left_out(self):
         gui = self._backend("ydotool")
@@ -265,7 +280,13 @@ class TestWtypeModifierBatching(unittest.TestCase):
         gui.press_key("a")
         gui.release_key("a")
         gui.type_text("hello")
+        # No -d at zero: wtype REFUSES "-d 0" ("Invalid sleep time",
+        # measured live on COSMIC), and its own default is no inter-key
+        # sleep -- so for this one tool the bare spelling is the
+        # documented 0. A nonzero delay still gets the flag.
         self.assertEqual(self.runner.calls[-1], ["wtype", "--", "hello"])
+        gui.type_text("hello", delay=0.005)
+        self.assertEqual(self.runner.calls[-1], ["wtype", "-d", "5", "--", "hello"])
 
 
 class TestYdotoolConstructionGate(unittest.TestCase):

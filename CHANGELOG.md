@@ -5,6 +5,317 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.39.0] — 2026-12-22
+
+### Added
+
+- **`ElementGone`: a typed error for an application that left the
+  accessibility bus mid-read.** An element's `role`/`name`/property read,
+  or an action on it, could fail because the owning application crashed,
+  exited, or was dropped by the bus for not replying -- and the raw
+  `GLib.GError` ("Message recipient disconnected", libatspi's "The
+  application no longer exists") escaped through `Element.role` untyped,
+  so a harness could not tell a dead application from a bug of its own
+  without parsing D-Bus error text. Measured live against a Qt fixture
+  dying mid-walk under host load. Those reads and the AT-SPI action
+  routes now raise `ElementGone` (a `PyGUITestError`), carrying the
+  bus's own words in the message; every other failure keeps its type.
+
+### Changed
+
+- **`send_keys`'s `#` now holds the Super/Windows key on every backend.**
+  It mapped to the `Meta_L` keysym on the default tables, which a standard
+  XKB keymap binds to level 2 of the *Alt* key -- so `#(e)` through `x11`,
+  `eiinput` or `xdotool` pressed Alt+E (a menu accelerator) while every
+  backend with its own table (uinput and ydotool via KEY_LEFTMETA, wtype's
+  `logo`, win32's VK_LWIN, macquartz's Command) pressed the OS key: one
+  recorded Super chord, two different gestures depending on transport. The
+  sigil now resolves to `Super_L` on the default tables too, so it means
+  one chord everywhere; the literal Meta keysyms keep their explicit route
+  through `{LMA}`/`{RMA}`. Found tracing a pyguitest-recorder Super+E
+  recording that replayed as Alt+E on X11 alone.
+- **A composite declares `INPUT_SYNC` only when every member that injects
+  input can confirm its own events, and `sync()` pings exactly those
+  members.** Routed by capability alone, `sync()` could ping a member other
+  than the one that injected: an EIS keyboard arriving without a keymap
+  makes `eiinput` withhold KEY_EVENT/TEXT_ENTRY while keeping POINTER_* and
+  INPUT_SYNC, so `send_keys` dispatched to `uinput` while `sync()`
+  round-tripped eiinput's queue -- a True that said nothing about the
+  keystrokes, silently reopening the has-my-input-arrived race the call
+  exists to close. Where an injecting member cannot sync, the capability is
+  withheld the way WINDOW_PID already is, so `supports(INPUT_SYNC)` tells
+  the truth.
+
+### Fixed
+
+- **A negative coordinate survives the `swaymsg` fallback.** `SwayCLI`
+  passed a sway command as argv without ending its options first, and
+  swaymsg parses its own with GNU getopt, which permutes and so finds one
+  anywhere -- so `move absolute position -100 -50`, which `move_window`
+  builds for an output laid out left of or above the origin, came back as
+  `swaymsg: invalid option -- '1'` and a usage dump. The socket transport,
+  which sends the command as a string rather than an argv, was never
+  affected, so this only ever struck a session reaching sway through the
+  CLI. Measured against swaymsg 1.12.
+- **`send_keys("{TAB}}")` presses Tab and types a brace instead of raising
+  `unknown key name 'TAB}'`.** The `{}}` escape for a literal closing brace
+  was applied after *any* brace construct, not only an empty pair, so the
+  `}` following a named token was swallowed into the token -- a well-formed
+  string reported as the caller's mistake. The escape now fires only where
+  the grammar defines it, on `{}}` itself.
+- **One transiently refused window can no longer withdraw
+  `WINDOW_ACTIVATE` for the whole session, and a transient read error no
+  longer disables the activation check forever.** The two-miss grace before
+  the AT-SPI backend withdraws the capability was consumable by
+  `Session.focus_window`'s own retries -- the same window re-asked every
+  ~1.1s inside one call burned both strikes ~2.2s into a single
+  focus-stealing refusal, and the latch has no reset. Misses on one window
+  inside a retry burst now count as one attempt; the capability is
+  withdrawn only when an independent attempt (another window, or the same
+  one after the burst goes quiet) misses too, and a verified success clears
+  the record. Separately, a transient `PyGUITestError` from the post-grab
+  read-back -- demonstrably transient, since the pre-read a moment earlier
+  succeeded -- latched `_activation_verified` and turned every later
+  grabFocus into an unchecked silent no-op, the exact pre-0.37.0 defect the
+  verification exists to refuse; the claim is now left pending instead.
+- **`locate_image` clicks no longer land short on scaled Plasma X11.**
+  `Compositor.KWIN` also names Plasma on X11, where kscreen-doctor still
+  answers in scale-divided logical units -- not the physical space X11's
+  windows, captures and pointer live in. Composed there, the `kscreen`
+  member outranked `x11` for SCREEN_INFO, so 0.37.0's `desktop_region()`
+  shrank every match by the global scale. The factory now stands aside on a
+  plain X11 session, and `_screen_size` asks the X sources there too.
+- **A GTK menu item's extents refuse rather than composing wrong on
+  Wayland.** GTK renders a menu, popup menu or tool tip as its own surface
+  while hanging it, accessibility-wise, under the control that opened it
+  -- so the window-relative placement path anchored the overlay's
+  rectangle to the main frame while GTK answered it in the overlay's own
+  space. Composed, that was confidently wrong by the popup's whole offset:
+  measured on GNOME Wayland, a menu item placed above its own window's top
+  edge, and a click aimed by it landed on nothing. The two spaces cannot
+  be told apart geometrically (the wrong answer still intersects the
+  frame's box, like any half-scrolled child), so a node under a GTK
+  overlay now raises the same typed ELEMENT_GEOMETRY refusal COSMIC's
+  two-window listing already forces, naming the remedy (the accessible
+  action or the keyboard). Qt translates overlay coordinates into the
+  frame's own space -- measured correct on GNOME and KDE -- and composes
+  exactly as before, as does an application whose toolkit cannot be read.
+  The menubar OPENER composes too: GTK gives the slot that opens the popup
+  role `menu`, but its own rectangle is in the window's plane -- measured
+  live on GNOME, KDE and COSMIC, where the wayland capture check aims the
+  opener by its extents and the menu opens. A bare `menu` asked about
+  directly is therefore decided by its parent -- under a menu bar it is
+  the slot and composes; under anything else it is a context-menu surface
+  and refuses -- while a `popup menu` or `tool tip` node is the floating
+  surface itself and refuses wherever it hangs.
+- **A `within=` search on Windows reaches the window's open menus.** UIA
+  roots a Win32 context menu (its own `#32768` toplevel) and a WPF/UWP
+  popup (a toplevel Menu) at the desktop, not under the window that opened
+  them -- unlike AT-SPI, which parents an application's menus inside its
+  own tree. So `gui.menu_item("Do Thing", within=window)` -- exactly what
+  the recorder generates from a real click in that window's context menu --
+  raised ElementNotFound on replay, measured on Windows 10 19045. A
+  `within=` search now also walks the process's own popup toplevels when
+  the scope is a window, dialog or menu -- an open menu is part of the
+  window's UI as the user sees it, and a submenu is its parent menu's own
+  separate popup toplevel; "within this entry" still means that entry's
+  subtree and nothing more. In-window matches come first; another
+  window's popups stay out even inside one process (a popup is owned, via
+  the Win32 owner chain, by the window that opened it -- unreadable
+  ownership keeps the candidate rather than refusing it); a popup that
+  closes mid-walk costs nothing but itself; and a desktop-wide search is
+  unchanged. A menu scope -- itself a desktop popup -- is excluded from its
+  own supplemental roots, so a search inside a menu can no longer answer
+  with the menu itself; and the desktop listing's class/control-type
+  conditions are re-checked per candidate, since a provider is free to
+  ignore pushed-down conditions and would otherwise hand an ordinary
+  same-process window to the walk as if it were a popup.
+- **A click on an element whose UIA catch-all action fails degrades to the
+  pointer instead of dying.** LegacyIAccessible's `DoDefaultAction` exists
+  on nearly every element and fails on the ones with no real action --
+  measured live on Windows 10 19045, where a recorded click on a plain
+  label replayed into `COR_E_INVALIDOPERATION` and the generated script
+  died, though the human click it transcribed works on any element. The
+  catch-all's failure now reads as "no accessible action" and the click
+  lands by coordinate; Invoke and Toggle keep failing loudly (a disabled
+  button's refusal must be seen), and `via='action'` still surfaces the
+  catch-all's own failure, since the pointer is forbidden there.
+- **The off-screen aim guard works on multi-output desktops again.** It
+  stepped aside whenever `screens()` reported more than one output --
+  which, after 0.36.0 moved `x11.screens()` to per-RandR monitors, was
+  every multi-monitor X11 desktop -- so a document-extent rectangle aiming
+  thousands of pixels off-desktop was clicked at whatever the server
+  clamped the pointer onto. The bound is now `desktop_region()`, the
+  origin-aware bounding box, wherever the backend's own
+  `desktop_region_spans_desktop` (new) says that box is the whole desktop
+  (it also tightens the Retina bound to points, the space the pointer
+  works in). Two desktops stay unguarded by design: multi-output X11,
+  whose backend answers no `desktop_region` and whose `Screen`s carry no
+  origins to build one from, and a Mac with a second display attached,
+  where the region keeps the `screencapture` contract (the main display
+  alone) and using it as a bound would refuse real aims at the other
+  display. The single-output `screens()` check stays as the X11 fallback.
+- **Region captures convert on multi-output scaled sessions, and inside
+  nested compositors.** The envelope the composite lends its capture member
+  refused any session with more than one output, on reasoning 0.36.1/0.37.0
+  had already retired -- every screens-reporting backend now implements
+  `desktop_region()` -- so a dual-monitor KDE session at 150% kept cropping
+  logical units as pixels, the exact wrong-rectangle defect the mechanism
+  was built against. The lender now hands over the member's own
+  `desktop_region()`, origin included (a layout starting left of or above
+  the primary re-bases the region before any fit), and the lent answer
+  outranks the Mutter probe: inside a nested compositor on a GNOME host the
+  session bus answers for the *host's* Mutter, so the probe-first order
+  converted a nested session's crop against the host desktop's layout --
+  and every non-GNOME crop paid a doomed D-Bus probe besides.
+- **uinput's screen size is read from the session's own Wayland protocol
+  wherever no CLI can answer.** The per-compositor probe list had been
+  caught incomplete twice and was still blind on river, Wayfire and labwc
+  -- WLROOTS sessions the input path fully supports -- so the device's
+  absolute axes were declared for the 1920x1080 constant and every
+  commanded pointer position landed at a scaled-off point. A compositor-
+  agnostic wl_output/xdg_output bind (the machinery cosmic.py already
+  carries, now reachable as an outputs-only handshake) backs every Wayland
+  session -- reading the origin from `xdg_output.logical_position`, because
+  sway leaves `wl_output.geometry`'s x/y at (0, 0) and publishes the layout
+  only there (measured on a headless two-output rig: a discarded
+  logical_position read a moved output as sitting at the corner); `_kscreen_size` now reads the same `--json` arithmetic
+  `screens()` rests on instead of regex-scraping the colour-coded human
+  listing (which a wording change broke silently), and `_cosmic_size` uses
+  logical widths rather than mixing a logical origin with physical mode
+  pixels -- the same unit split the Hyprland leg was fixed for.
+- **Restoring a sway window is a state request, not a toggle.** Restore was
+  `scratchpad show`, which for a visible criteria-matched scratchpad window
+  hides it again -- a defensive second restore vanished the window under a
+  success reply, and restoring a never-minimized window got sway's "not in
+  the scratchpad" refusal. Restore now checks the window's state first and
+  leaves a visible window alone.
+- **`window_at` on sway no longer answers a window a click cannot hit.**
+  The hit-test fed on every view in the tree -- scratchpad-hidden windows
+  and inactive workspaces included, whose rects overlap the visible
+  workspace's coordinates -- and last-match-wins could answer the hidden
+  one. Visible views only now, the same line the Hyprland backend already
+  drew.
+- **A niri transport that answers nothing raises a typed error instead of
+  `TypeError`.** `niri msg --json windows` exiting 0 with empty stdout
+  parses to None -- "nothing is known", not the empty list's "no window is
+  open" -- and the listing paths iterated or sorted it into a bare
+  TypeError out of `Session.windows()`/`find_window()`, where every other
+  transport failure arrives typed.
+- **`windows()` on KDE is three subprocess spawns, not one plus two per
+  window.** Each kdotool invocation is a fork/exec plus KWin's D-Bus
+  scripting round trip (~50-200ms), so a 10-toplevel listing cost ~21
+  spawns and 1-4 seconds -- longer than `find_window`'s own 0.5s poll
+  interval. Titles and classes now ride two chained invocations
+  (`kdotool getwindowname <id> getwindowname <id> ...`), trusted only when
+  the output lines up one-per-command and falling back to the per-window
+  reads otherwise.
+- **`send_keys` with a carriage return no longer raises mid-string on
+  ydotool.** `\r` and `\n` both send Enter -- the contract the base, x11
+  and uinput tables already state -- but ydotool's table lacked `\r`, so
+  CRLF text (which `quote_for_type` passes through untouched) raised
+  `ValueError` halfway through typing on that backend alone.
+- **`type_text(delay=0)` types at full speed on the tool backends.** The
+  command builders gated the delay flag on truthiness, so an explicit 0 --
+  the documented session default -- omitted it and the tool's own default
+  applied: xdotool inserted 12ms per key, turning a 500-character
+  `type_text` into ~6 seconds and giving `type_text_naturally`'s
+  per-character calls a rhythm nobody asked for. `--delay 0` is now passed
+  explicitly -- except on wtype, measured live on COSMIC: it *refuses* an
+  explicit zero ("Invalid sleep time"), and its own default is no
+  inter-key sleep at all, so the bare spelling is the documented 0 there.
+- **`wait_for_process` matches a plain string literally.** It compiled the
+  name as a raw regex, against its own docstring's promise of
+  find_window-style matching: `wait_for_process("notepad++")` raised
+  `re.error` instead of waiting, and `"run (dev).sh"` read `(dev)` as a
+  capture group -- matching a command line that does not exist and timing
+  out on the one that does. Plain strings now go through the same escape
+  `find_window` uses; compiled patterns keep full regex power.
+- **`wait_for_idle` honours its timeout.** The loop slept a full interval
+  after checking the deadline, so `timeout=0.05, interval=1.0` returned
+  after ~1s -- the same twentyfold overrun `_poll_until`'s docstring
+  records fixing. A timeout with no room left for one full sampling window
+  now returns False at the bound (a truncated window would under-read a
+  busy process as idle, since the delta divides by the interval).
+- **A held macOS element's `name` follows the widget.** AX titles are
+  mutable -- Play becomes Pause -- but `name` and `description` were
+  memoized through the per-wrapper attribute cache, so
+  `wait_until(lambda: btn.name == "Pause")` timed out on macOS while the
+  identical script passed on Linux and Windows. The mutable identifying
+  text is now read fresh (absence is still latched: an element that does
+  not publish the attribute at all stays cheap to re-ask), the same split
+  already drawn once for the text/value read. `kAXErrorNoValue` and a
+  no-error `None` are answers about the moment, not the element, and are
+  no longer latched as unsupported -- latched, one empty instant between
+  documents left every later fresh read blank while the title had long
+  come back.
+- **Composing a second composite over a member no longer changes existing
+  `Window` hashes.** `CompositeBackend.__init__` rebound every member's
+  identity scope, and `Window.__hash__` reads it live -- against its own
+  "set once, never changes" promise -- so windows already held in sets
+  broke membership silently and stopped comparing equal to the first
+  composite's other members' windows (`is_window_open` answering False
+  about an open window). The first composite's claim now stands, and the
+  second composite's fresh members join that established scope rather than
+  starting one of their own -- split across two scopes, a fresh watcher's
+  Window compared unequal to the reused lister's for the same handle,
+  the same false `is_window_open` from the other side. Only members
+  already claimed by two *different* composites stay apart, since
+  reconciling them would mean rebinding one.
+- **The first click after `connect()` is no longer silently dropped on a
+  loaded machine.** The uinput backend slept a flat 0.2s for udev to
+  process its new device -- too short on a loaded VM, where the first
+  injected event vanished with no error. `udevadm settle` (bounded) now
+  asks udev's half of the question outright; the 0.2s then still runs,
+  because settled only means the node exists with its tags -- the
+  compositor must still notice the device and open it, nothing announces
+  when it has, and that sleep is the only cover that half has ever had.
+- **A `wait_for_window` backlog event naming an already-closed window is
+  rechecked on COSMIC too.** The subscribe-before-scan wait is now one
+  template over three hooks (its hand copies had drifted fix by fix: the
+  deadline-capped recheck reached sway two review rounds after GNOME, KWin
+  settled for skip-when-spent, and COSMIC had no recheck at all); COSMIC's
+  recheck answers free of charge from the connection's own records.
+
+### Documentation
+
+- **`send_keys`'s own grammar no longer calls `#` the Meta key.** The
+  sigil's move to `Super_L` above was recorded in the key table and in
+  `MODIFIER_KEYS`, but `send_keys`'s docstring still named the opposite as a
+  per-platform caveat -- "`#` is Meta rather than Super on the Unix
+  backends" -- which is both the pre-change behaviour and, since `Meta_L`
+  now reaches that key only through `{LMA}`/`{RMA}`, the one key `#` is
+  certain not to press. Corrected there, in the grammar summary, in the
+  Win32::GuiTest provenance notes that gloss the prefix, and in
+  `docs/input.md`, which taught it as one of two Windows differences when
+  `&` is now the only one.
+- **`Session.extents` documents the refusal it can raise.** It described
+  only `None`, so the shape it taught -- test the result against None -- had
+  nothing to say about an element whose window cannot be placed or about a
+  GTK overlay, both of which raise `CapabilityUnsupported` instead. Holding
+  `ELEMENT_GEOMETRY` does not rule either out, since the capability speaks
+  for the session and the refusal for one element, so a caller following the
+  docstring had no way to know. Both outcomes and what to do about each --
+  never aim a popup item by its extents -- are now stated where they are
+  read.
+- **The `&` row of the key table describes what `&` does now.** It said that
+  on macOS the prefix "is typed as a literal ampersand rather than held",
+  which is the behaviour `send_keys` was changed *away* from -- a sigil the
+  backend has no key for raises `CapabilityUnsupported` rather than quietly
+  becoming text, and `docs/input.md` has said so for some time while the
+  generated table went on promising the old silence. The Windows half was
+  missing entirely: `&` is `VK_RMENU` there, the right Alt, which is half of
+  AltGr, and `docs/input.md` claimed an `&(...)` group "has to expand to
+  both" Ctrl and right Alt when nothing expands it. Both are now stated as
+  measured, in the table, in `send_keys`, and in `docs/input.md`, and the
+  refusal has a test of its own.
+- **`docs/security.md` covers the generated script, not only the session
+  file.** Its recording section named one artifact and one remedy, where a
+  run can leave two credential-bearing files and the recorder ships controls
+  for them: `--sensitive`, `--exclude-window`, `--no-redact` and the 0600
+  modes are now described, with their honest limits and a link to the
+  recorder's own privacy recipes.
+
 ## [0.38.1] — 2026-12-20
 
 ### Fixed
@@ -9537,6 +9848,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.39.0]: https://github.com/ctrondlp/pyguitest/compare/v0.38.1...v0.39.0
 [0.38.1]: https://github.com/ctrondlp/pyguitest/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/ctrondlp/pyguitest/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ctrondlp/pyguitest/compare/v0.36.1...v0.37.0

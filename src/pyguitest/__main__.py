@@ -102,23 +102,21 @@ def _report() -> int:
         # hints_for() is what actually reasons about installed components.
         bridge = toolkit_accessibility()
         ext_state = _extension_state(gui.environment)
-        if list(
+        # Computed once and handed to advice() whole: when the gate and the
+        # renderer each ran hints_for with hand-copied argument lists, a
+        # parameter added to one call but not the other made them disagree
+        # -- a hints section whose body said nothing was missing.
+        found = list(
             hints_for(
                 gui.environment,
                 capabilities=gui.capabilities,
                 toolkit_accessibility=bridge,
                 extension_state=ext_state,
             )
-        ):
+        )
+        if found:
             print()
-            print(
-                advice(
-                    gui.environment,
-                    capabilities=gui.capabilities,
-                    toolkit_accessibility=bridge,
-                    extension_state=ext_state,
-                )
-            )
+            print(advice(gui.environment, hints=found))
         else:
             # Nothing installable is missing -- which used to mean the output
             # simply stopped after a table with [ no] in it, reading as "and
