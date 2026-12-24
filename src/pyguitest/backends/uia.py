@@ -93,7 +93,6 @@ which, and a test checks that they are the only values not in `Role`.
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Any
 
 from ..capabilities import Capability, CapabilitySet
@@ -108,11 +107,14 @@ from ..roles import Role, spellings
 from . import _winapi
 from .base import (
     GUIBackend,
+    SharedElement,
     click_by_pointer,
     numeric_value,
+    rect_contains,
     require_click_route,
     resolve_click_route,
 )
+from .base import matches_text as _matches_text
 
 if TYPE_CHECKING:
     # Imported for annotations only: Session.element and the widget finders are
@@ -252,6 +254,9 @@ UIA_ControlTypePropertyId = 30003
 
 UIA_NamePropertyId = 30005
 """The element's accessible name -- a button's label, a field's caption."""
+
+UIA_ClassNamePropertyId = 30012
+"""The provider's window class -- how a Win32 popup menu (#32768) is known."""
 
 UIA_IsEnabledPropertyId = 30010
 """Whether the element accepts input, rather than being greyed out."""
@@ -658,6 +663,59 @@ def _element_gone(exc):
     return getattr(exc, "hresult", None) == UIA_E_ELEMENTNOTAVAILABLE
 
 
+def _owner_anchor(hwnd):
+    """The root of `hwnd`'s owner chain, or None where it cannot be told.
+
+    `GetWindow(GW_OWNER)` is Win32's answer to "which window does this
+    popup belong to": a context menu's #32768 toplevel is owned by the
+    window that opened it, and a submenu by that same window rather than
+    by its parent popup -- so following the chain to its root gives one
+    anchor shared by a window, its owned dialogs, and every level of its
+    menu tree. None -- no hwnd on the element, user32 unreachable, or a
+    chain deeper than the walk's bound (whose last hop would otherwise be
+    handed back as a wrong anchor) -- means ownership cannot be told, and
+    the caller keeps the candidate rather than refusing it: two windows of
+    one process with menus open *simultaneously* is the rare shape this
+    narrows, and "cannot tell" must not cost the common one its answer.
+
+    A window with no owner at all anchors to itself. For the scope that is
+    the right answer (a plain toplevel is its own root); for a popup
+    candidate the caller reads self-anchoring as unverifiable instead --
+    WPF parents a menu's popup to a window only when it can connect to the
+    foreground window, so a menu opened from a background window is a
+    desktop toplevel with a real HWND and no owner, and excluding it would
+    hide exactly the items the search exists to reach.
+    """
+    if not hwnd:
+        return None
+    try:
+        user32 = _winapi.user32()
+        for _ in range(16):
+            owner = user32.GetWindow(hwnd, _winapi.GW_OWNER)
+            if not owner:
+                return hwnd
+            hwnd = owner
+    except Exception:  # noqa: BLE001 - "cannot tell" keeps the candidate
+        return None
+    return None
+
+
+def _runtime_key(node):
+    """An identity for deduplicating one element reached by two walks.
+
+    `GetRuntimeId` is UIA's own answer to "is this the same element" and the
+    only one that survives two separate pointers to one provider. A node that
+    refuses it falls back to pointer identity, which can only under-merge --
+    the same element twice is a cosmetic duplicate, never a wrong answer --
+    and only popup searches (`find_elements` with `within=`) take two walks
+    at all.
+    """
+    try:
+        return tuple(node.GetRuntimeId())
+    except Exception:  # noqa: BLE001 - identity fallback, never an error
+        return id(node)
+
+
 def _as_text(value):
     """One string property, with anything that is not a string read as none.
 
@@ -670,19 +728,6 @@ def _as_text(value):
     what keeps that true.
     """
     return value if isinstance(value, str) else ""
-
-
-def _matches_text(value, wanted):
-    """Whether `value` satisfies `wanted`.
-
-    Exact match for a plain string, `.search()` for a compiled pattern --
-    mirrors `atspi._matches_text`, and through it the regex convention
-    `Session.find_window` already uses for window titles. A caller who passes
-    `re.compile("^Save")` gets a search on either platform.
-    """
-    if isinstance(wanted, re.Pattern):
-        return wanted.search(value or "") is not None
-    return value == wanted
 
 
 def _property_value(node, property_id, default=None):
@@ -881,7 +926,7 @@ def _point(client, x, y):
     return _winapi.POINT(x, y)
 
 
-class Element:
+class Element(SharedElement):
     """One node of the UI Automation tree.
 
     Thin wrapper over an `IUIAutomationElement`, exposing the subset the
@@ -1250,8 +1295,25 @@ class Element:
             else:
                 self.expand()
             return
-        if self._backend._call_pattern(self.node, "do default action"):
-            return
+        # The last resort is different from Invoke and Toggle above, whose
+        # failure is a real refusal the caller must see (a disabled button's
+        # Invoke really did fail). LegacyIAccessible's DoDefaultAction is a
+        # catch-all that exists on nearly every element and fails on the
+        # ones with no real action: measured live on Windows 10 19045, a
+        # recorded click on a plain label replayed into COR_E_INVALIDOPERATION
+        # here and the generated script died -- though the human click it
+        # transcribed was a pointer click, which works on any element. A
+        # failing catch-all is morally the same answer as a missing one, so
+        # it degrades to the pointer; via='action' still surfaces it, since
+        # the pointer is forbidden there.
+        legacy_failed = False
+        try:
+            if self._backend._call_pattern(self.node, "do default action"):
+                return
+        except CapabilityUnsupported:
+            if route == "action":
+                raise
+            legacy_failed = True
         if route == "action":
             raise ElementNotActionable(
                 self.role,
@@ -1262,60 +1324,13 @@ class Element:
             )
         click_by_pointer(
             self,
-            "UI Automation offers it no Invoke, Toggle or LegacyIAccessible "
-            "pattern, so there is no accessible action to perform",
+            "its LegacyIAccessible default action failed, so the pointer is "
+            "the only route left"
+            if legacy_failed
+            else "UI Automation offers it no Invoke, Toggle or "
+            "LegacyIAccessible pattern, so there is no accessible action to "
+            "perform",
         )
-
-    def double_click(self, via=None):
-        """Double-click the element: locate it, then inject the gesture.
-
-        There is no accessible action to name here, the way `click` names one: a
-        double-click is a gesture on the pointer, and UIA publishes patterns for
-        widgets rather than gestures. So the element stays the locator and the
-        gesture falls back to the pointer, where this package's real
-        double_click lives -- on the Session, which is the only thing holding a
-        backend able to move one. Hence the delegation below, and hence
-        `_session`.
-
-        Needs `Capability.ELEMENT_GEOMETRY` on top of what
-        `Session.double_click` needs, since the rectangle has to be read to find
-        the point, and the pointer capabilities on top of that -- which come
-        from `win32` on this platform, not from this backend. Raises
-        PyGUITestError where `extents()` has no rectangle for this element, which
-        is what double_click_element raises, and where there is no session to
-        delegate to at all.
-        """
-        route = resolve_click_route(self, via)
-        if route == "action":
-            raise ElementNotActionable(
-                self.role,
-                self.name,
-                "no toolkit publishes a double-click action, so via='action' "
-                "has nothing to perform",
-            )
-        if route == "pointer":
-            require_click_route(self, "pointer")
-        if self._session is None:
-            raise PyGUITestError(
-                f"{self.name!r} carries no session to double-click through -- "
-                "it came from a backend directly rather than from a Session. "
-                "Use gui.double_click_element(element), or take the element "
-                "from the session instead: gui.button(...), gui.element(...), "
-                "gui.root_element()"
-            )
-        self._session.double_click_element(self)
-
-    def _bind_session(self, session):
-        """Record which Session handed this element out.
-
-        Named rather than left as a plain attribute, so that Session can offer
-        it to any element type without knowing which backend built it: an
-        element with no such method simply never gets a session, and double_click
-        is the only thing that notices. Elements made while walking the tree pass
-        on whatever their source carried, which is what keeps
-        `gui.root_element().child(...)` able to double_click.
-        """
-        self._session = session
 
     def focus(self):
         """Give the element keyboard focus.
@@ -1466,28 +1481,6 @@ class Element:
             "anywhere on the desktop"
         )
 
-    def options(self):
-        """The choices this dropdown or list offers, as Elements.
-
-        Menu items before list items, matching `atspi.Element.options` -- and
-        an empty list is a truthful answer about a combo box whose popup has
-        not been opened, not a failure.
-        """
-        found = self.find(role=Role.MENU_ITEM_ROLES)
-        return found or self.find(role=Role.LIST_ITEM)
-
-    def find(self, role=None, name=None):
-        """Search this element's descendants by role and/or name.
-
-        Wrapped again here rather than handed back as the backend made them,
-        because a backend element carries no session: this passes its own on, so
-        `gui.root_element().child(...).double_click()` reaches the pointer the
-        way an element the session found does. `atspi.Element.find` does the same
-        thing with the same reason.
-        """
-        found = self._backend.find_elements(role=role, name=name, within=self)
-        return [Element(node.node, self._backend, self._session) for node in found]
-
     def child(self, role=None, name=None):
         """Return the first descendant matching role and/or name, or None."""
         matches = self.find(role=role, name=name)
@@ -1509,10 +1502,6 @@ class Element:
             if self._backend._same(node, self.node):
                 return True
         return False
-
-    def __repr__(self):
-        """The role and name, which is how an element is written in a script."""
-        return f"Element({self.role!r}, {self.name!r})"
 
 
 if TYPE_CHECKING:
@@ -1772,11 +1761,104 @@ class UiaBackend(GUIBackend):
         matches = self._build_predicate(
             role, name, enabled, visible, description, predicate
         )
-        return [
-            Element(node, self)
-            for node in self._find(root, TreeScope_Descendants, conditions)
-            if matches(node)
-        ]
+        nodes = list(self._find(root, TreeScope_Descendants, conditions))
+        if within is not None:
+            # A `within=` search covers the window's popups too -- see
+            # `_popup_roots` for why they are part of the window's UI even
+            # though UIA roots them at the desktop. The popup root itself is
+            # a candidate (the open menu IS the Menu element), and the roots
+            # arrive after the subtree so an in-window match still wins.
+            for popup in self._popup_roots(within):
+                try:
+                    extra = self._find(popup, TreeScope_Descendants, conditions)
+                except PyGUITestError:
+                    # The popup closed between its discovery and this walk --
+                    # the fate of menus. Supplemental means supplemental: the
+                    # subtree's own matches stand whatever a popup does.
+                    continue
+                nodes.append(popup)
+                nodes.extend(extra)
+        found = []
+        seen = set()
+        for node in nodes:
+            if not matches(node):
+                continue
+            key = _runtime_key(node)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(Element(node, self))
+        return found
+
+    def _popup_roots(self, within):
+        """Top-level popups of `within`'s process: where Windows parks menus.
+
+        A Win32 context menu is its own `#32768` toplevel, and a WPF or UWP
+        popup a toplevel Menu -- both rooted at the desktop, not under the
+        window that opened them, unlike AT-SPI, which parents an
+        application's menus inside its own tree. "Within this window"
+        includes them deliberately: an open menu is part of the window's UI
+        as the user sees it, and a generated script's
+        `gui.menu_item(..., within=window)` -- transcribed from a real click
+        in that window's own menu -- must find on replay what the recorder
+        resolved live. Measured on Windows 10 19045: the recorder fixture's
+        context-menu item was unreachable through any `within=` search, and
+        the replayed script died at it.
+
+        Best-effort and additive: a condition that cannot be built or a
+        desktop listing that fails narrows the search back to the subtree it
+        always covered, never to an error.
+
+        Only for a scope whose UI a popup can belong to: a window or dialog
+        (the menu opened from it), or a menu itself (whose *submenus* are
+        separate popup toplevels too, so walking an open menu must see
+        them). "Within this entry" means that entry's own subtree and
+        nothing more -- a floating menu is no part of a text field, and
+        matching one there would answer a search with an element the caller
+        scoped away. The gate also keeps the two desktop listings off every
+        deep `element.find()`, where they would be pure cost.
+        """
+        if within.role not in ("window", "dialog", "menu"):
+            return []
+        pid = _current(within.node, "CurrentProcessId", None)
+        if not pid:
+            return []
+        try:
+            root = self._root_node()
+        except PyGUITestError:
+            return []
+        # Owned by the scoped window, not merely by its process: two windows
+        # of one process can each open a menu, and a pid test alone would
+        # answer a `within=A` search with window B's open menu item. The
+        # anchor is the root of the Win32 owner chain, which a window, its
+        # dialogs, and every level of its menu tree share -- and None (no
+        # hwnd, unreadable chain) keeps the candidate, see `_owner_anchor`.
+        anchor = _owner_anchor(_current(within.node, "CurrentNativeWindowHandle", 0))
+        roots: list[Any] = []
+        for condition in (
+            self._property_condition(UIA_ClassNamePropertyId, "#32768"),
+            self._property_condition(UIA_ControlTypePropertyId, 50009),
+        ):
+            if condition is None:
+                continue
+            try:
+                candidates = self._find(root, TreeScope_Children, condition)
+            except PyGUITestError:
+                continue
+            for node in candidates:
+                if _current(node, "CurrentProcessId", None) != pid:
+                    continue
+                if anchor:
+                    hwnd = _current(node, "CurrentNativeWindowHandle", 0)
+                    owner = _owner_anchor(hwnd)
+                    # Self-anchored means the popup has no owner link at
+                    # all (WPF menus from a background window), which is
+                    # "cannot tell", not "another window's": only a popup
+                    # whose chain really roots elsewhere is excluded.
+                    if owner and owner != anchor and owner != hwnd:
+                        continue
+                roots.append(node)
+        return roots
 
     def find_element(
         self,
@@ -2163,12 +2245,12 @@ class UiaBackend(GUIBackend):
         return None
 
     def _covers(self, node, x, y):
-        """Whether the element's own rectangle contains the point."""
-        rect = self._rect(node)
-        if rect is None:
-            return False
-        left, top, width, height = rect
-        return left <= x < left + width and top <= y < top + height
+        """Whether the element's own rectangle contains the point.
+
+        `base.rect_contains`, so the half-open edge-ownership rule every
+        hit test shares lives once.
+        """
+        return rect_contains(self._rect(node), x, y)
 
     def _children(self, node):
         """`node`'s children in the control view, in the provider's order.

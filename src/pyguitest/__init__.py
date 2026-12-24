@@ -54,6 +54,7 @@ from .errors import (
     CapabilityUnsupported,
     CaptureRegionUnsupported,
     ClipboardMismatch,
+    ElementGone,
     ElementNotActionable,
     ElementNotFound,
     FocusMismatch,
@@ -89,7 +90,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.38.1"
+__version__ = "0.39.0"
 
 __all__ = [
     "connect",
@@ -121,6 +122,7 @@ __all__ = [
     "CaptureFallbackWarning",
     "CaptureRegionUnsupported",
     "ClipboardMismatch",
+    "ElementGone",
     "ElementNotActionable",
     "ElementNotFound",
     "FocusMismatch",
@@ -138,11 +140,12 @@ __all__ = [
 
 # The characters send_keys treats as syntax. Preserved from X11::GUITest so
 # existing scripts' quoted strings keep working -- with one fix: the original
-# QuoteStringForSendKeys omitted # (Meta) despite it being a modifier there
-# too, so a literal # slipped through unescaped. & (AltGr) is excluded on
-# purpose, matching upstream. Braces are escaped, so "{&}" cannot be fed
-# *through* here -- it comes back as "{{}&{}}" with the & still live. It goes
-# into the quoted result instead: see quote_for_type's docstring.
+# QuoteStringForSendKeys omitted # despite it being a modifier there too (the
+# Super prefix here, Meta upstream -- see backends.base.MODIFIER_KEYS for why
+# the two parted), so a literal # slipped through unescaped. & (AltGr) is
+# excluded on purpose, matching upstream. Braces are escaped, so "{&}" cannot
+# be fed *through* here -- it comes back as "{{}&{}}" with the & still live.
+# It goes into the quoted result instead: see quote_for_type's docstring.
 _SENDKEYS_SPECIAL = re.compile(r"([\^%+~#(){}])")
 
 
@@ -1757,28 +1760,48 @@ class Session:
         `(242, 139, 656, 52013)` on a 1920x1080 screen, aiming at
         `(570, 26145)`, about 26,000 pixels below the display.
 
-        **Why only a single-output desktop is checked.** `Screen` carries
-        size but deliberately *not* position, so this cannot know how several
-        outputs are arranged -- and no function of their sizes is a bound.
-        Summing them was the first attempt and is wrong: sway, Hyprland and
-        RandR all let an output be placed at an explicit coordinate, gaps
-        included, so two 1920-wide outputs at x=0 and x=3000 make x=4000
-        visible while the sum says 3840. That rejected real clicks on the
-        second output. Comparing against each output's own rectangle from the
-        origin is worse still, rejecting every negative coordinate, which is
-        where an output left of the primary lives. With one output the
-        question has an answer -- the output *is* the coordinate space, from
-        (0, 0) -- so the check runs there and steps aside everywhere else,
-        which is the "cannot tell must not become refuse" rule this whole
-        method is written around. The case it exists for, the macOS document
-        extent above, is a single-screen measurement.
+        **What bounds a multi-output desktop.** `desktop_region()` -- the
+        bounding box of every output's own logical rectangle, origin
+        included, which every backend that reports screens now answers (see
+        `GUIBackend.desktop_region`). A point outside that box is outside
+        every arrangement of the outputs, gaps included, so refusing it is
+        safe; a point inside the box but in a gap between outputs still
+        passes, which is the "cannot tell must not become refuse" rule this
+        whole method is written around, kept deliberately loose. The box
+        also handles the layouts that sank the earlier attempts: sway,
+        Hyprland and RandR all let an output be placed at an explicit
+        coordinate -- two 1920-wide outputs at x=0 and x=3000 make x=4000
+        visible, and an output left of the primary puts real clicks at
+        negative coordinates -- and the bounding box contains both where a
+        sum of sizes or a from-origin comparison rejected them. On a Retina
+        Mac it also *tightens* the bound: `desktop_region` answers in
+        points, the space the pointer works in, where `screens()` reports
+        physical pixels -- about twice the reachable area.
 
-        It stays loose in one more way worth stating: on a Retina Mac
-        `screens()` reports physical pixels while the pointer works in
-        points, so the bound there is about twice the reachable area and some
-        genuinely off-screen aims pass. That is the behaviour this had before
-        the check existed, not a regression, and narrowing it needs a
-        points-space bound that `Screen` does not carry.
+        **macOS with more than one display steps aside.** Its
+        `desktop_region` is the main display alone -- the `screencapture`
+        contract that method must keep -- so with a second display attached
+        the box under-covers, and a real aim at anything on the other
+        display would be refused. `desktop_region_spans_desktop` is the
+        backend's own word on whether its region is the whole desktop, and
+        a region that is not one is no bound at all: the guard returns
+        rather than falling through, because the single-`screens()`
+        fallback below would rebuild the same under-covering bound from
+        the same single reported display. The single-display Mac keeps the
+        tightened points-space bound above.
+
+        **The `screens()` fallback, single output only.** `x11` answers no
+        `desktop_region` by design (the identity default is its documented
+        right answer), so without this fallback every X11 session would go
+        unguarded. `Screen` carries size but deliberately not position, so
+        several of them cannot be arranged into a bound -- with one output
+        the question has an answer (the output *is* the coordinate space,
+        from (0, 0)), and the check steps aside for more. A multi-output
+        X11 desktop therefore stays unguarded here; it had been since
+        0.36.0 moved `x11.screens()` to per-RandR-monitor Screens, and
+        before that a guard bounded by the combined root. The case this
+        method exists for, the macOS document extent above, never reaches
+        the fallback at all.
 
         The `supports()` guard is not decoration: SCREEN_INFO is optional
         here, and `scripts/gen-api-docs.py` reads exactly that spelling to
@@ -1790,26 +1813,48 @@ class Session:
         """
         if not self.supports(Capability.SCREEN_INFO):
             return
+        bounds = None
         try:
-            screens = self.screens()
+            region = self._desktop_region()
+            if region is not None:
+                if not self.backend.desktop_region_spans_desktop:
+                    # The one region that under-covers: macOS answers its
+                    # main display (the capture contract), so with a second
+                    # display attached a real aim at anything on the other
+                    # one sits outside it. Unguarded there, like
+                    # multi-output X11 -- "cannot tell" must not become
+                    # "refuse" -- and a full return rather than a fall
+                    # through, because the `screens()` fallback below would
+                    # rebuild the same under-covering bound from the same
+                    # single reported display.
+                    return
+                x, y, width, height = region
+                if width and height:
+                    bounds = (x, y, x + width, y + height)
+            if bounds is None:
+                screens = self.screens()
+                # One output only; see above. A desktop that reports none
+                # cannot be asked either.
+                if len(screens) == 1:
+                    limit_x = int(screens[0].width)
+                    limit_y = int(screens[0].height)
+                    if limit_x and limit_y:
+                        bounds = (0, 0, limit_x, limit_y)
         except Exception:  # noqa: BLE001 - "cannot tell" must not become "refuse"
             return
-        # One output only; see above. A desktop that reports none cannot be
-        # asked either.
-        if len(screens) != 1:
+        if bounds is None:
             return
-        limit_x, limit_y = int(screens[0].width), int(screens[0].height)
-        if not limit_x or not limit_y:
-            return
-        if 0 <= aim[0] <= limit_x and 0 <= aim[1] <= limit_y:
+        left, top, right, bottom = bounds
+        if left <= aim[0] <= right and top <= aim[1] <= bottom:
             return
         _, _, width, height = extents
         raise ElementNotActionable(
             element.role,
             element.name,
             f"its {width}x{height} rectangle puts the point to {verb} at "
-            f"{aim}, which is outside this desktop's only output "
-            f"({limit_x}x{limit_y}). On macOS this is AX "
+            f"{aim}, which is outside this desktop "
+            f"({right - left}x{bottom - top} from ({left}, {top})). On "
+            "macOS this is AX "
             "reporting a text area's whole document rather than the part on "
             "screen. Scroll the part you want into view and aim at a more "
             "specific child element, or drive it with keys "
@@ -2818,7 +2863,7 @@ class Session:
         quote_for_type for the escaping half of this contract. Special
         characters:
 
-            ^ % + # &   modifiers: Ctrl, Alt, Shift, Meta, AltGr
+            ^ % + # &   modifiers: Ctrl, Alt, Shift, Super, AltGr
             ~ \n \r     Enter
             \t          Tab
             ( )         group keys under a modifier; groups nest
@@ -2861,8 +2906,15 @@ class Session:
 
         Key names inside `{}` are looked up case-insensitively against the
         aliases -- see **Key names** in docs/api.md for the full table, and
-        for which modifier prefixes differ per platform (`#` is Meta rather
-        than Super on the Unix backends, and `&` does not exist on macOS).
+        for which modifier prefixes differ per platform. `&` is the one that
+        does: it does not exist at all on macOS, and on Windows it presses
+        the right Alt key alone, which is half of what AltGr means there --
+        Windows forms AltGr from Ctrl plus right Alt -- so press the Ctrl
+        alongside it, or reach for type_text() when the third-level
+        character rather than the chord is what is wanted. `#` is the
+        Super/Windows key -- Command on macOS -- on every backend; for the
+        literal `Meta_L`/`Meta_R` keysyms, which a default XKB keymap puts
+        on level 2 of *Alt* rather than on the OS key, use `{LMA}`/`{RMA}`.
         A name that is not an alias is passed to press_key as written, so
         an unabbreviated name works where the backend knows it:
         `{BackSpace}` in place of `{bac}`. The aliases are the portable
@@ -2894,7 +2946,7 @@ class Session:
         with the implementation; three ports later it still does.
 
         What changed on the way here is set out above and in quote_for_type
-        -- the `#` Meta prefix the original escaper omitted, a `)` releasing
+        -- the `#` prefix the original escaper omitted, a `)` releasing
         only what its own `(` added, and a failure the desktop causes being a
         different exception from a failure the string causes. The notation
         itself did not. One spelling family stayed the win32 backend's own,
@@ -4052,7 +4104,15 @@ class Session:
             # somebody else's process.
             pid = gui.start_app(["gedit"]).pid
         """
-        pattern = re.compile(name) if isinstance(name, str) else name
+        # _title_pattern, not a bare re.compile: a plain string must match
+        # itself literally, as the docstring promises ("the same way
+        # Session.find_window matches window titles"). Compiled raw,
+        # wait_for_process("notepad++") raised re.error('multiple repeat')
+        # instead of waiting, and "run (dev).sh" read `(dev)` as a capture
+        # group -- matching a command line that does not exist and timing
+        # out on the one that does. A compiled re.Pattern is still used
+        # as-is, for callers who want real regex power.
+        pattern = _title_pattern(name)
 
         def first_match() -> int | None:
             """The pid of the first process whose command line matches."""
@@ -4149,7 +4209,16 @@ class Session:
             )
         streak = 0
         while True:
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is not None and deadline - time.monotonic() < interval:
+                # No room left for one full sampling window. Sleeping the
+                # whole interval anyway overshot the documented timeout by
+                # up to one interval -- the same twentyfold overrun
+                # `_poll_until`'s docstring records fixing (timeout=0.05
+                # against interval=1.0 returned after ~1s). Unlike that
+                # loop's clamped sleep, a *truncated* window is no use
+                # here: the delta below divides by `interval`, so a short
+                # last sample under-reads a busy process as idle. The
+                # bound holds; the sample that cannot fit is given up.
                 return False
             time.sleep(interval)
             reading = _process_cpu_seconds(pid)
@@ -5634,6 +5703,38 @@ class Session:
         because the two are answered by different backends: a window
         rectangle can come from the compositor, an element's only ever from
         the accessible tree. Needs Capability.ELEMENT_GEOMETRY.
+
+        **This can raise `CapabilityUnsupported` for an individual element
+        even where the capability is granted**, and a caller that only tests
+        the result against None will not survive it. The capability says a
+        geometry source is wired in; it cannot promise that every element
+        can be placed through it, and the two cases are deliberately
+        different answers -- None is a fact about the element ("it covers no
+        screen space"), while a refusal says the element has a perfectly
+        good rectangle that nothing can turn into a screen one. Returning
+        None for the second would conflate them and arrive at the caller as
+        `TypeError: cannot unpack non-iterable NoneType object`. On a native
+        Wayland session, where rectangles are window-relative, the refusal
+        has two causes:
+
+        - the compositor reports no position the element's window can be
+          placed by -- none at all, or two of the application's windows it
+          cannot tell apart;
+        - the element sits inside a GTK menu, popup menu or tool tip. GTK
+          renders one as its own surface while the accessible tree hangs it
+          under the control that opened it, and answers the node's
+          "window" rectangle in the *overlay's* space -- so composing it
+          against the window's origin is wrong by the popup's whole offset
+          (measured on GNOME Wayland: a menu item placed above its own
+          window's top edge). The two spaces cannot be told apart
+          geometrically, so this refuses rather than answer confidently
+          wrong. Qt composes its overlays correctly and is unaffected.
+
+        Both say what to do instead in the message, and it is the same
+        thing: **never aim a popup menu item by its extents.** Drive it
+        through its accessible action (`element.click()`) or the keyboard
+        -- clicking the opener and then `send_keys("{DOWN}{ENT}")` is the
+        portable idiom -- rather than through a coordinate.
         """
         return self.backend.extents(element)
 

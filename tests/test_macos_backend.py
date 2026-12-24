@@ -1287,10 +1287,9 @@ class TestWindowWrites(BackendTestCase):
         # *next* write fail with "no AX window matches its handle" -- which is what
         # happened on a move-then-resize round trip.
         self.backend.windows()
-        self.assertIsNotNone(self.backend._cache_onscreen)
+        self.assertIn("onscreen", self.backend._snapshots)
         self.backend.move_window(self.terminal, 200, 120)
-        self.assertIsNone(self.backend._cache_onscreen)
-        self.assertIsNone(self.backend._cache_all)
+        self.assertEqual(self.backend._snapshots, {})
 
     def test_a_second_write_after_a_move_still_finds_the_window(self):
         # The same bug as a caller meets it, rather than as the cache shows it: the
@@ -1466,8 +1465,7 @@ class TestWindowWrites(BackendTestCase):
         self.assertGreaterEqual(clock.now, 0.05)
         self.assertLess(clock.now, 0.052)
         self.assertEqual(self.node.written[-1][0], "kAXPositionAttribute")
-        self.assertIsNone(self.backend._cache_onscreen)
-        self.assertIsNone(self.backend._cache_all)
+        self.assertEqual(self.backend._snapshots, {})
 
     def test_a_write_to_a_window_whose_ax_element_is_missing_is_refused(self):
         # A handle the AX side cannot match -- stale, or an application whose window
@@ -1754,7 +1752,7 @@ class TestWindowWrites(BackendTestCase):
         cache too -- which is not how a real re-enumeration behaves.
         """
         self.backend.windows()
-        self.assertIsNotNone(self.backend._cache_onscreen)
+        self.assertIn("onscreen", self.backend._snapshots)
         self.quartz.onscreen[0] = window(48, 690, "Terminal", (400, 300, 877, 499))
         self.node.attrs["kAXPositionAttribute"] = point(400, 300)
         self.backend.minimize_window(self.terminal)
@@ -1798,7 +1796,7 @@ class TestWindowWrites(BackendTestCase):
         # Measured live: Terminal's window reports `['raise']` and accepts it.
         self.backend.activate_window(self.terminal)
         self.assertEqual(self.node.performed, ["AXRaise"])
-        self.assertIsNone(self.backend._cache_onscreen)
+        self.assertEqual(self.backend._snapshots, {})
 
     def test_raising_a_window_also_activates_its_application(self):
         # The two answer different questions and a caller wants both: AXRaise picks
@@ -2226,6 +2224,24 @@ class TestScreensAndThePointer(BackendTestCase):
         self.assertEqual(
             [s.name for s in backend.screens()], ["main", "display1", "display2"]
         )
+
+    def test_one_display_means_the_region_spans_the_desktop(self):
+        # desktop_region keeps the screencapture contract (the main display
+        # alone), so it spans the pointer's space exactly while that is the
+        # only display -- the flag the Session aim guard reads before it
+        # lets that region refuse anything.
+        backend = self.make(displays=[display(main=True)])
+        self.assertTrue(backend.desktop_region_spans_desktop)
+
+    def test_a_second_display_means_it_does_not(self):
+        backend = self.make(displays=[display(main=True), display(main=False)])
+        self.assertFalse(backend.desktop_region_spans_desktop)
+
+    def test_an_unreadable_display_count_does_not_claim_to_span(self):
+        # "Cannot count" must widen the guard that asks (it steps aside),
+        # never let a main-display bound refuse a real second-display aim.
+        backend = self.make(displays=[])
+        self.assertFalse(backend.desktop_region_spans_desktop)
 
     def test_the_display_list_is_asked_for_with_a_maximum(self):
         # There is no count-only call in CoreGraphics, so the maximum is how the
@@ -2773,6 +2789,48 @@ class TestOneBusyAnswerDoesNotPoisonAnElement(BackendTestCase):
         )
         self.assertEqual(element.name, "")
         self.assertEqual(element.name, "Save")
+
+    def test_a_title_that_changes_is_read_fresh_not_remembered(self):
+        # An AX title is mutable -- a toggle button's kAXTitle really does
+        # change from Play to Pause -- and memoized through `_read`'s
+        # per-wrapper cache, a held element answered its first-read label
+        # forever: wait_until(lambda: btn.name == "Pause") timed out on
+        # macOS while the identical script passed on Linux and Windows,
+        # whose wrappers re-read every time. The same staleness was fixed
+        # once before for the text/value read; `_live` is the title's turn.
+        node = FakeElement(role="AXButton", attrs={"kAXTitleAttribute": "Play"})
+        element = macos.Element(node, self.backend)
+        self.assertEqual(element.name, "Play")
+        node.attrs["kAXTitleAttribute"] = "Pause"
+        self.assertEqual(element.name, "Pause")
+
+    def test_a_description_that_changes_is_read_fresh_too(self):
+        node = FakeElement(
+            role="AXButton", attrs={"kAXHelpAttribute": "Start playback"}
+        )
+        element = macos.Element(node, self.backend)
+        self.assertEqual(element.description, "Start playback")
+        node.attrs["kAXHelpAttribute"] = "Pause playback"
+        self.assertEqual(element.description, "Pause playback")
+
+    def test_an_absent_title_is_still_latched_as_absent(self):
+        # The half of the cache `_live` keeps: an element that does not
+        # publish the attribute at all (-25205) is structural, so the
+        # second question costs nothing -- an *empty* title, by contrast,
+        # is a value, never latched, and can become non-empty later.
+        element = macos.Element(FakeElement(role="AXButton"), self.backend)
+        reads = []
+        original = self.ax.AXUIElementCopyAttributeValue
+
+        def count(node, attribute, _none):
+            if str(attribute) == "kAXTitleAttribute":
+                reads.append(1)
+            return original(node, attribute, _none)
+
+        self.ax.AXUIElementCopyAttributeValue = count
+        self.assertEqual(element.name, "")
+        self.assertEqual(element.name, "")
+        self.assertEqual(len(reads), 1)
 
     def test_the_general_failure_code_is_retried_too(self):
         # -25200 (`kAXErrorFailure`), the other member of `_AX_TRANSIENT`.

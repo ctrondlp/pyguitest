@@ -155,14 +155,49 @@ pyguitest-recorder captures a live session, and a recording is exactly what it
 sounds like: everything typed while it ran, in plaintext, from every window
 the capture backend could see — not only the application under test. The
 recorder prints a warning before it starts for this reason, and names at
-save time what the file holds. Two consequences worth stating plainly:
+save time what the file holds.
 
-- A recording made while a password manager, a terminal, or a chat window was
-  in focus has those keystrokes in it. Trim with `--regenerate ... --to
-  <seconds>` or redact sensitive fields; do not commit a raw session file
-  without reading what is in it.
-- Stop a recording the moment the work is done. A recording left open keeps
-  capturing the desktop, and the longer it runs the more it holds.
+**A run can leave two credential-bearing files, not one.** A `--save-session`
+`.json` holds the text that was typed whatever the redaction settings say —
+redaction is applied when a script is *generated*, so that regenerating later
+can still produce a working one — and the generated script itself carries
+every non-password string the recording typed. Both are written mode 0600,
+and a regenerate preserves a wider mode you set deliberately, with one
+exception: `--no-redact` forces 0600 back, because consent to publish the old
+contents is not consent to publish a password the next run writes in clear.
+Mode 0600 is a POSIX protection: on Windows the permission bits restrict
+nothing (`os.chmod` there only toggles read-only), and access control comes
+from the destination directory's own ACL — so record into a private
+directory, such as your own profile, not a shared one.
+Treat the `.json` like a password file, or do not keep one for a session that
+touched real credentials.
+
+What the recorder gives you to control this, each covered at length in its own
+[privacy recipes][recorder-privacy]:
+
+- **`--sensitive`** treats *all* typed text as secret and keeps it out of the
+  generated script, which is the right setting for anything touching a login.
+  By default only text the accessibility tree reported as going into a
+  password field is replaced with `os.environ["SECRET_1"]`.
+- **`--exclude-window PATTERN`** keeps whole windows out of the recording —
+  anything typed, clicked or dragged in a window whose title or app_id matches
+  the case-insensitive glob reaches neither the session file nor the script.
+  `--exclude-window '*Bitwarden*'` is the direct answer to a vault that was in
+  focus. Its honest limit: exclusion needs the window to have been
+  *identified*, so a desktop whose hit-testing fails has nothing to exclude by.
+- **`--no-redact`** does the opposite and writes password-field text into the
+  script as a literal. There is no good reason to use it outside debugging the
+  redactor.
+- **`--regenerate <session.json> --to <seconds>`** trims a tail off a
+  recording that ran longer than intended.
+
+Password detection is best-effort by construction: a toolkit that publishes no
+password role produces no sensitive event at all, so `--sensitive` rather than
+the default is what fails closed. And stop a recording the moment the work is
+done — one left open keeps capturing the desktop, and the longer it runs the
+more it holds.
+
+[recorder-privacy]: https://github.com/ctrondlp/pyguitest-recorder/blob/main/docs/recipes.md#keeping-secrets-out-of-the-script
 
 ## A posture that holds
 

@@ -133,13 +133,16 @@ from . import _macapi
 from .base import (
     GUIBackend,
     Screen,
+    SharedElement,
     Window,
     check_region,
     click_by_pointer,
     numeric_value,
+    rect_contains,
     require_click_route,
     resolve_click_route,
 )
+from .base import matches_text as _matches_text
 from .capture import capture_window_id
 
 if TYPE_CHECKING:
@@ -659,18 +662,6 @@ def _ax_action(name: str) -> str | None:
     return None
 
 
-def _matches_text(value: str | None, wanted) -> bool:
-    """Whether `value` satisfies `wanted`.
-
-    Exact match for a plain string, `.search()` for a compiled pattern --
-    mirrors `atspi._matches_text`, because a `name` filter has to mean the
-    same thing on every desktop.
-    """
-    if isinstance(wanted, re.Pattern):
-        return wanted.search(value or "") is not None
-    return value == wanted
-
-
 def _text_of(value) -> str:
     """One attribute's value as a string, with anything else read as none.
 
@@ -755,6 +746,12 @@ levels deep).
 """
 
 _AX_TRANSIENT = frozenset({-25200, -25204})
+
+_UNREAD = object()
+"""`Element._fetch`'s "no answer" sentinel.
+
+Not None, which is a value a binding can legitimately hand back; see
+`_fetch` for the three conditions it stands for."""
 """The AX error codes that describe this *attempt*, not the element.
 
 `-25204` is `kAXErrorCannotComplete` -- "the messaging failed", which is what
@@ -784,7 +781,7 @@ should reach: a browser's tree is the case that would.
 """
 
 
-class Element:
+class Element(SharedElement):
     """One node of the Accessibility tree.
 
     Thin wrapper over an `AXUIElement`, exposing the subset the Capability
@@ -835,32 +832,22 @@ class Element:
         return self._backend._ax
 
     def _read(self, attribute, default=None):
-        """One identifying attribute, memoized on this element.
+        """One *structural* attribute, memoized on this element.
 
         Two reasons. Cost: every read here is a cross-process round trip,
         measured at 1.83 ms per node on a live Mac, and a single search asks for
         an element's role twice (`_build_predicate` asks, and `__repr__` asks
-        again when something is reported). Correctness: an attribute that
-        *identifies* an element cannot change while the element is the same
+        again when something is reported). Correctness: a structural attribute
+        -- the role, the subrole -- cannot change while the element is the same
         element, so remembering it is exact rather than an approximation. State
-        goes through `_state` instead, which never remembers.
+        goes through `_state` instead, which never remembers, and the
+        *mutable* identifying text (title, description) through `_live`,
+        which remembers only absence.
 
         An attribute an element does not publish is remembered as such, so the
         second question about it costs nothing -- measured: `-25205`
         (`kAXErrorAttributeUnsupported`) is the ordinary answer for the ordinary
         case, and it is not going to change while the element is alive.
-
-        A *retryable* failure is not remembered, which is the difference
-        `_AX_TRANSIENT` exists to draw: `-25200` and `-25204` describe this
-        attempt rather than the element, and an application busy inside its
-        own handler answers one of them with the attribute still perfectly
-        there. Latched like an unsupported one, a single busy answer left this
-        element's `name`, `role` and `description` empty for as long as the
-        wrapper lived -- a wrapper a script may well hold across the very wait
-        that was giving the application time to finish. So a transient code
-        returns the default *without* caching, and only an answer about the
-        element itself -- `-25205`, `-25212`, `-25202`, or the string a
-        refusing binding produces -- is worth remembering.
 
         Keyed by `str(attribute)` rather than by the attribute itself, which matters
         because the key is what the cache is worth: a binding that handed back a fresh
@@ -870,17 +857,66 @@ class Element:
         `str()` is its text.
         """
         key = str(attribute)
-        if key in self._unsupported:
-            return default
         if key in self._attributes:
             return self._attributes[key]
-        err, value = self._backend._copy(self.node, attribute)
-        if err in _AX_TRANSIENT:
-            return default
-        if err or value is None:
-            self._unsupported.add(key)
+        value = self._fetch(attribute)
+        if value is _UNREAD:
             return default
         self._attributes[key] = value
+        return value
+
+    def _live(self, attribute, default=None):
+        """A *mutable* identifying attribute, read fresh on every call.
+
+        The same error discipline as `_read`, with the value never
+        memoized. An AX title is not a fixed property of an element: a
+        toggle button's `kAXTitle` really does change from "Play" to
+        "Pause", and a window retitles itself with every document. Memoized
+        through `_read`'s per-wrapper cache, a held element answered its
+        first-read label forever -- `wait_until(lambda: btn.name ==
+        "Pause")` timed out on macOS while the identical script passed on
+        Linux and Windows, where the atspi/uia wrappers re-read every time.
+        The same staleness was fixed once before for the text/value read
+        (see `value`); this is the title's turn.
+
+        Absence is still remembered: an element that does not publish the
+        attribute at all (`-25205`) is structural, so the second question
+        costs nothing -- an empty title, by contrast, is a *value*, never
+        latched, and can become non-empty later.
+        """
+        value = self._fetch(attribute)
+        return default if value is _UNREAD else value
+
+    def _fetch(self, attribute):
+        """One attribute through the shared error discipline, or `_UNREAD`.
+
+        The core `_read` and `_live` share, so the two cannot drift on what
+        counts as an answer. `_UNREAD` -- not None, which is a value AX can
+        legitimately hold -- means there is nothing to report: the
+        attribute is latched unsupported, the answer was a transient
+        failure, or it was unsupported just now (latched for next time).
+
+        A *retryable* failure is not latched, which is the difference
+        `_AX_TRANSIENT` exists to draw: `-25200` and `-25204` describe this
+        attempt rather than the element, and an application busy inside its
+        own handler answers one of them with the attribute still perfectly
+        there. Latched like an unsupported one, a single busy answer left this
+        element's `name`, `role` and `description` empty for as long as the
+        wrapper lived -- a wrapper a script may well hold across the very wait
+        that was giving the application time to finish. So a transient code
+        answers `_UNREAD` *without* latching, and only an answer about the
+        element itself -- `-25205`, `-25212`, `-25202`, or the string a
+        refusing binding produces -- is worth remembering.
+        """
+        key = str(attribute)
+        if key in self._unsupported:
+            return _UNREAD
+        err, value = self._backend._copy(self.node, attribute)
+        if err in _AX_TRANSIENT:
+            return _UNREAD
+        if err or value is None:
+            self._unsupported.add(key)
+            return _UNREAD
         return value
 
     def _state(self, attribute, default=None):
@@ -911,11 +947,15 @@ class Element:
         Always a string: AX will hand back whatever type an application put
         there, and `_text_of` is where a title that is not text stops being a
         name rather than becoming a `TypeError` inside a search.
+
+        Read fresh (`_live`, not `_read`): a title is mutable -- Play
+        becomes Pause -- and a memoized one made a held element's name
+        permanently stale on this backend alone.
         """
         ax = self._ax
         own = _text_of(
-            self._read(ax.kAXTitleAttribute, "")
-            or self._read(ax.kAXDescriptionAttribute, "")
+            self._live(ax.kAXTitleAttribute, "")
+            or self._live(ax.kAXDescriptionAttribute, "")
         )
         if own:
             return own
@@ -941,9 +981,11 @@ class Element:
             return ""
         texts = []
         for child in self.children:
+            # _live for name's reason: a cell's text changes with the data
+            # behind it, and these children are freshly wrapped anyway.
             text = _text_of(
-                child._read(self._ax.kAXTitleAttribute, "")
-                or child._read(self._ax.kAXValueAttribute, "")
+                child._live(self._ax.kAXTitleAttribute, "")
+                or child._live(self._ax.kAXValueAttribute, "")
             )
             if text:
                 texts.append(text)
@@ -1054,12 +1096,13 @@ class Element:
         `kAXDescriptionAttribute` -- the same property `name` falls back to.
         The overlap is AX's rather than this module's: a Mac publishes one
         string for "what this control is for", and at-spi asks the question
-        twice. A string or nothing, for `name`'s reason.
+        twice. A string or nothing, for `name`'s reason -- and read fresh
+        (`_live`) for `name`'s reason too: applications rewrite these.
         """
         ax = self._ax
         return _text_of(
-            self._read(ax.kAXHelpAttribute, "")
-            or self._read(ax.kAXDescriptionAttribute, "")
+            self._live(ax.kAXHelpAttribute, "")
+            or self._live(ax.kAXDescriptionAttribute, "")
         )
 
     @property
@@ -1373,54 +1416,6 @@ class Element:
             "to toggle or select, so there is no accessible action to perform",
         )
 
-    def double_click(self, via=None):
-        """Double-click the element: locate it, then inject the gesture.
-
-        There is no accessible action to name here, the way `click` names one: a
-        double-click is a gesture on the pointer, and AX publishes actions for
-        widgets rather than gestures. So the element stays the locator and the
-        gesture falls back to the pointer, where this package's real
-        double_click lives -- on the Session, which is the only thing holding a
-        backend able to move one. Hence the delegation below, and hence
-        `_session`.
-
-        Needs `Capability.ELEMENT_GEOMETRY` on top of what `Session.double_click`
-        needs, since the rectangle has to be read to find the point, and the
-        pointer capabilities on top of that -- which come from `macquartz` on
-        this platform, not from this backend.
-        """
-        route = resolve_click_route(self, via)
-        if route == "action":
-            raise ElementNotActionable(
-                self.role,
-                self.name,
-                "no toolkit publishes a double-click action, so via='action' "
-                "has nothing to perform",
-            )
-        if route == "pointer":
-            require_click_route(self, "pointer")
-        if self._session is None:
-            raise PyGUITestError(
-                f"{self.name!r} carries no session to double-click through -- "
-                "it came from a backend directly rather than from a Session. "
-                "Use gui.double_click_element(element), or take the element "
-                "from the session instead: gui.button(...), gui.element(...), "
-                "gui.root_element()"
-            )
-        self._session.double_click_element(self)
-
-    def _bind_session(self, session):
-        """Record which Session handed this element out.
-
-        Named rather than left as a plain attribute, so that Session can offer
-        it to any element type without knowing which backend built it: an
-        element with no such method simply never gets a session, and
-        double_click is the only thing that notices. Elements made while walking
-        the tree pass on whatever their source carried, which is what keeps
-        `gui.root_element().child(...)` able to double_click.
-        """
-        self._session = session
-
     def focus(self):
         """Give the element keyboard focus.
 
@@ -1587,28 +1582,6 @@ class Element:
             "anywhere on the desktop"
         )
 
-    def options(self):
-        """The choices this dropdown or list offers, as Elements.
-
-        Menu items before list items, matching `atspi.Element.options` -- and an
-        empty list is a truthful answer about a popup whose menu has not been
-        opened, not a failure.
-        """
-        found = self.find(role=Role.MENU_ITEM_ROLES)
-        return found or self.find(role=Role.LIST_ITEM)
-
-    def find(self, role=None, name=None):
-        """Search this element's descendants by role and/or name.
-
-        Wrapped again here rather than handed back as the backend made them,
-        because a backend element carries no session: this passes its own on, so
-        `gui.root_element().child(...).double_click()` reaches the pointer the way
-        an element the session found does. `atspi.Element.find` and
-        `uia.Element.find` do the same thing with the same reason.
-        """
-        found = self._backend.find_elements(role=role, name=name, within=self)
-        return [Element(node.node, self._backend, self._session) for node in found]
-
     def child(self, role=None, name=None):
         """Return the first descendant matching role and/or name, or None."""
         matches = self.find(role=role, name=name)
@@ -1636,10 +1609,6 @@ class Element:
             if self._backend._same(node, self.node):
                 return True
         return False
-
-    def __repr__(self):
-        """The role and name, which is how an element is written in a script."""
-        return f"Element({self.role!r}, {self.name!r})"
 
 
 _DESKTOP_ROLE = "desktop frame"
@@ -2028,6 +1997,8 @@ class MacosBackend(GUIBackend):
         self._ax, self._quartz = _connection()
         self.environment = environment
         self.requested = bool(request)
+        self._snapshots = {}
+        """Window-server enumerations by kind -- see `_snapshot_or`."""
         self._trusted = bool(_macapi.accessibility_trusted())
         if self.requested and not self._trusted:
             self._trusted = bool(request_accessibility())
@@ -2122,6 +2093,29 @@ class MacosBackend(GUIBackend):
             )
         return screens
 
+    @property
+    def desktop_region_spans_desktop(self):
+        """Whether the main display is the whole desktop: one active display.
+
+        See `GUIBackend.desktop_region_spans_desktop`. `desktop_region`
+        below answers the main display -- the `screencapture` contract it
+        exists for -- so it spans the pointer's space only while that is
+        the only display. Counted live rather than cached, because
+        displays come and go mid-session. False on any failure to count:
+        an unreadable answer must widen the guard that asks (it steps
+        aside), never let a main-display bound refuse a real
+        second-display aim.
+        """
+        try:
+            err, _displays, count = self._quartz.CGGetActiveDisplayList(
+                _MAX_ACTIVE_DISPLAYS, None, None
+            )
+        except Exception:  # noqa: BLE001 - "cannot count" must widen the guard, not crash it
+            return False
+        if err or not count:
+            return False
+        return count == 1
+
     def desktop_region(self):
         """The main display in points: what `screencapture` with no region writes.
 
@@ -2177,33 +2171,35 @@ class MacosBackend(GUIBackend):
     def _snapshot_or(self, which):
         """One cached enumeration, refreshed when it is older than the deadline.
 
-        Each list keeps its own timestamp, and that is not bookkeeping: one clock
-        shared by two caches would let a refresh of one extend the other's
-        deadline, which shows up as a window list a quarter of a second staler
-        than it claims to be.
+        Each entry carries its own timestamp, and that is not bookkeeping:
+        one clock shared by two caches would let a refresh of one extend the
+        other's deadline, which shows up as a window list a quarter of a
+        second staler than it claims to be.
+
+        One dict rather than the four stringly-built attributes this used to
+        write through getattr/setattr -- `_forget_windows` had to hard-code
+        every name, fifty lines away, so a third enumeration kind (or a
+        rename) that missed its reset list would leave that cache alive
+        across a window write: exactly the stale-join failure
+        `_forget_windows` documents as measured. `clear()` cannot miss one.
         """
         now = time.monotonic()
-        stamp = f"_cache_{which}_at"
-        cached = getattr(self, f"_cache_{which}", None)
-        if (
-            cached is not None
-            and now - getattr(self, stamp, 0.0) < self._SNAPSHOT_SECONDS
-        ):
-            return cached
+        cached = self._snapshots.get(which)
+        if cached is not None and now - cached[1] < self._SNAPSHOT_SECONDS:
+            return cached[0]
         option = (
             self._quartz.kCGWindowListOptionOnScreenOnly
             if which == "onscreen"
             else self._quartz.kCGWindowListOptionAll
         ) | self._quartz.kCGWindowListExcludeDesktopElements
-        cached = list(
+        entries = list(
             self._quartz.CGWindowListCopyWindowInfo(
                 option, self._quartz.kCGNullWindowID
             )
             or []
         )
-        setattr(self, f"_cache_{which}", cached)
-        setattr(self, stamp, now)
-        return cached
+        self._snapshots[which] = (entries, now)
+        return entries
 
     def _all(self):
         """Every window the server knows, cached -- the lookup list.
@@ -2227,10 +2223,7 @@ class MacosBackend(GUIBackend):
         handle" for exactly this reason. Dropping both lists costs one enumeration
         per write, which is a price a caller who has just moved a window can afford.
         """
-        self._cache_onscreen = None
-        self._cache_onscreen_at = 0.0
-        self._cache_all = None
-        self._cache_all_at = 0.0
+        self._snapshots.clear()
 
     def _entry_for(self, handle):
         """The window server's entry for one window number, or None.
@@ -4008,14 +4001,12 @@ class MacosBackend(GUIBackend):
 def _contains(frame, x, y) -> bool:
     """Whether `(x, y)` falls inside an `(x, y, width, height)` rectangle.
 
-    Half-open on the far edges, the way every hit test in this package is: a
-    window at x = 100 with width 50 owns 100 to 149, and 150 belongs to
-    whatever is next to it. One helper because `window_at` and `_covering` ask
-    the same question of the same kind of rectangle, and an inclusive answer in
-    one of them would make a point on a seam belong to two surfaces at once.
+    `base.rect_contains` under this module's historical name: `window_at`
+    and `_covering` ask the same question of the same kind of rectangle,
+    and the edge-ownership rule they share with every other backend's hit
+    test now lives once, in base.py, for the reason its docstring gives.
     """
-    left, top, width, height = frame
-    return left <= x < left + width and top <= y < top + height
+    return rect_contains(frame, x, y)
 
 
 def _close(first, second, tolerance: int = 2) -> bool:

@@ -192,22 +192,38 @@ class TestAnUnreachableAimIsRefused(unittest.TestCase):
     `click_by_pointer`, while the gesture went on to read extents again --
     so the validated point and the injected point could differ.
 
-    **Only a single-output desktop is checked**, because `Screen` carries size
-    and deliberately not position. A second version summed the output sizes,
-    on the reasoning that no arrangement could exceed the sum -- wrong, as
-    sway, Hyprland and RandR all let an output sit at an explicit coordinate
-    with a gap before it: two 1920-wide outputs at x=0 and x=3000 make x=4000
-    reachable while the sum says 3840. With one output the coordinate space
-    *is* that output, from (0, 0), so the check runs there and steps aside
-    everywhere else.
+    **The multi-output bound is `desktop_region()`** -- the bounding box of
+    every output's own rectangle, origin included, which every
+    screens-reporting backend now answers. A second version summed the
+    output *sizes*, on the reasoning that no arrangement could exceed the
+    sum -- wrong, as sway, Hyprland and RandR all let an output sit at an
+    explicit coordinate with a gap before it: two 1920-wide outputs at x=0
+    and x=3000 make x=4000 reachable while the sum says 3840; the bounding
+    box contains that point, and the negative coordinates of an output
+    left of the primary too. Where no `desktop_region` answers (x11 by
+    design), the single-output `screens()` fallback still runs, and a
+    multi-output desktop with neither steps aside -- "cannot tell" must
+    not become "cannot click".
     """
 
     MEASURED = (242, 139, 656, 52013)
 
-    def _session(self, extents, screens=((1920, 1080),), screen_info=True):
+    def _session(
+        self,
+        extents,
+        screens=((1920, 1080),),
+        screen_info=True,
+        desktop_region=None,
+        spans_desktop=True,
+    ):
         session = pyguitest.Session(mock.Mock(), pyguitest.detect())
         session.extents = lambda element: extents
         session.screens = lambda: [_Screen(w, h) for w, h in screens]
+        # The backend is a Mock, whose desktop_region() would answer a
+        # Mock -- unreadable garbage the guard deliberately reads as
+        # "cannot tell". Pin the real answer under test instead.
+        session.backend.desktop_region = lambda: desktop_region
+        session.backend.desktop_region_spans_desktop = spans_desktop
         session.supports = lambda capability: (
             screen_info if capability is Capability.SCREEN_INFO else True
         )
@@ -254,6 +270,71 @@ class TestAnUnreachableAimIsRefused(unittest.TestCase):
         # there is no bound to judge against, and "cannot tell" must not
         # become "cannot click".
         session = self._session(self.MEASURED, screens=((1920, 1080), (1920, 1080)))
+        self.assertEqual(
+            session._element_center(self._element(), "click"), (570, 26145)
+        )
+
+    def test_desktop_region_bounds_a_multi_output_desktop(self):
+        # The guard used to step aside for every multi-output desktop --
+        # silently disabled on exactly the sessions 0.36.0 moved
+        # x11.screens() to report per-monitor -- while the backend's own
+        # desktop_region() carried the bound all along. The measured macOS
+        # document extent is refused on a dual-head desktop too.
+        session = self._session(
+            self.MEASURED,
+            screens=((1920, 1080), (1920, 1080)),
+            desktop_region=(0, 0, 3840, 1080),
+        )
+        with self.assertRaises(ElementNotActionable) as caught:
+            session._element_center(self._element(), "click")
+        self.assertIn("(570, 26145)", str(caught.exception))
+
+    def test_desktop_region_admits_an_output_left_of_the_primary(self):
+        # The case that sank the from-origin comparison: an output left of
+        # the primary puts real clicks at negative coordinates, and the
+        # bounding box's own origin contains them.
+        session = self._session(
+            (-900, 400, 200, 100),
+            screens=((1920, 1080), (1920, 1080)),
+            desktop_region=(-1920, 0, 3840, 1080),
+        )
+        self.assertEqual(session._element_center(self._element(), "click"), (-800, 450))
+
+    def test_desktop_region_admits_a_gap_layout(self):
+        # Two outputs at x=0 and x=3000: the box spans the gap, so a point
+        # on the far output passes -- looser than the truth, by design.
+        session = self._session(
+            (3900, 50, 200, 100),
+            screens=((1920, 1080), (1920, 1080)),
+            desktop_region=(0, 0, 4920, 1080),
+        )
+        self.assertEqual(session._element_center(self._element(), "click"), (4000, 100))
+
+    def test_a_region_that_under_covers_steps_the_guard_aside(self):
+        # The multi-display Mac: desktop_region keeps the screencapture
+        # contract (the main display alone), so with a second display
+        # attached the box under-covers and the backend's own
+        # desktop_region_spans_desktop says so. An aim right of the main
+        # display is a real click on the other one, not an off-desktop
+        # refusal -- unguarded there, like multi-output X11.
+        session = self._session(
+            (2000, 350, 200, 100),
+            desktop_region=(0, 0, 1920, 1080),
+            spans_desktop=False,
+        )
+        self.assertEqual(session._element_center(self._element(), "click"), (2100, 400))
+
+    def test_an_under_covering_region_never_falls_back_to_screens(self):
+        # macOS reports its one main display through screens() too, so a
+        # fall-through would rebuild the same under-covering bound from the
+        # single-output fallback -- the guard must return outright. The
+        # absurd measured rectangle passing is the deliberate cost.
+        session = self._session(
+            self.MEASURED,
+            screens=((1920, 1080),),
+            desktop_region=(0, 0, 1920, 1080),
+            spans_desktop=False,
+        )
         self.assertEqual(
             session._element_center(self._element(), "click"), (570, 26145)
         )

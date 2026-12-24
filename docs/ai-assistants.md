@@ -100,9 +100,10 @@ rules below are one shape of that mistake.
     `Screen.size`. Multi-monitor layouts and fractional scaling make any
     literal wrong somewhere.
 
-15. **`send_keys()` has a grammar.** `^` Ctrl, `%` Alt, `+` Shift, `#` Meta,
-    `{TAB}` and friends. For text that contains those characters literally,
-    use `quote_for_type()` or `type_text()`.
+15. **`send_keys()` has a grammar.** `^` Ctrl, `%` Alt, `+` Shift, `#` Super
+    (the Windows key; Command on macOS), `{TAB}` and friends. For text that
+    contains those characters literally, use `quote_for_type()` or
+    `type_text()`.
 
 16. **Prefer the accessibility layer over image matching.** `locate_image()`
     is real and useful, but it breaks on theme, font and scaling changes.

@@ -36,7 +36,6 @@ import contextlib
 import math
 import mmap
 import os
-import re
 import select
 import socket
 import struct
@@ -58,7 +57,12 @@ from ..png import write_rgb
 from .base import Screen, Window, check_region, fit_region, layout_region
 from .windows import WindowEvent, _WindowBackend
 
-__all__ = ["CosmicBackend", "HandshakeRefusalWarning", "connect_cosmic"]
+__all__ = [
+    "CosmicBackend",
+    "HandshakeRefusalWarning",
+    "connect_cosmic",
+    "wayland_layout_size",
+]
 
 _AF_UNIX: int = getattr(socket, "AF_UNIX", -1)
 """The Unix socket address family, looked up rather than named.
@@ -405,7 +409,17 @@ class _Output:
     sizing buffers and crops.
     """
 
-    __slots__ = ("height", "logical", "name", "scale", "transform", "width", "x", "y")
+    __slots__ = (
+        "height",
+        "logical",
+        "logical_pos",
+        "name",
+        "scale",
+        "transform",
+        "width",
+        "x",
+        "y",
+    )
 
     def __init__(self) -> None:
         self.x = 0
@@ -419,6 +433,17 @@ class _Output:
         half turns, 4-7 those flipped. The odd values exchange the axes, so
         the mode and the logical size are not measured the same way round --
         see `oriented_mode`."""
+        self.logical_pos: tuple[int, int] | None = None
+        """`xdg_output.logical_position`, or None where that protocol is absent.
+
+        The one honest origin source on compositors that leave
+        `wl_output.geometry`'s x/y at (0, 0) -- measured on sway (headless,
+        two outputs, one moved to (-1000, -50)): geometry reported both
+        origins as (0, 0) while `logical_position` carried the layout.
+        cosmic-comp fills both and they agree there, which is why an
+        earlier version discarded this event; `logical_x`/`logical_y`
+        prefer it exactly as `logical_width` prefers `logical_size`.
+        """
         self.logical: tuple[int, int] | None = None
         """`xdg_output.logical_size`, or None where that protocol is absent.
 
@@ -453,6 +478,25 @@ class _Output:
         return self.width, self.height
 
     @property
+    def logical_x(self) -> int:
+        """The origin's x in the global logical space, from xdg_output first.
+
+        See `logical_pos` for the compositor split this covers; the
+        fallback is `wl_output.geometry`'s x, which is the measured right
+        answer on cosmic-comp and the only answer without xdg_output.
+        """
+        if self.logical_pos is not None:
+            return self.logical_pos[0]
+        return self.x
+
+    @property
+    def logical_y(self) -> int:
+        """`logical_x`'s vertical twin, same sources."""
+        if self.logical_pos is not None:
+            return self.logical_pos[1]
+        return self.y
+
+    @property
     def logical_width(self) -> int:
         """The width in logical units, from xdg_output where it is offered.
 
@@ -476,7 +520,7 @@ class _Output:
         serve. What floor drops is a sliver narrower than one logical unit
         at the far edge -- an edge the buffer could not cover a whole
         logical pixel of anyway. Deliberately not the `round()` that
-        `kscreen._logical` and `windows._logical` use: those answer "what
+        `windows._logical` (shared by Hyprland and kscreen) uses: it answers "what
         does the compositor lay windows out in", measured, and nothing crops
         against them, where a size this one over-reports by a pixel would be
         a crop running past the end of the buffer. The `max` guards a
@@ -525,7 +569,7 @@ class _CosmicConnection:
     round-trip, so queries see the compositor's latest state.
     """
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, outputs_only: bool = False) -> None:
         self._sock = sock
         self._next_id = 1
         self._globals: dict[int, tuple[str, int]] = {}
@@ -544,7 +588,6 @@ class _CosmicConnection:
         self._capture_mgr = 0
         self._output_capture_mgr = 0
         self._toplevel_capture_mgr = 0
-        self._finished = False
         self._events: list[tuple[str, int]] = []
         """Window changes queued for `window_events` consumers -- only while
         `_subscribers` is nonzero. Every public read drives the dispatch loop,
@@ -553,7 +596,7 @@ class _CosmicConnection:
         that whole stale backlog as if it had just happened."""
         self._subscribers = 0
         """How many `window_events`/`wait_for_window` consumers are active."""
-        self._handshake()
+        self._handshake(outputs_only)
 
     # -- wire primitives ---------------------------------------------------
 
@@ -693,10 +736,24 @@ class _CosmicConnection:
             )
             self._xdg_outputs[xdg_id] = output_id
 
-    def _handshake(self) -> None:
+    def _handshake(self, outputs_only: bool = False) -> None:
         self._registry = self._allocate("wl_registry")
         self._send(_DISPLAY, _GET_REGISTRY, [("n", self._registry)])
         self._roundtrip()  # fills self._globals from the registry.global events
+
+        if outputs_only:
+            # The output half of the handshake alone -- wl_output and
+            # xdg_output are core/stable globals every compositor serves, so
+            # this path asks nothing COSMIC-specific and never raises over a
+            # missing toplevel protocol. What `wayland_layout_size` rides:
+            # the layout probe for a compositor with no CLI of its own.
+            self._bind_outputs()
+            self._bind_xdg_outputs()
+            # One round trip collects geometry/mode/scale and the xdg
+            # logical sizes: the events answer the binds just sent, so they
+            # are all ordered before the sync's done.
+            self._roundtrip()
+            return
 
         self._info = self._bind("zcosmic_toplevel_info_v1", 3)
         self._manager = self._bind("zcosmic_toplevel_manager_v1", 4)
@@ -914,8 +971,15 @@ class _CosmicConnection:
             handle = _Reader(payload).uint()
             self._toplevels[handle] = _Toplevel(self._outputs)
             self._record_event("new", handle)
-        elif opcode == _EFL_FINISHED:
-            self._finished = True
+        # _EFL_FINISHED -- the compositor saying this list object will emit
+        # no more events -- is read and discarded, the way the unhandled
+        # wl_output opcodes are. It used to set a `self._finished` flag that
+        # nothing anywhere read, which looked like handled staleness: a
+        # reader finding the flag could reasonably build on it, or assume
+        # the frozen `_toplevels` dict was being detected as stale
+        # somewhere, when in truth the event carries no work for this
+        # backend -- the records it already holds stay the best available
+        # answer either way.
 
     def _handle_foreign(self, object_id: int, opcode: int, payload: bytes) -> None:
         toplevel = self._toplevels[object_id]
@@ -986,17 +1050,22 @@ class _CosmicConnection:
     def _handle_xdg_output(self, object_id: int, opcode: int, payload: bytes) -> None:
         """Record the compositor's own logical size for one output.
 
-        `logical_position` is read and discarded: `wl_output.geometry`
-        already supplies the origin this backend corrects toplevel
-        coordinates with, and the two agree -- taking it from here as well
-        would be a second source for a value nothing disputes. Only the
-        size is wanted, because only the size has no other honest source at
-        a fractional scale.
+        `logical_position` is recorded too -- into `logical_pos`, never
+        onto `x`/`y`. This backend's own toplevel corrections stay on
+        `wl_output.geometry`'s origin, the source they were measured
+        against on cosmic-comp (where the two agree); what needs the xdg
+        spelling is `wayland_layout_size`, because sway leaves geometry's
+        x/y at (0, 0) and publishes the layout only here -- measured on a
+        headless two-output session, where discarding it read a moved
+        output as sitting at the corner.
         """
         output = self._outputs.get(self._xdg_outputs[object_id])
         if output is None:
             return
         reader = _Reader(payload)
+        if opcode == _ZXDG_OUT_LOGICAL_POSITION:
+            output.logical_pos = (reader.int_(), reader.int_())
+            return
         if opcode == _ZXDG_OUT_LOGICAL_SIZE:
             width, height = reader.int_(), reader.int_()
             # A compositor still settling an output can send 0 before the
@@ -1324,43 +1393,58 @@ class CosmicBackend(_WindowBackend):
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` appears.
 
-        Checks existing windows first, so one already open is not missed --
-        under a subscription established *before* that scan, so one that
-        appears during it is not missed either: the scan's own round-trip
-        drains the socket, and a "new" dispatched there lands after the
-        list the scan filters was effectively decided. Queued under this
-        outer subscription, it is waiting when the inner `window_events`
-        loop starts; subscribe-after-scan is the classic
-        appear-between-scan-and-subscribe race.
-
-        The *last* match among those, not the first, because
-        `Session.find_window` is `find_windows(...)[-1]` over this same
-        `windows()` list -- so taking the last is what makes a title several
-        windows share mean the same window through both calls. See
-        `win32.Win32Backend.wait_for_window`, where the convention is
-        written out in full.
+        `GUIBackend._wait_for_window_via_events` is the whole algorithm --
+        subscribe before scanning, last existing match first, a stale
+        backlog event rechecked before it is returned. The recheck is new
+        here: the hand copy this replaces had none at all, so a window
+        that opened and closed between the subscribe and the scan could be
+        handed back already gone -- the drift the shared template exists
+        to end, and `_still_open` below answers it for free from the
+        connection's own records. What stays this backend's own is in
+        `_opened_window_events`: the outer `_subscribe`/`_unsubscribe`
+        pair on the connection, and why the scan runs under it.
         """
-        self.require(Capability.WINDOW_EVENTS)
-        pattern = re.compile(title)
+        return self._wait_for_window_via_events(title, timeout)
+
+    def _opened_window_events(self, timeout=None):
+        """The eager subscription `_wait_for_window_via_events` scans under.
+
+        The outer `_conn._subscribe()` is what makes the template's scan
+        race-free on this backend: the scan's own round-trip drains the
+        socket, and a "new" dispatched there lands after the list the scan
+        filters was effectively decided -- queued under this outer
+        subscription, it is waiting when the inner `window_events` loop
+        starts. Closing the returned generator runs the inner stream's own
+        unsubscribe and then releases the outer hold, deterministically
+        rather than by garbage collection.
+        """
+        inner = self.window_events(timeout=timeout)
         self._conn._subscribe()
-        try:
-            existing = [w for w in self.windows() if pattern.search(w.title)]
-            if existing:
-                return existing[-1]
-            events = self.window_events(timeout=timeout)
+
+        def stream():
             try:
-                for event in events:
-                    if event.change in ("new", "title") and pattern.search(
-                        event.window.title
-                    ):
-                        return event.window
-                return None
+                yield None  # the priming sentinel, consumed below
+                yield from inner
             finally:
-                # Deterministically run the generator's own unsubscribe
-                # rather than leaving it to garbage collection.
-                events.close()
-        finally:
-            self._conn._unsubscribe()
+                inner.close()
+                self._conn._unsubscribe()
+
+        events = stream()
+        next(events)
+        return events
+
+    def _still_open(self, window, deadline=None):
+        """Whether the connection's own records still list `window` un-closed.
+
+        The liveness recheck `_wait_for_window_via_events` makes, answered
+        locally: `_toplevels` keeps a closed toplevel's record with its
+        `closed` flag set, so a backlog "new" naming a window that closed
+        during the scan reads False here -- with no round trip and no
+        deadline arithmetic, which is why this backend can afford the
+        recheck its hand-written wait never had.
+        """
+        toplevel = self._conn._toplevels.get(self._handle(window))
+        return toplevel is not None and not toplevel.closed
 
     def _refresh(self) -> None:
         self._conn._sync_toplevels()
@@ -1761,6 +1845,91 @@ class HandshakeRefusalWarning(UserWarning):
     """
 
 
+def _open_wayland_socket() -> socket.socket | None:
+    """A connected socket to the session's Wayland display, or None.
+
+    The socket half of `connect_cosmic`, factored out because
+    `wayland_layout_size` opens the identical connection for a handshake
+    that binds only outputs. None for anything a best-effort probe should
+    treat as "no Wayland here": no runtime dir, no socket file, a refused
+    connection.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        return None
+    display = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+    path = os.path.join(runtime, display)
+    if not os.path.exists(path):
+        return None
+    sock = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(DEFAULT_TIMEOUT)
+    try:
+        sock.connect(path)
+    except OSError:
+        sock.close()
+        return None
+    return sock
+
+
+def wayland_layout_size() -> tuple[int, int] | None:
+    """The layout's far corner in logical units -- `max(x + width)` -- or None.
+
+    The far corner rather than the bounding box's width and height, because
+    the consumer is `_screen_size` and its consumer is an injection surface
+    anchored at (0, 0): a uinput device declares absolute axes from 0 and
+    writes desktop coordinates straight through, so the span those axes
+    must cover is however far the layout reaches, not how wide it is. On
+    the normalized layouts compositors produce (origin at (0, 0)) the two
+    are the same number; an output pushed to an explicit negative position
+    (sway allows it) keeps its coordinates below zero out of any
+    0-anchored device's reach either way -- a pre-existing uinput
+    limitation this probe neither causes nor can repair, and
+    `desktop_region()` (origin included) is the answer for everything that
+    can carry one.
+
+    Compositor-agnostic: binds `wl_output` (core) and `zxdg_output_v1`
+    (stable, near-universal) over a short-lived connection of its own and
+    reads the layout every compositor must publish, so it answers on any
+    Wayland session at all -- which is the point. `_screen_size`'s per-CLI
+    probes have been caught incomplete twice (GNOME/KDE first, niri second),
+    and the wlroots family is open-ended: river, Wayfire and labwc are
+    classified WLROOTS and ship none of the three CLIs, so the uinput
+    device there was declared for the 1920x1080 constant and every
+    commanded pointer position landed at a scaled-off point. This is the
+    question asked of the protocol instead of of a tool list.
+
+    Logical units throughout: `_Output.x`/`y` are `wl_output.geometry`'s
+    global (logical) position and `logical_width`/`logical_height` prefer
+    `xdg_output.logical_size`, exact at fractional scales -- see `_Output`.
+
+    Best-effort like every `_screen_size` source: anything that goes wrong
+    is None, never a raise, because failing to build an input backend over
+    an unknown screen size is worse than the fallback constant.
+    """
+    sock = _open_wayland_socket()
+    if sock is None:
+        return None
+    try:
+        connection = _CosmicConnection(sock, outputs_only=True)
+    except (OSError, struct.error, ValueError, PyGUITestError):
+        sock.close()
+        return None
+    try:
+        outputs = [
+            output
+            for output in connection._outputs.values()
+            if output.logical_width and output.logical_height
+        ]
+        if not outputs:
+            return None
+        return (
+            max(output.logical_x + output.logical_width for output in outputs),
+            max(output.logical_y + output.logical_height for output in outputs),
+        )
+    finally:
+        connection.close()
+
+
 def connect_cosmic() -> CosmicBackend | None:
     """Connect to the Wayland socket and build a CosmicBackend, or None.
 
@@ -1776,20 +1945,8 @@ def connect_cosmic() -> CosmicBackend | None:
     failure to create or configure the socket at all still surfaces, as
     the `OSError` it is.
     """
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime:
-        return None
-    display = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
-    path = os.path.join(runtime, display)
-    if not os.path.exists(path):
-        return None
-
-    sock = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(DEFAULT_TIMEOUT)
-    try:
-        sock.connect(path)
-    except OSError:
-        sock.close()
+    sock = _open_wayland_socket()
+    if sock is None:
         return None
     try:
         connection = _CosmicConnection(sock)

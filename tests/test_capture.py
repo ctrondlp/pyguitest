@@ -625,8 +625,15 @@ class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
         self.calls = []
         from pyguitest.backends import capture as capture_module
 
+        # logical_envelope answers a region now -- (x, y, width, height),
+        # origin included -- while these tests reason purely about the
+        # scale arithmetic, so a plain size is normalised to a region at
+        # the corner here. Origin handling has its own tests below.
+        region = (
+            envelope if envelope is None or len(envelope) == 4 else (0, 0, *envelope)
+        )
         patched = mock.patch.object(
-            capture_module, "logical_envelope", return_value=envelope
+            capture_module, "logical_envelope", return_value=region
         )
         patched.start()
         self.addCleanup(patched.stop)
@@ -878,6 +885,23 @@ class TestAScaledCaptureIsCroppedInDevicePixels(unittest.TestCase):
             gui.capture(path=SHOT, region=(300, 10, 50, 30))
         self.assertIn("200x100", str(caught.exception))
 
+    def test_a_layout_off_the_origin_rebases_the_region(self):
+        # The envelope carries the layout's corner, which is the smallest
+        # origin rather than an assumed (0, 0) -- an output left of the
+        # primary puts it negative (see base.layout_region). Image pixel
+        # (0, 0) is that corner, so a region in absolute screen
+        # coordinates is translated onto it before any fit or scale;
+        # uncorrected, the crop came back a full output away from the
+        # rectangle asked for.
+        gui = self._backend(device_size=(400, 200), envelope=(-100, -50, 200, 100))
+        self.assertEqual(self._cropped(gui, (-90, -30, 50, 30)), "100x60+20+40")
+
+    def test_an_off_origin_layout_rebases_at_scale_one_too(self):
+        # The translation is about where the image starts, not about
+        # scaling, so it applies even where no scale conversion runs.
+        gui = self._backend(device_size=(200, 100), envelope=(-100, -50, 200, 100))
+        self.assertEqual(self._cropped(gui, (-90, -30, 50, 30)), "50x30+10+20")
+
     def test_import_scales_too_now_that_it_crops(self):
         # The second half of routing `import` through the crop path: it
         # gets the same scale conversion, where its own -crop flag had
@@ -909,22 +933,37 @@ class TestABorrowedEnvelope(unittest.TestCase):
         self.addCleanup(self.probed.stop)
 
     def test_a_lent_source_answers_where_the_probe_cannot(self):
-        with self.module.envelope_hint(lambda: (1280, 720)):
-            self.assertEqual(self.module.logical_envelope(), (1280, 720))
+        with self.module.envelope_hint(lambda: (0, 0, 1280, 720)):
+            self.assertEqual(self.module.logical_envelope(), (0, 0, 1280, 720))
 
-    def test_the_probe_wins_and_the_lent_source_is_never_called(self):
-        # DisplayConfig is multi-output aware where a lender may not be,
-        # so it answers first -- and the lender is not even asked, which
-        # is what keeps the desktop that already worked paying nothing.
-        asked = []
+    def test_the_lent_source_wins_and_the_probe_is_never_asked(self):
+        # The lender is the session's own authority, so it outranks the
+        # Mutter probe: inside a nested compositor on a GNOME host the
+        # session bus still answers for the HOST's Mutter, so probing it
+        # first converted a nested session's crop against the host
+        # desktop's layout -- and every non-GNOME session with PyGObject
+        # paid a doomed D-Bus probe per region crop besides.
+        self.probed.stop()
+        probe = mock.patch.object(
+            self.module._displayconfig, "layout_size", return_value=(1920, 1080)
+        )
+        with probe as asked_probe:
+            with self.module.envelope_hint(lambda: (0, 0, 1280, 720)):
+                self.assertEqual(self.module.logical_envelope(), (0, 0, 1280, 720))
+            asked_probe.assert_not_called()
+        self.probed.start()
+
+    def test_the_probe_answers_when_the_lender_has_nothing(self):
+        # A lender that answers None -- a SCREEN_INFO member with no
+        # desktop_region and several screens -- falls through to Mutter,
+        # normalised to the corner Mutter itself guarantees.
         self.probed.stop()
         with mock.patch.object(
             self.module._displayconfig, "layout_size", return_value=(1920, 1080)
         ):
-            with self.module.envelope_hint(lambda: asked.append(1)):
-                self.assertEqual(self.module.logical_envelope(), (1920, 1080))
+            with self.module.envelope_hint(lambda: None):
+                self.assertEqual(self.module.logical_envelope(), (0, 0, 1920, 1080))
         self.probed.start()
-        self.assertEqual(asked, [])
 
     def test_nothing_is_asked_until_an_envelope_is_actually_needed(self):
         # Lazy on purpose: `_grab` lends around every capture, region or
@@ -945,29 +984,29 @@ class TestABorrowedEnvelope(unittest.TestCase):
             self.assertIsNone(self.module.logical_envelope())
 
     def test_the_loan_is_taken_back_afterwards(self):
-        with self.module.envelope_hint(lambda: (1280, 720)):
+        with self.module.envelope_hint(lambda: (0, 0, 1280, 720)):
             pass
         self.assertIsNone(self.module.logical_envelope())
 
     def test_the_loan_is_taken_back_even_when_the_capture_raises(self):
         with contextlib.suppress(PyGUITestError):
-            with self.module.envelope_hint(lambda: (1280, 720)):
+            with self.module.envelope_hint(lambda: (0, 0, 1280, 720)):
                 raise PyGUITestError("the tool hung")
         self.assertIsNone(self.module.logical_envelope())
 
     def test_a_nested_loan_restores_the_outer_one(self):
         # Two composites in one process is ordinary, and a capture that
         # falls through from one member to the next lends again.
-        with self.module.envelope_hint(lambda: (1280, 720)):
-            with self.module.envelope_hint(lambda: (2560, 1440)):
-                self.assertEqual(self.module.logical_envelope(), (2560, 1440))
-            self.assertEqual(self.module.logical_envelope(), (1280, 720))
+        with self.module.envelope_hint(lambda: (0, 0, 1280, 720)):
+            with self.module.envelope_hint(lambda: (0, 0, 2560, 1440)):
+                self.assertEqual(self.module.logical_envelope(), (0, 0, 2560, 1440))
+            self.assertEqual(self.module.logical_envelope(), (0, 0, 1280, 720))
 
     def test_a_loan_on_one_thread_does_not_answer_another(self):
         # Thread-local, so two sessions capturing at once cannot be
         # answered with each other's desktop.
         seen = []
-        with self.module.envelope_hint(lambda: (1280, 720)):
+        with self.module.envelope_hint(lambda: (0, 0, 1280, 720)):
             thread = threading.Thread(
                 target=lambda: seen.append(self.module.logical_envelope())
             )

@@ -333,25 +333,9 @@ def _keysym_for_name(name: str) -> int:
     raise ValueError(f"unknown key name {name!r}")
 
 
-def _gio():
-    """Import Gio and GLib, or return None.
-
-    Same PyGObject dependency the atspi extra already needs -- see
-    docs/developers/adr-001-dependencies.md.
-    """
-    try:
-        import gi
-
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio, GLib
-    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
-        return None
-    return Gio, GLib
-
-
 def available():
     """Whether the library this backend needs is importable."""
-    return _gio() is not None
+    return _portalrequest.available()
 
 
 def _drain(fd, timeout=_CLIPBOARD_READ_TIMEOUT):
@@ -514,7 +498,7 @@ class PortalBackend(GUIBackend):
                 "new one when persistence is requested, so this would spend "
                 "the saved token and hand back None. Pass a persist_mode too."
             )
-        modules = _gio()
+        modules = _portalrequest.gio()
         if modules is None:
             raise BackendUnavailable(
                 "PyGObject is not installed; pip install 'pyguitest[atspi]' "

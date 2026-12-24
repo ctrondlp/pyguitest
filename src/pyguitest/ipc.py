@@ -744,8 +744,20 @@ class SwayCLI:
         return json.loads(self._runner(["swaymsg", "-t", "get_outputs", "-r"]))
 
     def run_command(self, command):
-        """Run a sway command string."""
-        return self._runner(["swaymsg", *command.split()])
+        """Run a sway command string.
+
+        `--` first, because a sway command can begin a word with a minus and
+        swaymsg parses its own options out of the whole argv with GNU getopt
+        -- which permutes, so it finds one anywhere. `move absolute position
+        -100 -50`, which `WindowBackend.move_window` builds for an output
+        laid out left of or above the origin, came back as `swaymsg: invalid
+        option -- '1'` and a usage dump; the socket transport, which sends
+        the string rather than an argv, was unaffected. Measured against
+        swaymsg 1.12: the same command with positive coordinates reaches the
+        socket lookup, with negative ones dies in argument parsing, and with
+        `--` in front reaches the socket lookup again.
+        """
+        return self._runner(["swaymsg", "--", *command.split()])
 
     def subscribe(self, events=("window",), deadline=None):
         """Start the subscription now, and return its event payloads.

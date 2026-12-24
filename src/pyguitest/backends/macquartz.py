@@ -319,9 +319,10 @@ _X11_KEYSYMS = {
     "Delete": "forwarddelete",
     "Super_L": "command",
     "Super_R": "rightcommand",
-    # Same physical key as Super, under the other name X11 gives it, and
-    # the one the *inherited* `MODIFIER_KEYS` maps `#` to -- so a caller who
-    # pressed that key by name rather than through `send_keys("#(...)")` got
+    # Same physical key as Super, under the other name X11 gives it (and
+    # the one the inherited `MODIFIER_KEYS` mapped `#` to before it moved
+    # to `Super_L`) -- a caller who pressed that key by name rather than
+    # through `send_keys("#(...)")` got
     # a refusal here while every other backend pressed it. Measured by
     # resolving all 45 documented names against all four backends' tables:
     # these two were the only names a backend refused while already

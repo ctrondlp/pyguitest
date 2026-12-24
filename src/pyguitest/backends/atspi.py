@@ -33,6 +33,7 @@ from ..errors import (
     BackendCallTimeout,
     BackendUnavailable,
     CapabilityUnsupported,
+    ElementGone,
     ElementNotActionable,
     ElementNotFound,
     PyGUITestError,
@@ -41,12 +42,15 @@ from ..roles import Role, canonical_role, spellings
 from ..session import SessionType
 from .base import (
     GUIBackend,
+    SharedElement,
     Window,
     click_by_pointer,
     numeric_value,
+    rect_contains,
     require_click_route,
     resolve_click_route,
 )
+from .base import matches_text as _matches_text
 
 __all__ = [
     "AtspiBackend",
@@ -121,6 +125,19 @@ _OVERLAY_ROLES = ("popup menu", "menu", "tool tip")
 under the control that opened them rather than exposed as a sibling of the
 frame. `_open_overlay_at` looks for one of these, open, to correct
 `_descend`'s answer when the frame's own point query cannot see it."""
+
+_OVERLAY_SURFACE_ROLES = ("popup menu", "tool tip")
+"""The overlay roles that ARE the floating surface, not just under one.
+
+`_ascent` counts these as crossing an overlay even when they are the asked
+node itself: a popup menu's or tool tip's own rectangle is the overlay's
+box in the overlay's space, exactly as unplaceable as its items'. `menu`
+is deliberately absent: GTK uses that role for the menubar SLOT that opens
+the popup, and the slot's own rectangle is in the window's plane and
+composes correctly -- measured live on GNOME, KDE and COSMIC, where the
+wayland capture check aims the opener by its extents and the menu opens.
+The popup hangs UNDER the slot, so everything inside it still crosses
+`menu` as an ancestor and refuses."""
 
 _APPLICATION_ROLE = "application"
 """The role of the node every toplevel hangs off -- what `_window_frame`
@@ -643,10 +660,19 @@ def _dogtail():
                 dogtail_config.config.logDebugToFile = False
             except Exception:  # noqa: BLE001,S110 - best-effort; the failure is handled here, not propagated
                 pass
-            from dogtail import predicate, tree
+            # tree alone, deliberately not dogtail.predicate: every search
+            # here builds a plain-function matcher (`_build_predicate`),
+            # which `Element.find` documents as the replacement for
+            # dogtail's predicate objects -- their constructor keyword,
+            # dispatch method and role spelling have all moved between
+            # dogtail versions. Importing and storing the module anyway
+            # left a live-looking `self._predicate` handle inviting the
+            # next search feature to be built on GenericPredicate,
+            # reintroducing exactly that cross-version breakage.
+            from dogtail import tree
     except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
         return None
-    return tree, predicate
+    return tree
 
 
 def available():
@@ -672,10 +698,27 @@ def _node_attr(node, attr, default=_NO_DEFAULT):
     hang completely, not just `find_elements`/`extents`/`get_process_id`.
     Routed through plain `getattr` rather than reimplemented per-property so
     every property gets the same protection without hand-wiring each one.
+
+    An application that dies between two reads surfaces here as a raw
+    `GLib.GError` out of the property's bus call -- measured live against a
+    Qt fixture dying mid-walk, where it escaped through `Element.role`
+    untyped. Translated to `ElementGone` when the message says the peer is
+    gone (`_GONE_SIGNATURES`); every other exception passes through
+    unchanged, including `BackendCallTimeout` for a call that never
+    returned at all. No liveness read first, unlike the action routes: a
+    property read never legitimately blocks on an application-modal
+    handler, so a dead-peer answer to one is already decisive.
     """
-    if default is _NO_DEFAULT:
-        return _run_bounded(_DEFAULT_CALL_TIMEOUT, getattr, node, attr)
-    return _run_bounded(_DEFAULT_CALL_TIMEOUT, getattr, node, attr, default)
+    try:
+        if default is _NO_DEFAULT:
+            return _run_bounded(_DEFAULT_CALL_TIMEOUT, getattr, node, attr)
+        return _run_bounded(_DEFAULT_CALL_TIMEOUT, getattr, node, attr, default)
+    except PyGUITestError:
+        raise
+    except Exception as exc:
+        if _is_gone(exc):
+            raise _element_gone(f"reading {attr!r}", exc) from exc
+        raise
 
 
 _CHECKABLE_ROLES = frozenset(
@@ -706,7 +749,7 @@ by it.
 """
 
 
-class Element:
+class Element(SharedElement):
     """One node of the accessible tree.
 
     Thin wrapper over a dogtail Node. Exposes the subset the Capability
@@ -998,10 +1041,13 @@ class Element:
                 # The same guard the synchronous route below gets, and for
                 # the same reason: GDBus reports an application that has
                 # gone as a no-reply too ("message recipient
-                # disconnected"), and that one must still raise.
-                if not _is_no_reply(exc) or not self._application_answers():
-                    raise
-                return
+                # disconnected"), and that one must still raise -- typed,
+                # where the message says the peer is gone outright.
+                if _is_no_reply(exc) and self._application_answers():
+                    return
+                if _is_gone(exc):
+                    raise _element_gone(f"DoAction {name!r}", exc) from exc
+                raise
             if dispatched is _Dispatch.REPLIED:
                 return
             if dispatched is _Dispatch.PENDING:
@@ -1018,9 +1064,12 @@ class Element:
             # hang signal it has always been.
             raise
         except Exception as exc:
-            if not _is_no_reply(exc) or not self._application_answers():
-                raise
-            # The action ran; its handler simply has not returned.
+            if _is_no_reply(exc) and self._application_answers():
+                # The action ran; its handler simply has not returned.
+                return
+            if _is_gone(exc):
+                raise _element_gone(f"DoAction {name!r}", exc) from exc
+            raise
 
     def _application_answers(self):
         """Whether this element's application is still serving AT-SPI.
@@ -1345,59 +1394,6 @@ class Element:
                 # the rung actually missing here.
                 raise ElementNotActionable(self.role, self.name) from error
 
-    def double_click(self, via=None):
-        """Double-click the element: locate it, then inject the gesture.
-
-        There is no accessible action to name here, the way `click` names
-        one. A double-click is a gesture on the pointer, and no toolkit
-        publishes one on the bus -- two `click()` calls are two bus round
-        trips, slower than any toolkit's double-click interval, so the pair
-        arrives as two single clicks and a double-clicked folder icon simply
-        does not open.
-
-        So the element stays the locator and the gesture falls back to the
-        pointer, where this package's real double_click lives. That happens
-        on the Session, which is the only thing holding a backend able to
-        move a pointer -- hence the delegation below, and hence `_session`.
-
-        Needs Capability.ELEMENT_GEOMETRY on top of what Session.double_click
-        needs, since the rectangle has to be read to find the point. Raises
-        PyGUITestError where `extents()` has no rectangle for this element,
-        which is what double_click_element raises, and where there is no
-        session to delegate to at all.
-        """
-        route = resolve_click_route(self, via)
-        if route == "action":
-            raise ElementNotActionable(
-                self.role,
-                self.name,
-                "no toolkit publishes a double-click action, so via='action' "
-                "has nothing to perform",
-            )
-        if route == "pointer":
-            require_click_route(self, "pointer")
-        if self._session is None:
-            raise PyGUITestError(
-                f"{self.name!r} carries no session to double-click through -- "
-                "it came from a backend directly rather than from a Session. "
-                "Use gui.double_click_element(element), or take the element "
-                "from the session instead: gui.button(...), gui.element(...), "
-                "gui.root_element()"
-            )
-        self._session.double_click_element(self)
-
-    def _bind_session(self, session):
-        """Record which Session handed this element out.
-
-        Named rather than left as a plain attribute, so that Session can
-        offer it to any element type without knowing which backend built
-        it: an element with no such method simply never gets a session, and
-        double_click is the only thing that notices. Elements made while
-        walking the tree pass on whatever their source carried, which is
-        what keeps `gui.root_element().child(...)` able to double_click.
-        """
-        self._session = session
-
     def focus(self):
         """Give the element keyboard focus.
 
@@ -1605,11 +1601,6 @@ class Element:
                     f"{', '.join(repr(name) for name in offered) or 'none'}"
                 ) from error
 
-    def options(self):
-        """The choices this dropdown or list offers, as Elements."""
-        found = self.find(role=Role.MENU_ITEM_ROLES)
-        return found or self.find(role=Role.LIST_ITEM)
-
     def find(self, role=None, name=None):
         """Search this element's descendants by role and/or name.
 
@@ -1658,10 +1649,6 @@ class Element:
                 return True
         return False
 
-    def __repr__(self):
-        """The role and name, which is how an element is written in a script."""
-        return f"Element({self.role!r}, {self.name!r})"
-
 
 if TYPE_CHECKING:
     from .base import Element as _ElementInterface
@@ -1675,18 +1662,6 @@ if TYPE_CHECKING:
         type error in whoever called it, a module away from the cause.
         """
         return element
-
-
-def _matches_text(value, wanted):
-    """Whether `value` satisfies `wanted`.
-
-    Exact match for a plain string, `.search()` for a compiled pattern --
-    mirrors the regex convention Session.find_window already uses for
-    window titles.
-    """
-    if isinstance(wanted, re.Pattern):
-        return wanted.search(value or "") is not None
-    return value == wanted
 
 
 def _node_state_names(node):
@@ -1956,6 +1931,15 @@ defined above `AtspiBackend`, so it cannot read the class attribute -- and
 """
 
 _DEFAULT_CALL_TIMEOUT = 20.0
+"""Default seconds a single AT-SPI call gets before `_run_bounded` treats it
+as hung rather than merely slow.
+
+Generous relative to this project's own documented AT-SPI costs elsewhere
+(a few seconds per `find_elements` walk over a ~130-element window -- see
+`spellings`'s docstring), so an ordinary slow call under load does not
+misfire into a false timeout; see `AtspiBackend.__init__`'s `call_timeout`
+for how to override it per session.
+"""
 
 _ACTIVATION_SETTLE = 1.0
 """Seconds `activate_window` waits for its own request to take effect.
@@ -1970,14 +1954,20 @@ verification a session pays is not felt.
 
 _ACTIVATION_POLL = 0.1
 """How often `activate_window` re-reads while waiting out the settle."""
-"""Default seconds a single AT-SPI call gets before `_run_bounded` treats it
-as hung rather than merely slow.
 
-Generous relative to this project's own documented AT-SPI costs elsewhere
-(a few seconds per `find_elements` walk over a ~130-element window -- see
-`spellings`'s docstring), so an ordinary slow call under load does not
-misfire into a false timeout; see `AtspiBackend.__init__`'s `call_timeout`
-for how to override it per session.
+_ACTIVATION_BURST = 10.0
+"""Seconds within which repeat misses on one window count as one attempt.
+
+`Session.focus_window` re-asks the same window up to five times, ~1.1s
+apart, inside a single call -- deliberately, to out-wait a manager that
+grants focus late. Each miss used to consume one of the withdrawal grace's
+two strikes, so one transiently refused window (focus-stealing prevention
+while another window held a grab) burned both ~2.2s into a single call and
+withdrew WINDOW_ACTIVATE for the whole session, with no reset. Misses on
+the *same* window inside this window of time are therefore the same
+attempt re-observed, not new evidence; a miss on another window, or on the
+same one after the burst has gone quiet, is independent and escalates.
+Sized to cover focus_window's whole default retry loop (~6s) with room.
 """
 
 
@@ -2013,6 +2003,50 @@ def _is_no_reply(exc):
     """Whether `exc` says an AT-SPI call got no reply, rather than a refusal."""
     text = str(exc).lower()
     return any(signature in text for signature in _NO_REPLY_SIGNATURES)
+
+
+_GONE_SIGNATURES = (
+    "message recipient disconnected",
+    "the application no longer exists",
+)
+"""Message fragments that mean the element's application has left the bus.
+
+The first is GDBus's wording for a peer that closed its connection mid-call
+-- measured live against a Qt fixture dying between two reads of a walk.
+The second is libatspi's own, present verbatim in the library (checked
+against libatspi 2.62), for a call on an accessible whose application the
+registry no longer knows. Matched on the message rather than the exception
+type for the reason `_NO_REPLY_SIGNATURES` gives: the type that arrives is
+dogtail's or GLib's, neither importable here without making this file
+require them, while the error texts come from GDBus/libatspi and are
+stable.
+
+A subset of what `_is_no_reply` matches on purpose: a disconnect IS a
+no-reply, and the action route must keep treating it as one first (a
+handler can legitimately block while its application lives on). These
+signatures answer the narrower question asked only once that route has
+established nobody is answering: did the call fail because the application
+is *gone*, as against merely wedged (`BackendCallTimeout`'s territory)."""
+
+
+def _is_gone(exc):
+    """Whether `exc` says the application behind a node has left the bus."""
+    text = str(exc).lower()
+    return any(signature in text for signature in _GONE_SIGNATURES)
+
+
+def _element_gone(what, exc):
+    """A typed `ElementGone` for `what`, carrying the bus's own words.
+
+    One composer so the read path (`_node_attr`) and the action routes
+    raise the same sentence, and a caller grepping a failure sees the
+    original D-Bus text without having to unwrap `__cause__`.
+    """
+    return ElementGone(
+        f"{what}: this element's application has left the accessibility "
+        f"bus -- it crashed, exited, or the bus dropped it for not "
+        f"replying ({exc})"
+    )
 
 
 _ACTION_SETTLE = 1.5
@@ -2455,8 +2489,8 @@ class AtspiBackend(GUIBackend):
         are the same number, so this only diverges for a caller that
         overrides it.
         """
-        modules = _dogtail()
-        if modules is None:
+        tree = _dogtail()
+        if tree is None:
             if not a11y_bus_reachable():
                 raise BackendUnavailable(
                     "the accessibility bus did not answer (the address "
@@ -2471,7 +2505,7 @@ class AtspiBackend(GUIBackend):
             raise BackendUnavailable(
                 "dogtail is not installed; pip install 'pyguitest[atspi]'"
             )
-        self._tree, self._predicate = modules
+        self._tree = tree
         self.environment = environment
         self._window_geometry_source: Any = None
         self._call_timeout = call_timeout
@@ -2479,13 +2513,17 @@ class AtspiBackend(GUIBackend):
         # application, asked once per session and remembered -- see that
         # method.
         self._app_coords_verified: dict[int, bool] = {}
-        self._activation_missed_once = False
-        """Whether one activation has already failed its read-back.
+        self._activation_first_miss: tuple[Any, float] | None = None
+        """The window and time of the activation miss on record, if any.
 
-        The capability is withdrawn on the *second* miss, not the first: a
-        slow manager or a one-off focus-stealing refusal should not take
-        WINDOW_ACTIVATE down for the session off a single read, and the
-        latch has no reset. See `activate_window`.
+        The capability is withdrawn on a second *independent* miss, never
+        the first: a slow manager or a one-off focus-stealing refusal
+        should not take WINDOW_ACTIVATE down for the session off a single
+        read, and the latch has no reset. Independent means another window,
+        or the same window after the retry burst has gone quiet --
+        `Session.focus_window` re-asks the same window every ~1.1s inside
+        one call, and counting those retries as evidence burned the whole
+        grace ~2.2s into a single transient refusal. See `activate_window`.
         """
         self._activation_verified = False
         """Whether `activate_window` has already been seen to work here.
@@ -2573,7 +2611,14 @@ class AtspiBackend(GUIBackend):
         return CapabilitySet(caps)
 
     def _window_frame(self, node):
-        """`node`'s toplevel: the node every rectangle of its window hangs off.
+        """`node`'s toplevel alone; `_ascent` for the walk's other finding."""
+        frame, _crossed = self._ascent(node)
+        return frame
+
+    def _ascent(self, node):
+        """`node`'s toplevel, and whether the walk crossed an overlay.
+
+        The toplevel is the node every rectangle of its window hangs off.
 
         The nearest ancestor with a window role, or -- where no ancestor
         carries one -- the application's direct child `node` sits under,
@@ -2595,30 +2640,85 @@ class AtspiBackend(GUIBackend):
         `.roleName` and `.parent` are live bus round trips of exactly the
         shape `_run_bounded` exists for, and bounding each separately would
         pay for a worker thread per level of the tree.
+
+        `crossed` is True where the walk met one of `_OVERLAY_ROLES`
+        STRICTLY ABOVE `node` -- a menu, popup menu or tool tip the toolkit
+        renders as its own surface while hanging it, accessibility-wise,
+        under the control that opened it -- or where `node` itself is one
+        of `_OVERLAY_SURFACE_ROLES`, the roles that ARE the floating
+        surface. A role-`menu` node asked about directly does NOT count:
+        GTK uses that role for the menubar slot that OPENS the popup, and
+        the slot's own rectangle is in the window's plane -- measured live
+        on GNOME, KDE and COSMIC, where the capture check clicks the
+        opener's extents center and the menu opens; refusing it broke that
+        check. The slot's children still cross `menu` as an ancestor. The
+        one walk answers both questions, because the second is only ever
+        asked about geometry the first anchors: see `_placed_extents` for
+        what a GTK overlay does to window-relative coordinates.
         """
 
         def ascend():
             frame = node
+            crossed = False
+            asked_node = True
             for _ in range(_MAX_DEPTH + 1):
-                if frame.roleName in Role.WINDOW_ROLES:
-                    return frame
+                role_name = frame.roleName
+                if role_name in Role.WINDOW_ROLES:
+                    return frame, crossed
+                if role_name in _OVERLAY_ROLES and (
+                    not asked_node or role_name in _OVERLAY_SURFACE_ROLES
+                ):
+                    # A popup menu or tool tip counts even as the asked
+                    # node: its own rectangle is the overlay's box in the
+                    # overlay's space, exactly as unplaceable as its
+                    # items'. A `menu` only counts as an ancestor -- asked
+                    # directly it is GTK's menubar slot, in the window's
+                    # plane (see the docstring).
+                    crossed = True
+                asked_node = False
                 try:
                     parent = frame.parent
                 except Exception:  # noqa: BLE001 - a reaped node has no parent
-                    return None
+                    return None, crossed
                 if parent is None:
-                    return None
+                    return None, crossed
                 if parent.roleName == _APPLICATION_ROLE:
-                    return frame
+                    return frame, crossed
                 frame = parent
-            return None
+            return None, crossed
 
         try:
             return _run_bounded(self._call_timeout, ascend)
         except BackendCallTimeout:
             raise
         except Exception:  # noqa: BLE001 - a reaped node cannot be walked up from
-            return None
+            return None, False
+
+    def _gtk_toolkit(self, node):
+        """Whether `node`'s application says it is GTK, read bounded.
+
+        The gate on the overlay refusal in `_placed_extents`, because the
+        failure is GTK's: Qt translates an overlay's coordinates into the
+        frame's space and composes correctly (measured on GNOME and KDE).
+        Unreadable -- no application node, a toolkit that will not answer --
+        is False: an unverifiable toolkit keeps the composed answer rather
+        than refusing on a guess, which is this module's usual direction
+        for "cannot tell".
+        """
+
+        def read():
+            application = node.get_application()
+            if application is None:
+                return ""
+            return application.get_toolkit_name() or ""
+
+        try:
+            toolkit = _run_bounded(self._call_timeout, read)
+        except BackendCallTimeout:
+            raise
+        except Exception:  # noqa: BLE001 - an unknowable toolkit is not GTK
+            return False
+        return toolkit.strip().lower().startswith("gtk")
 
     def _source_rects(self, frame, size=None):
         """Every rectangle the geometry source has for `frame`, best first.
@@ -2977,7 +3077,36 @@ class AtspiBackend(GUIBackend):
         rect = self._raw_extents(node, window=True)
         if rect is None:
             return None
-        frame = self._window_frame(node)
+        frame, crossed_overlay = self._ascent(node)
+        if crossed_overlay and self._gtk_toolkit(node):
+            # GTK renders a menu, popup menu or tool tip as its own surface
+            # while hanging it, accessibility-wise, under the control that
+            # opened it -- so the walk above anchors to the main frame while
+            # GTK answers the node's "window" rectangle in the OVERLAY's
+            # space. Composed, that is confidently wrong by the popup's
+            # whole offset: measured on GNOME Wayland, a menu item placed
+            # ABOVE its own window's top edge, and a harness click aimed by
+            # it landed on nothing. The two spaces cannot be told apart
+            # geometrically (the wrong answer still intersects the frame's
+            # box, like any half-scrolled child), so GTK's overlays refuse
+            # typed -- the same honesty COSMIC's two-window listing already
+            # forces for its popups. Qt translates overlay coordinates into
+            # the frame's own space (measured correct on GNOME, KDE), so
+            # only GTK is refused.
+            size = f"{rect[2]}x{rect[3]}"
+            raise CapabilityUnsupported(
+                Capability.ELEMENT_GEOMETRY,
+                self.name,
+                "this element sits in a GTK menu or tool tip, whose AT-SPI "
+                "rectangle is reported in the overlay's own coordinates "
+                "while the overlay hangs under the control that opened it "
+                "-- composed against the window's origin the answer is "
+                "wrong by the popup's whole offset (measured on GNOME "
+                "Wayland: a menu item placed above its own window). The "
+                f"element itself is fine: its size is {size}. Drive it "
+                "through its accessible action or the keyboard instead of "
+                "a coordinate",
+            )
         origin = None if frame is None else self._window_origin(frame)
         if origin is None:
             size = f"{rect[2]}x{rect[3]}"
@@ -3599,12 +3728,12 @@ class AtspiBackend(GUIBackend):
         return None
 
     def _covers(self, node, x, y, window=False):
-        """Whether the node's own rectangle contains the point, in one space."""
-        rect = self._raw_extents(node, window=window)
-        if rect is None:
-            return False
-        left, top, width, height = rect
-        return left <= x < left + width and top <= y < top + height
+        """Whether the node's own rectangle contains the point, in one space.
+
+        `base.rect_contains`, so the half-open edge-ownership rule every
+        hit test shares lives once.
+        """
+        return rect_contains(self._raw_extents(node, window=window), x, y)
 
     def _area(self, node, window=False):
         """How much screen the node covers. Only asked of a node that does."""
@@ -4047,10 +4176,6 @@ class AtspiBackend(GUIBackend):
             ) from exc
         return pyatspi
 
-    def _state_active(self):
-        """The pyatspi constant marking an active window."""
-        return self._pyatspi(Capability.WINDOW_STATE).STATE_ACTIVE
-
     def activate_window(self, window):
         """Give a window keyboard focus, and check that it took.
 
@@ -4103,25 +4228,54 @@ class AtspiBackend(GUIBackend):
                 # call in this file, leaving the verification pending.
                 raise
             except PyGUITestError:
-                # No way to witness it from here *at all* -- WINDOW_STATE
-                # refused, say -- which will not change later. Not evidence
-                # either way, so the claim is left exactly as it was.
-                self._activation_verified = True
+                # The reader failed mid-poll. This is demonstrably
+                # *transient*: reaching this loop at all required
+                # `_already_active` to have just read `active_window()`
+                # successfully (that is what made `was_active` a definite
+                # False), so a refusal now -- an application accessible
+                # reaped mid-listing, a wrapped D-Bus hiccup -- describes
+                # this read, not the mechanism. This used to latch
+                # `_activation_verified = True` on the reasoning that
+                # WINDOW_STATE "will not change later", which disabled the
+                # read-back forever on wrong evidence: a grabFocus that
+                # moves nothing became a silent no-op for the rest of the
+                # session with WINDOW_ACTIVATE still declared -- the exact
+                # pre-0.37.0 defect the verification exists to refuse. Not
+                # evidence either way, so the claim is left exactly as it
+                # was, verification pending for the next activation.
                 return
             if self._is_same_window(active, window):
                 self._activation_verified = True
+                # A verified success is also proof the mechanism works, so
+                # any miss on record describes a window that refused, not a
+                # broken lever -- the grace starts over.
+                self._activation_first_miss = None
                 return
             if time.monotonic() >= deadline:
                 break
             time.sleep(_ACTIVATION_POLL)
-        # Not latched on the first miss. A manager that is merely slow, or
-        # one refusing this activation under focus-stealing prevention,
-        # would otherwise withdraw the capability for the session off a
-        # single one-second read -- and the latch has no reset. The
-        # measured desktops answer this way every time, so a condition that
-        # is real shows up again on the next attempt.
-        if not self._activation_missed_once:
-            self._activation_missed_once = True
+        # Not latched on the first miss, nor on a repeat of the *same* miss.
+        # A manager that is merely slow, or one refusing this activation
+        # under focus-stealing prevention, would otherwise withdraw the
+        # capability for the session off a single one-second read -- and the
+        # latch has no reset. The measured desktops answer this way every
+        # time, so a condition that is real shows up again on the next
+        # *independent* attempt: another window, or this one after the
+        # retry burst has gone quiet (see _ACTIVATION_BURST -- counting
+        # focus_window's own same-window retries burned both strikes inside
+        # one call).
+        now = time.monotonic()
+        first = self._activation_first_miss
+        same_burst = (
+            first is not None
+            and self._is_same_window(first[0], window)
+            and now - first[1] < _ACTIVATION_BURST
+        )
+        if first is None or same_burst:
+            # The burst clock restarts on every same-window miss, so a long
+            # focus_window(attempts=...) loop stays one attempt however
+            # long it runs.
+            self._activation_first_miss = (window, now)
             # A plain `PyGUITestError`, deliberately not `CapabilityUnsupported`:
             # `Session.focus_window` reads that type as "asking is impossible"
             # and returns False without spending its remaining `attempts`,
@@ -4134,8 +4288,8 @@ class AtspiBackend(GUIBackend):
                 f"did not become active within {_ACTIVATION_SETTLE:g}s. A "
                 "frame is not a focusable widget and AT-SPI has no "
                 "window-manager authority, so this may be the desktop "
-                "refusing outright -- retryable, and asked once more before "
-                "the capability is withdrawn"
+                "refusing outright -- retryable, and the capability is only "
+                "withdrawn after an independent attempt misses too"
             )
         self._activation_broken = True
         raise CapabilityUnsupported(
@@ -4226,10 +4380,10 @@ class AtspiBackend(GUIBackend):
             # what _screen_coords_trustworthy already decided); any failure
             # actually reading them is an availability problem, not a
             # Wayland-honesty one, so *every* exception from this pair of
-            # calls gets the same typed treatment as the missing-pyatspi case
-            # in _state_active, with the original error kept in the message
-            # since which of ponytail's failure modes this is matters for
-            # fixing it.
+            # calls gets the same typed treatment `_pyatspi` gives a
+            # missing or broken pyatspi, with the original error kept in
+            # the message since which of ponytail's failure modes this is
+            # matters for fixing it.
             # Stop claiming it. `_screen_coords_trustworthy` answers the
             # X11-versus-Wayland question and nothing about whether this
             # reader runs, so the declaration was made on the wrong

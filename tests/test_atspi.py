@@ -24,6 +24,7 @@ from pyguitest.errors import (
     BackendCallTimeout,
     BackendUnavailable,
     CapabilityUnsupported,
+    ElementGone,
     ElementNotActionable,
     ElementNotFound,
     PyGUITestError,
@@ -1379,23 +1380,70 @@ class TestWindows(AtspiTestCase):
         # ...and it was really asked, rather than refused up front.
         self.assertTrue(self.frame.focused)
 
-    def test_a_grab_that_does_not_activate_withdraws_on_the_second_miss(self):
+    def test_a_grab_that_does_not_activate_withdraws_on_an_independent_miss(self):
         # So a composite re-routes to a member that can carry it out, which
-        # in the fleet's matrix is the compositor backend or x11. The second
-        # miss and not the first: a slow manager, or focus-stealing
-        # prevention refusing once, must not take the capability down for
-        # the session off a single one-second read.
+        # in the fleet's matrix is the compositor backend or x11. The
+        # second *independent* miss and not the first: a slow manager, or
+        # focus-stealing prevention refusing once, must not take the
+        # capability down for the session off a single one-second read.
+        # Independent means the same window after the retry burst has gone
+        # quiet (forced here by zeroing the burst) or another window --
+        # see the burst test below for the same-window retries that must
+        # NOT count.
+        from pyguitest.backends import atspi
+
         gui = self.backend()
         self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
         self.frame.activates_on_grab = False
         with self.assertRaises(PyGUITestError) as first:
             gui.activate_window(gui.windows()[0])
-        self.assertIn("asked once more", str(first.exception))
+        self.assertIn("independent attempt", str(first.exception))
         self.assertNotIsInstance(first.exception, CapabilityUnsupported)
         self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
-        with self.assertRaises(CapabilityUnsupported):
-            gui.activate_window(gui.windows()[0])
+        with mock.patch.object(atspi, "_ACTIVATION_BURST", 0.0):
+            with self.assertRaises(CapabilityUnsupported):
+                gui.activate_window(gui.windows()[0])
         self.assertNotIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_same_window_retries_inside_the_burst_never_withdraw(self):
+        # `Session.focus_window` re-asks the same window up to five times,
+        # ~1.1s apart, inside a single call -- deliberately, to out-wait a
+        # manager that grants focus late. Each retry used to consume one of
+        # the grace's two strikes, so one transiently refused window
+        # (focus-stealing prevention while another window held a grab)
+        # burned both ~2.2s into one call and withdrew WINDOW_ACTIVATE for
+        # the whole session, with no reset.
+        from pyguitest.backends import atspi
+
+        gui = self.backend()
+        self.frame.activates_on_grab = False
+        window = gui.windows()[0]
+        with mock.patch.object(atspi, "_ACTIVATION_SETTLE", 0.0):
+            for _ in range(4):
+                with self.assertRaises(PyGUITestError) as raised:
+                    gui.activate_window(window)
+                self.assertNotIsInstance(raised.exception, CapabilityUnsupported)
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
+
+    def test_a_verified_activation_resets_the_miss_on_record(self):
+        # A success between misses proves the mechanism works, so the miss
+        # on record described a window that refused, not a broken lever --
+        # the grace starts over rather than carrying the old strike.
+
+        gui = self.backend()
+        window = gui.windows()[0]
+        self.frame.activates_on_grab = False
+        with self.assertRaises(PyGUITestError):
+            gui.activate_window(window)
+        self.frame.activates_on_grab = True
+        gui.activate_window(window)  # verifies, and clears the record
+        self.assertIsNone(gui._activation_first_miss)
+        self.frame.activates_on_grab = False
+        self.frame.state_set = []
+        gui.activate_window(window)
+        # Verified once, the read-back is skipped from then on -- so no
+        # new miss can even be recorded; the capability stands.
+        self.assertIn(Capability.WINDOW_ACTIVATE, gui.capabilities)
 
     def test_an_already_active_target_does_not_verify_the_mechanism(self):
         """A request that establishes no transition is not evidence.
@@ -1572,6 +1620,98 @@ class _RaisingNameNode(FakeNode):
     @name.setter
     def name(self, value):
         self._name = value
+
+
+class _GoneRoleNode(FakeNode):
+    """A node whose application died between the find and this read.
+
+    What libatspi hands back then is a GLib.GError whose message carries
+    GDBus's dead-peer wording -- the exact text measured live on Linux
+    Mint when the Qt fixture died mid-walk. A plain Exception stands in
+    for the GError: the translation matches on the message on purpose
+    (see `_GONE_SIGNATURES`), so the test must not depend on gi either.
+    """
+
+    @property
+    def roleName(self):
+        raise Exception(  # the raw, untyped shape GLib hands back
+            "atspi_error: Message recipient disconnected from message bus "
+            "without replying (1)"
+        )
+
+    @roleName.setter
+    def roleName(self, value):
+        self._role_name = value
+
+
+class _DefunctNameNode(FakeNode):
+    """The libatspi flavor: a defunct accessible's read fails typed too."""
+
+    @property
+    def name(self):
+        raise Exception(  # the raw, untyped shape GLib hands back
+            "atspi_error: The application no longer exists"
+        )
+
+    @name.setter
+    def name(self, value):
+        self._name = value
+
+
+class TestADeadApplicationRaisesTyped(AtspiTestCase):
+    """An application leaving the bus mid-read surfaces as ElementGone.
+
+    Measured live (Linux Mint, Qt fixture under host load): the raw
+    GLib.GError escaped through `Element.role` untyped, so the caller
+    could not tell a crashed application from a bug in its own harness
+    without parsing D-Bus error text. Every simple property funnels
+    through `_node_attr`, so the two flavors -- GDBus's disconnect and
+    libatspi's defunct wording -- cover the surface.
+    """
+
+    def test_a_disconnected_peer_types_the_role_read(self):
+        node = _GoneRoleNode("x", "push button")
+        with self.assertRaises(ElementGone) as ctx:
+            self.atspi.Element(node).role
+        self.assertIn("left the accessibility bus", str(ctx.exception))
+        self.assertIn("Message recipient disconnected", str(ctx.exception))
+
+    def test_a_defunct_application_types_the_name_read(self):
+        node = _DefunctNameNode("x", "push button")
+        with self.assertRaises(ElementGone):
+            self.atspi.Element(node).name
+
+    def test_element_gone_is_a_pyguitest_error(self):
+        # A harness already catching PyGUITestError keeps catching this.
+        self.assertTrue(issubclass(ElementGone, PyGUITestError))
+
+    def test_an_unrelated_read_failure_still_passes_through_raw(self):
+        # Only the dead-peer shapes are translated; anything else out of a
+        # property read is a real error and must keep its type.
+        node = _RaisingNameNode("x", "frame")
+        with self.assertRaises(RuntimeError):
+            self.atspi.Element(node).name
+
+    def test_a_dead_peer_types_the_action_route(self):
+        # The named-action route re-raised the raw GError too when the
+        # liveness read said nobody was answering.
+        node = FakeNode(name="Go", role="push button", actions={"Press": {}})
+
+        def dead(_name):
+            raise Exception(  # the raw, untyped shape GLib hands back
+                "Message recipient disconnected from message bus without replying (1)"
+            )
+
+        node.doActionNamed = dead
+        element = self.atspi.Element(node)
+        with (
+            mock.patch.object(
+                self.atspi.Element, "_application_answers", return_value=False
+            ),
+            self.assertRaises(ElementGone) as ctx,
+        ):
+            element.click()
+        self.assertIn("DoAction", str(ctx.exception))
 
 
 class TestWindowsBoundedReads(AtspiTestCase):
@@ -2992,6 +3132,91 @@ class TestWaylandPlacement(AtspiTestCase):
         button = gui.find_element(name=name)
         with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
             return gui.extents(button)
+
+    def _menu_tree(self, toolkit):
+        """A frame whose menubar opens a menu: the GTK overlay shape.
+
+        Modeled as GTK3 exposes it live: the menubar's child is the opener
+        itself, role `menu` (not `menu item`), and the popup's items hang
+        DIRECTLY under that node with no separate popup node and NO
+        window-role node between them and the frame. The application
+        answers `toolkit` for its toolkit name.
+        """
+        item = FakeNode("Do Thing", "menu item", position=(6, 6), size=(120, 26))
+        opener = FakeNode("Actions", "menu", [item], (8, 30), (66, 26))
+        bar = FakeNode("", "menu bar", [opener], (0, 28), (420, 30))
+        ok = FakeNode("OK", "push button", position=(8, 70), size=(80, 30))
+        frame = FakeNode("census", "frame", [bar, ok], (0, 0), _FIXTURE_FRAME_SIZE)
+        self.install(frame)
+        app = self.atspi_tree_root.children[0]
+        app.get_toolkit_name = lambda: toolkit
+        for node in (item, opener, bar, ok, frame):
+            node.get_application = lambda app=app: app
+        return item
+
+    def test_a_gtk_menu_item_refuses_rather_than_composing_wrong(self):
+        # GTK renders the menu as its own surface while hanging it under
+        # the opener, and answers the item's "window" rectangle in the
+        # OVERLAY's space -- composed against the frame's origin it was
+        # measured wrong by the popup's whole offset (GNOME Wayland: a menu
+        # item placed above its own window). Refused typed, like COSMIC's
+        # two-window listing already forces for its popups.
+        self._menu_tree("GTK")
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            self.placed(source, name="Do Thing")
+        self.assertIn("GTK menu", str(caught.exception))
+        self.assertIn("accessible action", str(caught.exception))
+
+    def test_a_qt_menu_item_still_composes(self):
+        # Qt translates an overlay's coordinates into the frame's own space
+        # (measured correct on GNOME and KDE), so only GTK is refused.
+        self._menu_tree("Qt")
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        self.assertEqual(self.placed(source, name="Do Thing"), (106, 106, 120, 26))
+
+    def test_a_gtk_menubar_opener_is_not_an_overlay(self):
+        # The opener itself -- GTK gives the menubar slot role `menu` --
+        # sits in the frame's own plane: asked about directly it composes,
+        # even though everything hanging UNDER it refuses. Measured live on
+        # GNOME, KDE and COSMIC: the wayland capture check aims the opener
+        # by its extents center and the menu opens; refusing it broke the
+        # check (the role only counts as an ANCESTOR).
+        self._menu_tree("GTK")
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        self.assertEqual(self.placed(source, name="Actions"), (108, 130, 66, 26))
+
+    def test_a_widget_beside_the_menubar_still_composes(self):
+        # A plain sibling of the menu bar never crosses an overlay at all.
+        self._menu_tree("GTK")
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        self.assertEqual(self.placed(source, name="OK"), (108, 170, 80, 30))
+
+    def test_a_gtk_popup_menu_node_itself_refuses(self):
+        # A context menu's own node IS the floating surface: its rectangle
+        # is the overlay's box in the overlay's space, as unplaceable as
+        # its items', so the surface roles count even as the asked node.
+        item = FakeNode("Paste", "menu item", position=(4, 4), size=(90, 24))
+        popup = FakeNode("Context", "popup menu", [item], (0, 0), (98, 60))
+        body = FakeNode("Body", "text", [popup], (8, 30), (400, 150))
+        frame = FakeNode("census", "frame", [body], (0, 0), _FIXTURE_FRAME_SIZE)
+        self.install(frame)
+        app = self.atspi_tree_root.children[0]
+        app.get_toolkit_name = lambda: "GTK"
+        for node in (item, popup, body, frame):
+            node.get_application = lambda app=app: app
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        with self.assertRaises(CapabilityUnsupported):
+            self.placed(source, name="Context")
+
+    def test_an_unknowable_toolkit_keeps_the_composed_answer(self):
+        # "Cannot tell" must not become "refuse": a node whose application
+        # will not name its toolkit composes exactly as before.
+        item = self._menu_tree("GTK")
+        for node in [item]:
+            node.get_application = lambda: None
+        source = _FakeWindowGeometrySource(4242, (100, 100))
+        self.assertEqual(self.placed(source, name="Do Thing"), (106, 106, 120, 26))
 
     def test_a_client_side_shadow_is_read_off_the_children(self):
         # GNOME, GTK3, Adwaita: the toolkit's frame is 472x289 for a window

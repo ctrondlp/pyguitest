@@ -117,7 +117,7 @@ _ALL = [
         None,
         Tier.PORTABLE,
         "quote_for_type",
-        "The {} grammar was kept; also now escapes # (Meta), which the "
+        "The {} grammar was kept; also now escapes #, which the "
         "original omitted. & (AltGr) is still not escaped, as upstream. Put "
         "the literal {&} into the quoted *result* -- "
         'quote_for_type(text).replace("&", "{&}") -- since passing {&} in '

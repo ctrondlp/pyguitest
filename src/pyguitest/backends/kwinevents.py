@@ -44,13 +44,13 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import re
 import subprocess
 import time
 from importlib import resources
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable
+from . import portalrequest as _portalrequest
 from .base import GUIBackend, Window
 from .windows import WindowEvent
 
@@ -197,26 +197,9 @@ def _is_missing_method(refusal):
     return any(name in text for name in _MISSING_METHOD)
 
 
-def _gio():
-    """Import Gio (and GLib, for Variant construction), or return None.
-
-    Same PyGObject dependency the atspi/gnomeshell backends already need
-    -- see docs/developers/adr-001-dependencies.md -- so this adds nothing
-    new to install, just a new use of it.
-    """
-    try:
-        import gi
-
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio, GLib
-    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
-        return None
-    return Gio, GLib
-
-
 def available():
     """Whether the library this backend needs is importable."""
-    return _gio() is not None
+    return _portalrequest.available()
 
 
 class KWinEventsBackend(GUIBackend):
@@ -238,7 +221,7 @@ class KWinEventsBackend(GUIBackend):
         -- a real KWin/D-Bus connection is compound state here rather
         than one proxy object, so a boolean gate stands in for it.
         """
-        modules = _gio()
+        modules = _portalrequest.gio()
         if modules is None:
             raise BackendUnavailable(
                 "PyGObject is not installed; pip install 'pyguitest[atspi]' "
@@ -1025,58 +1008,45 @@ class KWinEventsBackend(GUIBackend):
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` (regex) appears.
 
-        Checks existing windows first via a plain `kdotool search`, so
-        one already open is not missed -- the same race a bare
-        `window_events()` subscription would have. This backend has no
-        `windows()` of its own to check instead, unlike
-        GnomeShellBackend/SwayBackend/NiriBackend's own overrides of this
-        method, which is why it shells out here rather than calling
-        `self.windows()`.
-
-        The *last* match among those, not the first, because
-        `Session.find_window` is `find_windows(...)[-1]` over the window
-        list, and on a KDE session that list comes from `KdotoolBackend`,
-        which reads it with the same `kdotool search .` in the same order.
-        Taking the last is therefore what makes a title several windows
-        share mean the same window through both calls. See
-        `win32.Win32Backend.wait_for_window`, where the convention is
-        written out in full.
-
-        The backlog line is drawn *before* the search runs, and the order
-        matters here for the same reason it does in
-        `SwayBackend.wait_for_window`: a subscription discards whatever
-        queued before it began, so a window that opened between a search
-        and a later subscription would be in neither answer -- too late for
-        the `kdotool search`, and dropped as backlog by the stream.
-        `_subscribe_window_events` is used rather than the public
-        `window_events`, which draws that line only once it is iterated:
-        the ordering this method needs is exactly the one that method must
-        not impose on everybody. `contextlib.closing` releases the stream
-        on the early return.
+        `GUIBackend._wait_for_window_via_events` is the whole algorithm --
+        subscribe before scanning, last existing match first, a stale
+        backlog event rechecked against the live list -- shared with the
+        GNOME, sway and COSMIC event backends; the hand copy here had
+        settled for a recheck that merely skipped when the budget was
+        spent while GNOME's capped the call, which is the drift the shared
+        template exists to end. What stays this backend's own is in the
+        hooks: `_matching_windows`, because there is no `windows()` of its
+        own to scan, and `_still_open` with the kdotool handle listing.
+        `timeout`, in seconds, bounds the total wait; None blocks
+        indefinitely.
         """
-        self.require(Capability.WINDOW_EVENTS)
-        pattern = re.compile(title)
-        # The caller's own budget, so the live recheck below cannot outlast
-        # it: that is another `kdotool` process, with a timeout of its own.
-        deadline = None if timeout is None else time.monotonic() + timeout
-        context = self._subscribe_window_events()
-        with contextlib.closing(self._window_event_stream(context, timeout)) as events:
-            existing = [
-                (handle, found)
-                for handle, found in self._existing_windows()
-                if pattern.search(found)
-            ]
-            if existing:
-                handle, found = existing[-1]
-                return Window(handle=handle, backend=self, title=found)
-            for event in events:
-                if (
-                    event.change in ("new", "title")
-                    and pattern.search(event.window.title)
-                    and self._still_open(event.window, deadline)
-                ):
-                    return event.window
-        return None
+        return self._wait_for_window_via_events(title, timeout)
+
+    def _opened_window_events(self, timeout=None):
+        """The eager subscription `_wait_for_window_via_events` scans under.
+
+        The backlog line is drawn when the subscription begins -- before
+        the template's scan runs -- so a window that opens between the two
+        is dropped by neither: too late for the `kdotool search`, and
+        inside the stream rather than its discarded backlog.
+        """
+        return self._window_event_stream(self._subscribe_window_events(), timeout)
+
+    def _matching_windows(self, pattern):
+        """The open windows matching `pattern`, via a plain `kdotool search`.
+
+        This backend has no `windows()` of its own to scan, unlike the
+        other event backends -- that list belongs to `KdotoolBackend`,
+        which reads it with the same `kdotool search .` in the same order.
+        The template takes the *last* match, and because the order is the
+        same, a title several windows share means the same window here as
+        through `Session.find_window`.
+        """
+        return [
+            Window(handle=handle, backend=self, title=found)
+            for handle, found in self._existing_windows()
+            if pattern.search(found)
+        ]
 
     def _still_open(self, window, deadline=None):
         """Whether kdotool still lists `window`, asked by handle.

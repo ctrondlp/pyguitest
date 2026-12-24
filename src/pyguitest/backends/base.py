@@ -12,13 +12,25 @@ backend is a valid backend -- which is the normal case, not the exception.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
+import time
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, Protocol, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TypeVar,
+    cast,
+)
 
 from ..capabilities import Capability, CapabilitySet
-from ..errors import CapabilityUnsupported, ElementNotActionable
+from ..errors import CapabilityUnsupported, ElementNotActionable, PyGUITestError
+from ..roles import Role
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -36,6 +48,9 @@ __all__ = [
     "check_region",
     "fit_region",
     "layout_region",
+    "rect_contains",
+    "matches_text",
+    "SharedElement",
     "identity_scope",
     "click_by_pointer",
     "resolve_click_route",
@@ -85,6 +100,42 @@ def layout_region(
         max(x + width for x, _, width, _ in found) - left,
         max(y + height for _, y, _, height in found) - top,
     )
+
+
+def rect_contains(rect: tuple[int, int, int, int] | None, x: float, y: float) -> bool:
+    """Whether `(x, y)` falls inside an `(x, y, width, height)` rectangle.
+
+    None contains nothing, so a node or window whose rectangle could not be
+    read never claims a point. Half-open on the far edges, the way every
+    hit test in this package is: a window at x = 100 with width 50 owns 100
+    through 149, and 150 belongs to whatever is next to it. One helper --
+    in place of the six per-backend spellings this replaced -- because
+    `window_at` and `element_at` resolve a point on a seam by this rule
+    alone, and an inclusive answer drifting into any one copy would make
+    that point belong to two surfaces at once, on exactly one platform,
+    with no cross-platform assertion to catch it.
+    """
+    if rect is None:
+        return False
+    left, top, width, height = rect
+    return left <= x < left + width and top <= y < top + height
+
+
+def matches_text(value: str | None, wanted) -> bool:
+    """Whether `value` satisfies a `name`/`description` filter.
+
+    Exact match for a plain string, `.search()` for a compiled pattern --
+    the regex convention `Session.find_window` uses for window titles. One
+    helper in base.py rather than the three per-backend copies this
+    replaced, because what a `name=` filter *means* is a cross-platform
+    contract: extending it (substring semantics, case folding, None
+    handling) in one hand-synchronized copy forked what `find_element`
+    matched per platform, with nothing but mirror comments to defend
+    against the drift.
+    """
+    if isinstance(wanted, re.Pattern):
+        return wanted.search(value or "") is not None
+    return value == wanted
 
 
 def check_region(
@@ -641,6 +692,139 @@ class Window:
         if self.pid:
             bits.append(f"pid={self.pid}")
         return f"Window({', '.join(bits)})"
+
+
+class SharedElement:
+    """The Element methods every toolkit backend spells identically.
+
+    A mixin, not a base class with state: it declares empty `__slots__` and
+    no attributes of its own, so each backend's Element keeps its own
+    layout. What it asks of the subclass is the surface the `Element`
+    protocol below already promises -- `role`, `name`, `find` -- plus the
+    `_session` slot every wrapper carries for exactly these methods' sake.
+
+    One copy, deliberately. These were hand-synchronized byte-identical
+    copies across atspi, uia and macos, edited in lockstep -- the via=
+    click-route feature had to be added to all three `double_click`s at
+    once -- and a change applied to one backend only makes the same script
+    behave differently per platform, invisible to any single-platform test
+    run.
+    """
+
+    __slots__ = ()
+
+    if TYPE_CHECKING:
+        # The surface the concrete Element supplies, declared for the type
+        # checker only: annotations here create no slots and no class
+        # attributes, so each subclass keeps its own `__slots__` layout --
+        # they just let the methods below type-check against what every
+        # subclass really carries.
+        node: Any
+        _backend: Any
+        _session: Any
+
+        @property
+        def name(self) -> str:
+            """The subclass's accessible name -- see the Element protocol."""
+
+        @property
+        def role(self) -> str:
+            """The subclass's accessible role -- see the Element protocol."""
+
+        @property
+        def actions(self) -> list[str] | None:
+            """The subclass's published actions -- see the Element protocol."""
+
+    def _bind_session(self, session):
+        """Record which Session handed this element out.
+
+        Named rather than left as a plain attribute, so that Session can
+        offer it to any element type without knowing which backend built
+        it: an element with no such method simply never gets a session, and
+        double_click is the only thing that notices. Elements made while
+        walking the tree pass on whatever their source carried, which is
+        what keeps `gui.root_element().child(...)` able to double_click.
+        """
+        self._session = session
+
+    def double_click(self, via=None):
+        """Double-click the element: locate it, then inject the gesture.
+
+        There is no accessible action to name here, the way `click` names
+        one: a double-click is a gesture on the pointer, and no toolkit
+        publishes one -- AX and UIA expose actions and patterns for
+        widgets rather than gestures, and on the accessibility bus two
+        `click()` calls are two round trips, slower than any toolkit's
+        double-click interval, so the pair arrives as two single clicks
+        and a double-clicked folder icon simply does not open.
+
+        So the element stays the locator and the gesture falls back to the
+        pointer, where this package's real double_click lives -- on the
+        Session, which is the only thing holding a backend able to move
+        one. Hence the delegation below, and hence `_session`.
+
+        Needs `Capability.ELEMENT_GEOMETRY` on top of what
+        `Session.double_click` needs, since the rectangle has to be read to
+        find the point, and the pointer capabilities on top of that --
+        which another member of the composite may serve. Raises
+        PyGUITestError where `extents()` has no rectangle for this element,
+        which is what double_click_element raises, and where there is no
+        session to delegate to at all.
+        """
+        # cast: the mixin is only ever mixed into a concrete Element, which
+        # is what the route helpers' protocol parameter means.
+        route = resolve_click_route(cast("Element", self), via)
+        if route == "action":
+            raise ElementNotActionable(
+                self.role,
+                self.name,
+                "no toolkit publishes a double-click action, so via='action' "
+                "has nothing to perform",
+            )
+        if route == "pointer":
+            require_click_route(cast("Element", self), "pointer")
+        if self._session is None:
+            raise PyGUITestError(
+                f"{self.name!r} carries no session to double-click through -- "
+                "it came from a backend directly rather than from a Session. "
+                "Use gui.double_click_element(element), or take the element "
+                "from the session instead: gui.button(...), gui.element(...), "
+                "gui.root_element()"
+            )
+        self._session.double_click_element(self)
+
+    def options(self):
+        """The choices this dropdown or list offers, as Elements.
+
+        Menu items before list items -- and an empty list is a truthful
+        answer about a combo box whose popup has not been opened, not a
+        failure.
+        """
+        found = self.find(role=Role.MENU_ITEM_ROLES)
+        return found or self.find(role=Role.LIST_ITEM)
+
+    def find(self, role=None, name=None):
+        """Search this element's descendants by role and/or name.
+
+        Wrapped again here rather than handed back as the backend made
+        them, because a backend element carries no session: this passes its
+        own on, so `gui.root_element().child(...).double_click()` reaches
+        the pointer the way an element the session found does.
+
+        For a wrapper that carries its `_backend` (uia, macos); atspi's
+        Element wraps a bare dogtail node with no backend behind it and
+        overrides this with its own tree walk.
+        """
+        found = self._backend.find_elements(role=role, name=name, within=self)
+        # cast: statically `type(self)` is the bare mixin, whose __init__
+        # takes nothing; at runtime it is the subclass, whose constructor is
+        # exactly (node, backend, session).
+        make = cast("Any", type(self))
+        return [make(node.node, self._backend, self._session) for node in found]
+
+    def __repr__(self):
+        """The role and name, which is how an element is written in a script."""
+        return f"Element({self.role!r}, {self.name!r})"
 
 
 class Element(Protocol):
@@ -1226,14 +1410,24 @@ class GUIBackend(ABC):
         "^": "Control_L",
         "%": "Alt_L",
         "+": "Shift_L",
-        "#": "Meta_L",
+        "#": "Super_L",
         "&": "ISO_Level3_Shift",
     }
     """send_keys()'s modifier characters, mapped to the name press_key/
     release_key expect for that key on this backend. X11 keysym names by
     default -- correct for X11Backend as-is, and for the xdotool/wdotool/wtype
     tool adapters, which speak the same vocabulary. A backend with a different
-    key-naming convention (uinput's evdev names) overrides this."""
+    key-naming convention (uinput's evdev names) overrides this.
+
+    `#` is `Super_L` -- the Super/Windows key -- and that spelling is what
+    makes the sigil mean one chord everywhere. It used to be `Meta_L`,
+    which on a default XKB keymap is level 2 of the *Alt* key: `#(e)`
+    through x11, eiinput or xdotool pressed Alt+E (a menu accelerator),
+    while every backend with its own table -- uinput and ydotool
+    (KEY_LEFTMETA), wtype (`logo`), win32 (VK_LWIN), macquartz (Command)
+    -- pressed the OS key, so one recorded Super+E chord replayed as two
+    different gestures depending on transport. A caller who really means
+    the Meta_L keysym still has `{LMA}`/`{RMA}`."""
 
     KEY_ALIASES: ClassVar = {
         "BAC": "BackSpace",
@@ -1498,6 +1692,104 @@ class GUIBackend(ABC):
         self.require(Capability.WINDOW_EVENTS)
         raise NotImplementedError
 
+    def _wait_for_window_via_events(
+        self, title: str | re.Pattern[str], timeout: float | None
+    ) -> Window | None:
+        """The subscribe-before-scan wait every event backend shares.
+
+        The algorithm `wait_for_window` promises, written once over three
+        hooks -- `_opened_window_events`, `_matching_windows` and
+        `_still_open` -- because the hand copies drifted fix by fix: the
+        deadline cap on the liveness recheck was fixed on GNOME first and
+        reached the sway copy only after review raised it twice, the KWin
+        copy settled for skip-when-spent, and cosmic's had no recheck at
+        all. A fix to the stale-backlog or budget rule now lands here, on
+        every backend at once.
+
+        The shape, and why each piece is ordered as it is:
+
+        - **Subscribe before scanning.** The scan and the subscription are
+          two answers about two instants, and asked in the other order
+          there is a gap between them a window can open in -- too late for
+          the list, too early for the stream -- and the call then waits
+          out its whole timeout for an event that has already been and
+          gone. The eager `_opened_window_events` is used rather than the
+          public `window_events`, which subscribes only once iterated: the
+          ordering this method needs is exactly the one that method must
+          not impose on everybody.
+        - **The last match among the existing windows, not the first.**
+          `Session.find_window` is `find_windows(...)[-1]` over the same
+          `windows()` list, so taking the last is what makes a title
+          several windows share mean the same window through both calls.
+        - **A queued match is checked against the live list**
+          (`_still_open`) before it is returned: the subscription's
+          backlog can name a window that opened and closed between the
+          subscribe and the scan -- measured on live sway 1.12, where the
+          returned Window's very next `geometry()` raised WindowNotFound.
+          The check runs under what is left of the caller's own deadline,
+          and a check that cannot run -- budget spent, transport silent --
+          takes the event at its word: unverified is not "gone".
+
+        `contextlib.closing` drops the subscription on the early return,
+        where a bare loop over the generator would leave it to garbage
+        collection. `win32` keeps a hand-written variant of this shape
+        deliberately: its subscription can fail for reasons that say
+        nothing about enumeration and falls back to a bare scan, and its
+        deadline starts *after* the scan by documented design -- see
+        `Win32Backend.wait_for_window`.
+        """
+        self.require(Capability.WINDOW_EVENTS)
+        pattern = re.compile(title)
+        # The caller's own budget, so the liveness check below cannot
+        # outlast it: that check can be another round trip, with a timeout
+        # of its own.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with contextlib.closing(self._opened_window_events(timeout)) as events:
+            existing = self._matching_windows(pattern)
+            if existing:
+                return existing[-1]
+            for event in events:
+                if (
+                    event.change in ("new", "title")
+                    and pattern.search(event.window.title)
+                    and self._still_open(event.window, deadline)
+                ):
+                    return event.window
+        return None
+
+    def _opened_window_events(self, timeout: float | None):
+        """A started, closable WindowEvent generator, subscribed eagerly.
+
+        The hook `_wait_for_window_via_events` opens its subscription
+        through -- eagerly, unlike the public `window_events`, because the
+        wait needs the subscription on the wire before its scan. Each
+        event backend composes its own from its
+        `_subscribe_window_events`/`_window_event_stream` pair; closing
+        the returned generator must release the subscription.
+        """
+        raise NotImplementedError
+
+    def _matching_windows(self, pattern: re.Pattern[str]) -> list[Window]:
+        """The already-open windows `pattern` matches, in `windows()` order.
+
+        `_wait_for_window_via_events`'s scan hook. The default reads this
+        backend's own `windows()`; a backend with no listing of its own
+        (kwinevents) overrides it with whatever it scans instead.
+        """
+        return [w for w in self.windows() if pattern.search(w.title)]
+
+    def _still_open(self, window: Window, deadline: float | None = None) -> bool:
+        """Whether `window` is still listed, where that can be asked at all.
+
+        `_wait_for_window_via_events`'s liveness hook, for the stale
+        backlog its docstring describes. True by default: a backend with
+        no recheck to make takes the event at its word, which is where
+        every backend stood before the recheck existed -- and the rule for
+        an override too, whenever its own check cannot run inside what is
+        left of `deadline`.
+        """
+        return True
+
     def _normalize_window(self, window: Window | None) -> Window | None:
         """Adjust `window` for cross-backend handle consistency, or pass it through.
 
@@ -1622,6 +1914,25 @@ class GUIBackend(ABC):
             else Capability.SCREEN_CAPTURE
         )
         raise NotImplementedError
+
+    @property
+    def desktop_region_spans_desktop(self) -> bool:
+        """Whether `desktop_region()` covers everywhere the pointer can go.
+
+        True wherever the region is the whole desktop, which is every
+        implementation but one: win32's virtual desktop and the Wayland
+        backends' output bounding box contain every output. macOS answers
+        from a live display count, because its region is the main display
+        alone (the `screencapture` contract `desktop_region` must keep) --
+        with a second display attached, a bound built from it would refuse
+        real aims at anything on the other one.
+        `Session._refuse_an_unreachable_aim` is the reader: a region that
+        under-covers steps that guard aside instead of narrowing it, the
+        same answer multi-output X11 gets. `CompositeBackend` forwards the
+        question to the member `desktop_region()` is routed to, so the
+        flag can never describe a different region than the one just read.
+        """
+        return True
 
     def desktop_region(self) -> tuple[int, int, int, int] | None:
         """The screen rectangle a whole-desktop `capture()` covers, or None.

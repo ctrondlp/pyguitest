@@ -226,13 +226,18 @@ by construction because it never consults the active layout — and needs no
 daemon, group membership or consent prompt. There is nothing for `doctor` to
 warn about here, and `allow_keymap_unsafe` is accepted and ignored.
 
-Two keys behave differently from X11, which is easy to miss in a suite
-written on Linux. `#` — Meta in `send_keys()` — is the **Windows key**.
-And `&` is **not a key of its own**: Windows generates AltGr from Ctrl plus the
-right Alt key, so an `&(...)` group has to expand to both of those rather than
-press one key that does not exist. One spelling that deliberately does *not*
-change: `type_text("~")` types a tilde, though Windows' own SendKeys dialect
-reads `~` as Enter.
+One key behaves differently from X11, which is easy to miss in a suite
+written on Linux: `&` is **not a key of its own**. Windows forms AltGr from
+Ctrl plus the right Alt key, and `&` presses the right Alt alone — half of
+what AltGr means here, as `Win32Backend.MODIFIER_KEYS` says itself. So an
+`&(...)` group is not a full AltGr chord on Windows: add the Ctrl explicitly
+(`^(&(q))`) where an application reads both, and prefer `type_text()` when
+what you actually want is the third-level *character*, since the Unicode
+route produces it without touching the layout at all. `#` is *not* on that
+list — it is the Super/Windows key here exactly as it is everywhere else
+(`VK_LWIN`); see [the key table](api.md#key-names). One spelling that
+deliberately does *not* change: `type_text("~")` types a tilde, though
+Windows' own SendKeys dialect reads `~` as Enter.
 
 `press_key` and `send_keys` name a key by its virtual key, and each event
 also carries the scan code the active layout gives that key, with

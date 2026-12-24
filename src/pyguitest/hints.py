@@ -31,7 +31,7 @@ import os
 import pathlib
 import sys
 import textwrap
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 from .capabilities import Capability, CapabilitySet
 from .session import (
@@ -934,19 +934,33 @@ def advice(
     capabilities: CapabilitySet | None = None,
     toolkit_accessibility: bool | None = None,
     extension_state: str | None = None,
+    hints: Iterable[Hint] | None = None,
 ) -> str:
     """Render the hints as text, or say that nothing is missing.
 
     `toolkit_accessibility` and `extension_state` are threaded through rather
     than probed -- see hints_for.
+
+    `hints` hands over an already-computed `hints_for(...)` result and skips
+    probing again. The bare `pyguitest` report gates its hints section on
+    that same list, and when the gate and this renderer each ran their own
+    `hints_for` with hand-copied argument lists -- grown one parameter at a
+    time -- updating one call but not the other made the two disagree: a
+    hints section whose body said nothing was missing, or a "nothing to
+    install" branch taken while a hint existed. One computed list, passed
+    through, cannot.
     """
-    found = list(
-        hints_for(
-            environment,
-            distro,
-            capabilities=capabilities,
-            toolkit_accessibility=toolkit_accessibility,
-            extension_state=extension_state,
+    found = (
+        list(hints)
+        if hints is not None
+        else list(
+            hints_for(
+                environment,
+                distro,
+                capabilities=capabilities,
+                toolkit_accessibility=toolkit_accessibility,
+                extension_state=extension_state,
+            )
         )
     )
     if not found:

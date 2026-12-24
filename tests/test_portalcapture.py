@@ -180,8 +180,14 @@ class TestAScaledScreenshotIsCroppedInDevicePixels(PortalCaptureTestCase):
     def _envelope(self, envelope):
         from pyguitest.backends import capture as capture_module
 
+        # logical_envelope answers a region now -- (x, y, width, height) --
+        # while these tests reason about the scale alone, so a plain size
+        # is normalised to a region at the corner.
+        region = (
+            envelope if envelope is None or len(envelope) == 4 else (0, 0, *envelope)
+        )
         patched = mock.patch.object(
-            capture_module, "logical_envelope", return_value=envelope
+            capture_module, "logical_envelope", return_value=region
         )
         patched.start()
         self.addCleanup(patched.stop)

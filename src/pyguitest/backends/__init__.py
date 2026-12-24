@@ -510,7 +510,7 @@ def _hyprland_output_rects(monitors):
 
 
 def _wlroots_size():
-    """The output layout's bounding box on sway, Hyprland or niri, or None.
+    """The output layout's bounding box on a wlroots compositor, or None.
 
     niri is asked first, and on its own environment signature rather
     than on which tool is installed, the way `for_compositor` selects the
@@ -522,11 +522,22 @@ def _wlroots_size():
     dialog button placed at (227, 414) reached nothing, because the
     pointer was at (151, 306).
 
-    All three legs answer in logical units, which takes a conversion on
+    All three CLI legs answer in logical units, which takes a conversion on
     Hyprland alone -- see `_hyprland_output_rects` for the unit split and
     the failure reading it straight through produced. sway's `rect` is
     already logical on both axes (measured: scaling an output halved its
     `rect`), and skips its disabled outputs, which report zeros.
+
+    The CLI list has been caught incomplete twice (GNOME/KDE first, niri
+    second), and the WLROOTS classification is wider than it: session.py
+    names river, Wayfire and labwc too, which ship none of the three CLIs
+    -- so a session the uinput path fully supports silently took the
+    fallback constant and mis-aimed every pointer move. That gap is closed
+    in `_screen_size`, which now follows every compositor-specific source
+    with `_wayland_size` -- the layout read off the protocol itself, which
+    any Wayland compositor answers. The CLIs stay first only because they
+    are measured and cheap; the protocol leg is what makes this list's
+    next omission a non-event.
     """
     import json
     import os
@@ -553,6 +564,21 @@ def _wlroots_size():
     )
 
 
+def _wayland_size():
+    """The layout's bounding box off the Wayland protocol itself, or None.
+
+    The compositor-agnostic answer -- wl_output plus xdg_output, logical
+    units, any Wayland session at all -- for wherever the per-compositor
+    sources above and below have nothing: a wlroots compositor without the
+    three CLIs, KDE without kscreen-doctor, a compositor this module has
+    never heard of. The arithmetic and the fractional-scale correctness
+    live with the wire client in cosmic.py; see `wayland_layout_size`.
+    """
+    from .cosmic import wayland_layout_size
+
+    return wayland_layout_size()
+
+
 def _mutter_size():
     """The logical layout's bounding box on GNOME, or None.
 
@@ -567,37 +593,35 @@ def _mutter_size():
 
 
 def _kscreen_size():
-    """The output layout's bounding box on KDE, or None.
+    """The output layout's bounding box on KDE Wayland, or None.
 
-    Parses `kscreen-doctor -o`, not its JSON, and that is deliberate:
-    libkscreen serialises the panel's mode as `size` and leaves the
-    logical size out of the JSON altogether, so reconstructing the layout
-    from it means redoing the scale and rotation arithmetic that
-    `Output::geometry()` has already done. The text listing is
-    the only place that rect is printed.
-
-    The colour escapes around each label are stripped rather than assumed
-    absent, since the tool writes them whether or not stdout is a
-    terminal. A disabled output prints an invalid geometry -- `0,0 0x0` --
-    which contributes nothing to a box measured from the origin, so
-    nothing here has to filter those separately.
+    Delegates to `KScreenBackend`, which computes each output's logical
+    rectangle from `kscreen-doctor --json`'s `pos`, `size` and `scale` --
+    the same reader `screens()` and `desktop_region()` rest on, measured
+    against KWin's own layout rounding (see kscreen.py). This used to
+    regex-scrape the colour-coded human listing of `kscreen-doctor -o`
+    instead, on the belief the logical rect was printed nowhere else;
+    kscreen.py has since traced the JSON's fields to the same quantities
+    and does the arithmetic once. Two parallel readers of the same tool
+    could disagree by a pixel (the `-o` listing ceils where KWin rounds),
+    and a wording change in the human listing broke the regex silently --
+    `re.finditer` just matched nothing and the 1920x1080 constant came
+    back with zero diagnostics, masked by the JSON reader still answering
+    `screens()` correctly on the same box.
     """
-    import re
-    import shutil
+    from .kscreen import KScreenBackend
+    from .kscreen import available as kscreen_available
 
-    if not shutil.which("kscreen-doctor"):
+    if not kscreen_available():
         return None
-    listing = re.sub(r"\x1b\[[0-9;]*m", "", _query(["kscreen-doctor", "-o"]))
-    rects = [
-        tuple(int(group) for group in match.groups())
-        for match in re.finditer(r"Geometry:\s*(-?\d+),(-?\d+)\s+(\d+)x(\d+)", listing)
-    ]
-    if not rects:
+    try:
+        region = KScreenBackend(None).desktop_region()
+    except PyGUITestError:
         return None
-    return (
-        max(x + width for x, _y, width, _height in rects),
-        max(y + height for _x, y, _width, height in rects),
-    )
+    if region is None:
+        return None
+    x, y, width, height = region
+    return (x + width, y + height)
 
 
 def _cosmic_size():
@@ -615,12 +639,22 @@ def _cosmic_size():
     if backend is None:
         return None
     try:
-        outputs = [o for o in backend._conn._outputs.values() if o.width and o.height]
+        # logical_width/height, not the raw mode: `_Output.x`/`y` are the
+        # compositor's logical global space while `width`/`height` are
+        # physical hardware pixels (see `_Output`), so mixing them
+        # over-reported the box by the scale factor on any scaled output --
+        # the same unit split `_hyprland_output_rects` documents, and the
+        # same mis-aimed-pointer failure, hidden only where the scale is 1.
+        outputs = [
+            o
+            for o in backend._conn._outputs.values()
+            if o.logical_width and o.logical_height
+        ]
         if not outputs:
             return None
         return (
-            max(o.x + o.width for o in outputs),
-            max(o.y + o.height for o in outputs),
+            max(o.logical_x + o.logical_width for o in outputs),
+            max(o.logical_y + o.logical_height for o in outputs),
         )
     finally:
         backend.close()
@@ -670,9 +704,21 @@ def _screen_size(environment):
     elif environment.compositor is Compositor.MUTTER:
         sources.append(_mutter_size)
     elif environment.compositor is Compositor.KWIN:
-        sources.append(_kscreen_size)
+        # Wayland sessions only: KScreen's logical layout is the space KWin
+        # lays windows out in there, but a plain X11 Plasma session's
+        # coordinate space is the physical X root -- kscreen-doctor still
+        # answers on X11, with sizes divided by the global scale, and a
+        # uinput device declared for that smaller space mis-aims exactly
+        # like the niri case above. xrandr below is the right source there.
+        if environment.session_type is not SessionType.X11:
+            sources.append(_kscreen_size)
     elif environment.compositor is Compositor.COSMIC:
         sources.append(_cosmic_size)
+    if environment.session_type in (SessionType.WAYLAND, SessionType.XWAYLAND):
+        # The protocol itself, wherever the compositor-specific source is
+        # missing or empty-handed: any Wayland compositor answers a
+        # wl_output/xdg_output bind, including ones no branch above names.
+        sources.append(_wayland_size)
     if environment.session_type in (SessionType.X11, SessionType.XWAYLAND):
         sources.append(_xrandr_size)
         sources.append(_xlib_size)
@@ -946,11 +992,24 @@ def _kscreen_factory(environment):
     Compositor-gated, because the tool reports KWin's own configuration and
     is meaningless anywhere else, and because every other compositor already
     has a member that answers this.
+
+    Wayland-gated too. `Compositor.KWIN` also names Plasma on X11, where
+    kscreen-doctor still answers -- in KScreen's scale-divided logical
+    units, which are not the space an X11 session's windows, captures or
+    pointer live in (the physical X root, from (0, 0)). Composed there, this
+    member outranked `x11` (priority 56 against 40) as the SCREEN_INFO
+    provider, so `desktop_region()` answered a logical rectangle against
+    physical captures: `locate_image` shrank every match by the global
+    scale and the follow-up click landed short of the target. On X11 the
+    base-class identity reading is the right answer and `x11.screens()`
+    the right provider, so this factory stands aside.
     """
-    from ..session import Compositor
+    from ..session import Compositor, SessionType
     from .kscreen import available as kscreen_available
 
     if environment.compositor is not Compositor.KWIN:
+        return None
+    if environment.session_type is SessionType.X11:
         return None
     if not kscreen_available():
         return None

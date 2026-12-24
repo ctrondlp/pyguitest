@@ -732,6 +732,38 @@ because the two are answered by different backends: a window
 rectangle can come from the compositor, an element's only ever from
 the accessible tree. Needs Capability.ELEMENT_GEOMETRY.
 
+**This can raise `CapabilityUnsupported` for an individual element
+even where the capability is granted**, and a caller that only tests
+the result against None will not survive it. The capability says a
+geometry source is wired in; it cannot promise that every element
+can be placed through it, and the two cases are deliberately
+different answers -- None is a fact about the element ("it covers no
+screen space"), while a refusal says the element has a perfectly
+good rectangle that nothing can turn into a screen one. Returning
+None for the second would conflate them and arrive at the caller as
+`TypeError: cannot unpack non-iterable NoneType object`. On a native
+Wayland session, where rectangles are window-relative, the refusal
+has two causes:
+
+- the compositor reports no position the element's window can be
+  placed by -- none at all, or two of the application's windows it
+  cannot tell apart;
+- the element sits inside a GTK menu, popup menu or tool tip. GTK
+  renders one as its own surface while the accessible tree hangs it
+  under the control that opened it, and answers the node's
+  "window" rectangle in the *overlay's* space -- so composing it
+  against the window's origin is wrong by the popup's whole offset
+  (measured on GNOME Wayland: a menu item placed above its own
+  window's top edge). The two spaces cannot be told apart
+  geometrically, so this refuses rather than answer confidently
+  wrong. Qt composes its overlays correctly and is unaffected.
+
+Both say what to do instead in the message, and it is the same
+thing: **never aim a popup menu item by its extents.** Drive it
+through its accessible action (`element.click()`) or the keyboard
+-- clicking the opener and then `send_keys("{DOWN}{ENT}")` is the
+portable idiom -- rather than through a coordinate.
+
 ### `tree_items`
 
 ```python
@@ -1700,7 +1732,7 @@ quote_for_type for the escaping half of this contract. Special
 characters:
 
 ```
-^ % + # &   modifiers: Ctrl, Alt, Shift, Meta, AltGr
+^ % + # &   modifiers: Ctrl, Alt, Shift, Super, AltGr
 ~ \n \r     Enter
 \t          Tab
 ( )         group keys under a modifier; groups nest
@@ -1746,8 +1778,15 @@ way out, as is anything still held when a key in the middle fails.
 
 Key names inside `{}` are looked up case-insensitively against the
 aliases -- see **Key names** in docs/api.md for the full table, and
-for which modifier prefixes differ per platform (`#` is Meta rather
-than Super on the Unix backends, and `&` does not exist on macOS).
+for which modifier prefixes differ per platform. `&` is the one that
+does: it does not exist at all on macOS, and on Windows it presses
+the right Alt key alone, which is half of what AltGr means there --
+Windows forms AltGr from Ctrl plus right Alt -- so press the Ctrl
+alongside it, or reach for type_text() when the third-level
+character rather than the chord is what is wanted. `#` is the
+Super/Windows key -- Command on macOS -- on every backend; for the
+literal `Meta_L`/`Meta_R` keysyms, which a default XKB keymap puts
+on level 2 of *Alt* rather than on the OS key, use `{LMA}`/`{RMA}`.
 A name that is not an alias is passed to press_key as written, so
 an unabbreviated name works where the backend knows it:
 `{BackSpace}` in place of `{bac}`. The aliases are the portable
@@ -1779,7 +1818,7 @@ Dobb's Journal in 1997. Win32::GuiTest asks that the credit travel
 with the implementation; three ports later it still does.
 
 What changed on the way here is set out above and in quote_for_type
--- the `#` Meta prefix the original escaper omitted, a `)` releasing
+-- the `#` prefix the original escaper omitted, a `)` releasing
 only what its own `(` added, and a failure the desktop causes being a
 different exception from a failure the string causes. The notation
 itself did not. One spelling family stayed the win32 backend's own,
@@ -5351,8 +5390,8 @@ A prefix holds its key for the next key, or for a parenthesised group. Groups ne
 | `^` | `Control_L` | Control. |
 | `%` | `Alt_L` | Alt / Option. |
 | `+` | `Shift_L` | Shift. |
-| `#` | `Meta_L` | The `Meta_L` keysym on the Unix backends, which is **not** the Super/Windows key -- use `{LSK}`/`{RSK}` for that. On Windows it is the Windows key. |
-| `&` | `ISO_Level3_Shift` | AltGr, for a third-level character. **Not available on macOS**: `MacquartzBackend` has no `&` modifier, so `&` there is typed as a literal ampersand rather than held. |
+| `#` | `Super_L` | The Super/Windows key (Command on macOS) on every backend. For the literal `Meta_L`/`Meta_R` keysyms, use `{LMA}`/`{RMA}`. |
+| `&` | `ISO_Level3_Shift` | AltGr, for a third-level character, and the one prefix that is not the same key everywhere. **Refused on macOS**: `MacquartzBackend` has no `&` modifier, and rather than typing a literal ampersand -- which is what it used to do, silently turning a chord into text -- `send_keys` raises `CapabilityUnsupported`. **Half a chord on Windows**: `&` is `VK_RMENU`, the right Alt, while Windows forms AltGr from Ctrl plus right Alt, so press the Ctrl alongside it or use `type_text()` for the character itself. |
 
 ### `{}` key aliases
 
@@ -5505,6 +5544,7 @@ TOOL_TIP  TREE  TREE_ITEM  TREE_TABLE  VIEWPORT  WINDOW
 | `CaptureFallbackWarning` | A capture backend failed and a later one was used instead. |
 | `CaptureRegionUnsupported` | A valid capture region this backend's mechanism cannot serve alone. |
 | `ClipboardMismatch` | The clipboard does not hold the text that was expected. |
+| `ElementGone` | The element's application stopped serving the accessibility bus. |
 | `ElementNotActionable` | Element.click() has no way left to act on this element. |
 | `ElementNotFound` | No accessible element matched the search. |
 | `FocusMismatch` | The wrong element (or nothing) has keyboard focus. |
@@ -5622,6 +5662,22 @@ Raised by assert_clipboard. Distinguishes the selection at fault
 (clipboard proper or PRIMARY) in the message, since the two are
 independent and a caller reading the report should not have to guess
 which one was checked.
+
+### `ElementGone`
+
+Subclass of `PyGUITestError`.
+
+Raised when a read or an action on an element this wrapper already
+holds fails because the owning application has left the bus: it
+crashed, exited, or the bus dropped it for not replying. Unlike
+ElementNotFound the element was found -- the failure is that nobody
+owns it any more -- and unlike BackendCallTimeout the call did
+return, carrying the bus's own word for a dead peer (GDBus's
+"Message recipient disconnected", libatspi's "The application no
+longer exists"). Measured live against a Qt fixture dying mid-walk:
+the raw GLib.GError previously escaped through `Element.role`
+untyped, so a script could not tell a crashed application from a
+bug in its own harness without parsing D-Bus error text.
 
 ### `ElementNotActionable`
 
@@ -5780,6 +5836,7 @@ Subclass of `PyGUITestError`.
 | `CaptureFallbackWarning` | A capture backend failed and a later one was used instead. |
 | `CaptureRegionUnsupported` | A valid capture region this backend's mechanism cannot serve alone. |
 | `ClipboardMismatch` | The clipboard does not hold the text that was expected. |
+| `ElementGone` | The element's application stopped serving the accessibility bus. |
 | `ElementNotActionable` | Element.click() has no way left to act on this element. |
 | `ElementNotFound` | No accessible element matched the search. |
 | `FocusMismatch` | The wrong element (or nothing) has keyboard focus. |

@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, CapabilityUnsupported, PyGUITestError
@@ -172,8 +173,10 @@ _YDOTOOL_PLAIN = {
     "/": "53",
     "`": "41",
     " ": "57",
-    "\n": "28",
-    "\t": "15",
+    "\n": "28",  # \n and \r both send Enter -- the same contract the
+    "\r": "28",  # sibling tables in base.py, x11.py and uinput.py state,
+    "\t": "15",  # fixed there first: without \r, send_keys on CRLF text
+    #             raised ValueError mid-string on this backend alone.
 }
 _YDOTOOL_SHIFTED = {
     "!": "2",
@@ -219,8 +222,10 @@ def _ydotool_resolve_char_key(char: str) -> tuple[str, bool]:
 def _delay_ms(delay: float) -> int:
     """Convert a delay in seconds to whole milliseconds, rounding up.
 
-    `int()` truncation floors any sub-millisecond delay to 0, which drops a
-    tool's --delay flag entirely and types at full speed with no warning.
+    `int()` truncation floors any sub-millisecond delay to 0 -- full speed,
+    which is not what a caller asking for *some* pause meant. 0 stays 0:
+    the command tables pass it through as an explicit full-speed flag, so
+    the tool's own nonzero default cannot stand in for the documented 0.
     """
     return math.ceil(delay * 1000) if delay else 0
 
@@ -258,7 +263,16 @@ def _scroll_argv(name: str, dx: int, dy: int) -> list[str]:
 
 
 def _xdotool_like(name: str) -> CommandTable:
-    """Wdotool deliberately mirrors xdotool's command surface."""
+    """Wdotool deliberately mirrors xdotool's command surface.
+
+    The delay flag is always passed, never gated on truthiness: with no
+    `--delay`, xdotool applies its *own* default of 12ms per key, so the
+    documented 0-pause default (`Session.type_text`) typed a 500-character
+    string in ~6 seconds on this backend while uinput and x11 honoured the
+    0 -- and `type_text_naturally`, which sends each character as its own
+    `type_text(char, delay=0.0)`, silently carried the tool default per
+    keystroke. An explicit `--delay 0` is what the documented 0 means.
+    """
     return {
         "move": lambda x, y: [name, "mousemove", "--", str(x), str(y)],
         "button_down": lambda b: [name, "mousedown", str(b)],
@@ -266,9 +280,7 @@ def _xdotool_like(name: str) -> CommandTable:
         "scroll": lambda dx, dy: _scroll_argv(name, dx, dy),
         "key_down": lambda k: [name, "keydown", k],
         "key_up": lambda k: [name, "keyup", k],
-        "type": lambda t, ms=0: (
-            [name, "type"] + (["--delay", str(ms)] if ms else []) + ["--", t]
-        ),
+        "type": lambda t, ms=0: [name, "type", "--delay", str(ms), "--", t],
     }
 
 
@@ -278,7 +290,15 @@ _COMMANDS: dict[str, CommandTable] = {
     "wtype": {
         "key_down": lambda k: ["wtype", "-P", k],
         "key_up": lambda k: ["wtype", "-p", k],
-        "type": lambda t, ms=0: ["wtype"] + (["-d", str(ms)] if ms else []) + ["--", t],
+        # `-d` only for a nonzero delay, unlike _xdotool_like: wtype
+        # REFUSES an explicit zero -- measured live on COSMIC (2026-12-22),
+        # `wtype -d 0 -- hi` exits 1 with "Invalid sleep time", which broke
+        # every default-delay type_text there -- and its own default is no
+        # inter-key sleep at all, so omitting the flag IS the documented 0
+        # for this one tool.
+        "type": lambda t, ms=0: (
+            ["wtype", "-d", str(ms), "--", t] if ms else ["wtype", "--", t]
+        ),
     },
     "ydotool": {
         "move": lambda x, y: [
@@ -311,11 +331,126 @@ _COMMANDS: dict[str, CommandTable] = {
         ],
         "key_down": lambda k: ["ydotool", "key", f"{k}:1"],
         "key_up": lambda k: ["ydotool", "key", f"{k}:0"],
-        "type": lambda t, ms=0: (
-            ["ydotool", "type"] + (["--key-delay", str(ms)] if ms else []) + ["--", t]
-        ),
+        # `--key-delay` always, for _xdotool_like's reason -- ydotool's own
+        # default is 12ms per key too. An explicit 0 is accepted: measured
+        # live (2026-12-22), `ydotool type --key-delay 0 -- y` exits 0.
+        "type": lambda t, ms=0: ["ydotool", "type", "--key-delay", str(ms), "--", t],
     },
 }
+
+
+def _require_modern_ydotool(timeout: float) -> None:
+    """Reject a ydotool this adapter's command table cannot drive.
+
+    The commands in _COMMANDS speak ydotool 1.0's syntax (`mousemove
+    --absolute -x`, hex click codes, `key CODE:1`), but Ubuntu and
+    Debian still ship 0.1.8, whose CLI shares none of it -- every call
+    exits with a usage error. Probed at construction, the way grim and
+    spectacle are gated at discovery, so the capability is withheld
+    here rather than advertised and broken on first use. `mousemove
+    --help` naming `--absolute` is the discriminator: 0.1.8 rejects the
+    option and its help does not mention it.
+    """
+    import os
+
+    try:
+        result = subprocess.run(
+            ["ydotool", "mousemove", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BackendUnavailable(f"ydotool could not be probed: {exc}") from exc
+    if "--absolute" not in (result.stdout or "") + (result.stderr or ""):
+        raise BackendUnavailable(
+            "this ydotool predates 1.0 and takes none of the commands "
+            "this adapter emits; install ydotool 1.0+"
+        )
+    # 1.0 only ever talks to ydotoold over this socket -- confirmed
+    # against the client's own source (Client/ydotool.c): a failed
+    # connection exits 2 with "Please check if ydotoold is running",
+    # never falling back to /dev/uinput itself (that fallback belongs to
+    # the *daemon*, a separate process, and to this package's own
+    # unrelated UinputBackend). A writable /dev/uinput says nothing
+    # about whether ydotoold is actually listening, so it is not
+    # consulted here.
+    socket_path = os.environ.get("YDOTOOL_SOCKET") or (
+        f"{os.environ['XDG_RUNTIME_DIR']}/.ydotool_socket"
+        if os.environ.get("XDG_RUNTIME_DIR")
+        else "/tmp/.ydotool_socket"
+    )
+    if not os.path.exists(socket_path):
+        raise BackendUnavailable(
+            f"ydotoold is not running (no socket at {socket_path}); "
+            "start it, or set $YDOTOOL_SOCKET if it listens elsewhere"
+        )
+
+
+@dataclass(frozen=True)
+class _ToolProfile:
+    """Everything tool-specific this adapter reads outside its command table.
+
+    One record per tool, beside `_COMMANDS`, so a tool's semantics live in
+    one place the way `clipboard.py`'s adapter is fully table-driven --
+    rather than as `tool.name` string checks scattered through the methods,
+    where the next tool added (dotool speaks evdev codes like ydotool;
+    another short-lived-process Wayland typer would share wtype's held-key
+    batching) silently inherits the defaults for semantics it does not
+    have: X11-keysym tables handed to an evdev-vocabulary tool is the exact
+    cross-vocabulary failure composite.py's key-table note records
+    measuring live on KDE/KWin.
+
+    Every field's default is the common case -- the X11 keysym vocabulary
+    xdotool, wdotool and wtype share, no button map needed, no batching, no
+    construction probe -- so a new tool with ordinary semantics needs no
+    entry at all.
+    """
+
+    modifier_keys: dict[str, str] | None = None
+    """send_keys()'s modifier sigils, or None for GUIBackend's keysym table."""
+
+    key_aliases: dict[str, str] | None = None
+    """send_keys()'s `{BAC}`-style abbreviations, or None for GUIBackend's."""
+
+    resolve_char_key: Callable[[str], tuple[str, bool]] | None = None
+    """Per-character key resolution, or None for GUIBackend's."""
+
+    buttons: dict[int, int] | None = None
+    """X11 button number -> the tool's own code, for a tool whose command
+    table indexes one; None for a tool that takes X11 numbers directly."""
+
+    batches_held_keys: bool = False
+    """True for a tool that is a short-lived client whose held keys die with
+    its process (wtype), so chords must be queued into one invocation."""
+
+    modifier_names: dict[str, str] | None = None
+    """X11 keysym -> the tool's held-modifier vocabulary, for a batching
+    tool whose modifiers need a dedicated flag (wtype's `-M`/`-m`)."""
+
+    probe: Callable[[float], None] | None = None
+    """Construction-time gate, handed the subprocess timeout; raises
+    BackendUnavailable for an installation the command table cannot drive."""
+
+
+_PROFILES: dict[str, _ToolProfile] = {
+    "ydotool": _ToolProfile(
+        modifier_keys=_YDOTOOL_MODIFIER_KEYS,
+        key_aliases=_YDOTOOL_KEY_ALIASES,
+        resolve_char_key=_ydotool_resolve_char_key,
+        buttons=_YDOTOOL_BUTTONS,
+        # A lambda, deliberately: it late-binds the module global, so the
+        # suite can patch `_require_modern_ydotool` without reaching into
+        # this frozen table.
+        probe=lambda timeout: _require_modern_ydotool(timeout),
+    ),
+    "wtype": _ToolProfile(
+        batches_held_keys=True,
+        modifier_names=_WTYPE_MODIFIER_NAMES,
+    ),
+}
+
+_DEFAULT_PROFILE = _ToolProfile()
 
 
 class ToolInputBackend(GUIBackend):
@@ -332,59 +467,13 @@ class ToolInputBackend(GUIBackend):
             raise BackendUnavailable(f"no command mapping for {tool.name!r}")
         self.tool = tool
         self._commands = _COMMANDS[tool.name]
+        self._profile = _PROFILES.get(tool.name, _DEFAULT_PROFILE)
         self._timeout = timeout
-        if runner is None and tool.name == "ydotool":
-            self._require_modern_ydotool()
+        if runner is None and self._profile.probe is not None:
+            self._profile.probe(timeout)
         self._runner = runner or self._run
-        self._wtype_queue: list[str] = []
-        self._wtype_held: set[str] = set()
-
-    def _require_modern_ydotool(self) -> None:
-        """Reject a ydotool this adapter's command table cannot drive.
-
-        The commands in _COMMANDS speak ydotool 1.0's syntax (`mousemove
-        --absolute -x`, hex click codes, `key CODE:1`), but Ubuntu and
-        Debian still ship 0.1.8, whose CLI shares none of it -- every call
-        exits with a usage error. Probed at construction, the way grim and
-        spectacle are gated at discovery, so the capability is withheld
-        here rather than advertised and broken on first use. `mousemove
-        --help` naming `--absolute` is the discriminator: 0.1.8 rejects the
-        option and its help does not mention it.
-        """
-        import os
-
-        try:
-            result = subprocess.run(
-                ["ydotool", "mousemove", "--help"],
-                capture_output=True,
-                text=True,
-                timeout=self._timeout,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise BackendUnavailable(f"ydotool could not be probed: {exc}") from exc
-        if "--absolute" not in (result.stdout or "") + (result.stderr or ""):
-            raise BackendUnavailable(
-                "this ydotool predates 1.0 and takes none of the commands "
-                "this adapter emits; install ydotool 1.0+"
-            )
-        # 1.0 only ever talks to ydotoold over this socket -- confirmed
-        # against the client's own source (Client/ydotool.c): a failed
-        # connection exits 2 with "Please check if ydotoold is running",
-        # never falling back to /dev/uinput itself (that fallback belongs to
-        # the *daemon*, a separate process, and to this package's own
-        # unrelated UinputBackend). A writable /dev/uinput says nothing
-        # about whether ydotoold is actually listening, so it is not
-        # consulted here.
-        socket_path = os.environ.get("YDOTOOL_SOCKET") or (
-            f"{os.environ['XDG_RUNTIME_DIR']}/.ydotool_socket"
-            if os.environ.get("XDG_RUNTIME_DIR")
-            else "/tmp/.ydotool_socket"
-        )
-        if not os.path.exists(socket_path):
-            raise BackendUnavailable(
-                f"ydotoold is not running (no socket at {socket_path}); "
-                "start it, or set $YDOTOOL_SOCKET if it listens elsewhere"
-            )
+        self._held_queue: list[str] = []
+        self._held: set[str] = set()
 
     # GUIBackend.name/MODIFIER_KEYS/KEY_ALIASES are plain, writable class
     # attributes so a subclass can just set e.g. `name = "atspi"`; overriding
@@ -431,26 +520,23 @@ class ToolInputBackend(GUIBackend):
     # own defaults already work for them unmodified. ydotool alone needs
     # numeric evdev codes instead -- these three cannot be plain class
     # attributes like every other backend's because the right table depends
-    # on which tool this instance wraps, decided only at __init__ time.
+    # on which tool this instance wraps, decided only at __init__ time,
+    # which is what `_ToolProfile` carries.
 
     @property
     def MODIFIER_KEYS(self):  # type: ignore[override]
         """send_keys()'s modifiers, in whichever vocabulary self.tool speaks."""
-        if self.tool.name == "ydotool":
-            return _YDOTOOL_MODIFIER_KEYS
-        return GUIBackend.MODIFIER_KEYS
+        return self._profile.modifier_keys or GUIBackend.MODIFIER_KEYS
 
     @property
     def KEY_ALIASES(self):  # type: ignore[override]
         """send_keys()'s `{BAC}`-style abbreviations, ditto."""
-        if self.tool.name == "ydotool":
-            return _YDOTOOL_KEY_ALIASES
-        return GUIBackend.KEY_ALIASES
+        return self._profile.key_aliases or GUIBackend.KEY_ALIASES
 
     def resolve_char_key(self, char):
         """The (key name, needs_shift) send_keys() uses to press one char."""
-        if self.tool.name == "ydotool":
-            return _ydotool_resolve_char_key(char)
+        if self._profile.resolve_char_key is not None:
+            return self._profile.resolve_char_key(char)
         return super().resolve_char_key(char)
 
     def _run(self, argv):
@@ -486,15 +572,17 @@ class ToolInputBackend(GUIBackend):
     def _check_button(self, button):
         """Raise a typed error for a button this tool has no mapping for.
 
-        ydotool's command table is a plain dict keyed by X11 button number;
-        an unmapped one would otherwise surface as a bare KeyError from deep
-        inside the lambda, indistinguishable from a bug in this package.
+        A code-mapped tool's command table is a plain dict keyed by X11
+        button number (ydotool's `_YDOTOOL_BUTTONS`); an unmapped one would
+        otherwise surface as a bare KeyError from deep inside the lambda,
+        indistinguishable from a bug in this package.
         """
-        if self.tool.name == "ydotool" and button not in _YDOTOOL_BUTTONS:
+        buttons = self._profile.buttons
+        if buttons is not None and button not in buttons:
             raise CapabilityUnsupported(
                 Capability.POINTER_BUTTON,
                 self.name,
-                f"button {button!r} has no ydotool mapping",
+                f"button {button!r} has no {self.tool.name} mapping",
             )
 
     def press_button(self, button):
@@ -521,25 +609,27 @@ class ToolInputBackend(GUIBackend):
     def press_key(self, key):
         """Press a key by name.
 
-        wtype alone is batched rather than run immediately, and a recognized
-        modifier is sent via `-M` rather than `-P` -- see release_key, which
-        actually runs the batch, for why both matter.
+        A `batches_held_keys` tool (wtype) is queued rather than run
+        immediately, and a recognized modifier is sent via `-M` rather than
+        `-P` -- see release_key, which actually runs the batch, for why
+        both matter.
         """
         self.require(Capability.KEY_EVENT)
-        if self.tool.name == "wtype":
-            flag = "-M" if key in _WTYPE_MODIFIER_NAMES else "-P"
-            self._wtype_queue += [flag, _WTYPE_MODIFIER_NAMES.get(key, key)]
-            self._wtype_held.add(key)
+        if self._profile.batches_held_keys:
+            names = self._profile.modifier_names or {}
+            flag = "-M" if key in names else "-P"
+            self._held_queue += [flag, names.get(key, key)]
+            self._held.add(key)
             return None
         return self._runner(self._commands["key_down"](key))
 
     def release_key(self, key):
         """Release a key by name.
 
-        wtype alone needs two departures from the obvious one-call-per-event
-        shape, both found live on COSMIC chasing a single symptom:
-        send_keys("^(a)") selected nothing and send_keys("^(c)") then copied
-        nothing.
+        A `batches_held_keys` tool -- wtype today -- needs two departures
+        from the obvious one-call-per-event shape, both found live on
+        COSMIC chasing a single symptom: send_keys("^(a)") selected nothing
+        and send_keys("^(c)") then copied nothing.
 
         First, batching. wtype's own man page warns "the modifiers get
         released automatically once the program terminates" -- each
@@ -555,17 +645,18 @@ class ToolInputBackend(GUIBackend):
         Control_L`/`-p Control_L` presses and releases the physical key but
         does not register as a held *modifier* the way `-M ctrl`/`-m ctrl`
         does -- confirmed by testing both directly against a live COSMIC
-        app, one call apart. `_WTYPE_MODIFIER_NAMES` is what routes a
-        recognized modifier through `-M`/`-m` instead.
+        app, one call apart. The profile's `modifier_names` is what routes
+        a recognized modifier through `-M`/`-m` instead.
         """
         self.require(Capability.KEY_EVENT)
-        if self.tool.name == "wtype":
-            flag = "-m" if key in _WTYPE_MODIFIER_NAMES else "-p"
-            self._wtype_queue += [flag, _WTYPE_MODIFIER_NAMES.get(key, key)]
-            self._wtype_held.discard(key)
-            if self._wtype_held:
+        if self._profile.batches_held_keys:
+            names = self._profile.modifier_names or {}
+            flag = "-m" if key in names else "-p"
+            self._held_queue += [flag, names.get(key, key)]
+            self._held.discard(key)
+            if self._held:
                 return None
-            argv, self._wtype_queue = ["wtype", *self._wtype_queue], []
+            argv, self._held_queue = [self.tool.name, *self._held_queue], []
             return self._runner(argv)
         return self._runner(self._commands["key_up"](key))
 
@@ -579,20 +670,21 @@ class ToolInputBackend(GUIBackend):
         written; pass allow_keymap_unsafe=False to refuse instead, which is the
         right setting for a suite that asserts on typed content.
 
-        Raises for wtype specifically if a modifier `press_key` opened is
-        still held: this call would run in a process of its own, started
-        *after* the held key's process has already exited and released it
-        (see release_key's docstring on why that release happens the moment
-        the process ends), so the text would arrive unmodified and the
-        caller would have no way to tell. `send_keys()`'s own chords never
-        hit this -- everything inside one stays on press_key/tap_key/
-        release_key, never type_text -- so it is only a direct, interleaved
-        call to the public API that can.
+        Raises for a `batches_held_keys` tool (wtype) specifically if a
+        modifier `press_key` opened is still held: this call would run in a
+        process of its own, started *after* the held key's process has
+        already exited and released it (see release_key's docstring on why
+        that release happens the moment the process ends), so the text
+        would arrive unmodified and the caller would have no way to tell.
+        `send_keys()`'s own chords never hit this -- everything inside one
+        stays on press_key/tap_key/release_key, never type_text -- so it is
+        only a direct, interleaved call to the public API that can.
         """
         self.require(Capability.TEXT_ENTRY)
-        if self.tool.name == "wtype" and self._wtype_held:
+        if self._profile.batches_held_keys and self._held:
             raise PyGUITestError(
-                f"wtype cannot type text while {sorted(self._wtype_held)} is "
+                f"{self.tool.name} cannot type text while "
+                f"{sorted(self._held)} is "
                 "held -- it only holds a key for the lifetime of one process, "
                 "and this call would run in a separate one, after that "
                 "process (and the hold with it) has already ended; release "

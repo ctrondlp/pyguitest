@@ -97,6 +97,23 @@ class TestModifiers(unittest.TestCase):
             [("press", "Alt_L")] + tap("f") + [("release", "Alt_L")] + tap("q"),
         )
 
+    def test_hash_holds_the_super_key_not_meta(self):
+        # `#` is the Super/Windows key on every backend. It used to map to
+        # `Meta_L`, which a default XKB keymap binds to level 2 of the
+        # *Alt* key -- so `#(e)` through x11/eiinput/xdotool pressed Alt+E
+        # while uinput, ydotool, wtype, win32 and macquartz all pressed the
+        # OS key: one recorded Super chord, two different gestures. The
+        # literal Meta keysyms keep their explicit route: `{LMA}`/`{RMA}`.
+        gui = session()
+        gui.send_keys("#(e)")
+        self.assertEqual(
+            gui.backend.events,
+            [("press", "Super_L")] + tap("e") + [("release", "Super_L")],
+        )
+        gui = session()
+        gui.send_keys("{LMA}")
+        self.assertEqual(gui.backend.events, tap("Meta_L"))
+
     def test_uppercase_via_held_shift(self):
         gui = session()
         gui.send_keys("+(abc)")
@@ -279,6 +296,33 @@ class TestBraceSets(unittest.TestCase):
         self.assertEqual(
             gui.backend.events,
             [("press", "Shift_L")] + tap("bracketright") + [("release", "Shift_L")],
+        )
+
+    def test_a_literal_brace_after_a_named_token_is_typed_not_swallowed(self):
+        # The `{}}` escape belongs to an *empty* pair alone. Applied after
+        # any token, the absorbed `}` turned "{TAB}}" -- Tab, then a typed
+        # closing brace, both halves valid grammar -- into the unknown key
+        # name "TAB}", a ValueError that blamed the caller for a
+        # well-formed string.
+        gui = session()
+        gui.send_keys("{TAB}}")
+        self.assertEqual(
+            gui.backend.events,
+            tap("Tab")
+            + [("press", "Shift_L")]
+            + tap("bracketright")
+            + [("release", "Shift_L")],
+        )
+
+    def test_a_literal_brace_after_a_repeat_count_is_typed_too(self):
+        gui = session()
+        gui.send_keys("{TAB 2}}")
+        self.assertEqual(
+            gui.backend.events,
+            tap("Tab") * 2
+            + [("press", "Shift_L")]
+            + tap("bracketright")
+            + [("release", "Shift_L")],
         )
 
     def test_shift_held_by_an_outer_group_is_not_re_added(self):
@@ -526,6 +570,25 @@ class TestQuoteForType(unittest.TestCase):
         expected += tap(name)
         expected += [("release", "Shift_L")] if needs_shift else []
         self.assertEqual(gui.backend.events, expected)
+
+    def test_a_sigil_the_backend_has_no_key_for_is_refused_not_typed(self):
+        # What the modifier table in docs/api.md states for `&` on macOS, and
+        # the behaviour it used to get wrong: falling through to the
+        # character tables typed a literal ampersand (it is shift-7 there)
+        # and reported success, turning a chord into an edit of whatever had
+        # focus. macquartz's own table is the real case -- it offers ^%+#
+        # and no `&` -- so the test drives that table rather than inventing
+        # one, and asserts nothing reached the keyboard.
+        from pyguitest.backends.macquartz import MacquartzBackend
+
+        backend = RecordingBackend()
+        backend.MODIFIER_KEYS = MacquartzBackend.MODIFIER_KEYS
+        gui = pyguitest.Session(backend, pyguitest.detect())
+
+        with self.assertRaises(pyguitest.CapabilityUnsupported) as caught:
+            gui.send_keys("&(q)")
+        self.assertIn("no key for", str(caught.exception))
+        self.assertEqual(backend.events, [])
 
     def test_the_escape_cannot_be_fed_through_the_helper(self):
         # Why the docstring's order matters: braces are escaped too, so

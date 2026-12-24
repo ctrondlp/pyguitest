@@ -722,6 +722,30 @@ class TestNiri(unittest.TestCase):
             ["Firefox", "Offscreen", "vim"],
         )
 
+    def test_a_transport_answering_nothing_raises_a_typed_error(self):
+        # `NiriCLI._json` runs json.loads(output or "null"), so a
+        # `niri msg --json windows` that exits 0 with empty stdout answers
+        # None -- "nothing is known", not the empty list's "no window is
+        # open". The listing paths used to iterate or sort that None into a
+        # bare TypeError out of Session.windows()/find_window(), where
+        # every other transport failure in the module arrives typed;
+        # _live_handle and the workspace reads had always kept the split.
+        gui = NiriBackend(FakeNiri(windows=None))
+        # windows=None would be read as "use the default fixture" by the
+        # fake, so pin the transport's answer directly.
+        gui.transport._windows = None
+        for call in (
+            gui.windows,
+            gui.active_window,
+            lambda: gui.geometry(9),
+            lambda: gui.is_window_viewable(9),
+        ):
+            with self.subTest(call=call):
+                with self.assertRaises(PyGUITestError) as caught:
+                    call()
+                self.assertNotIsInstance(caught.exception, TypeError)
+                self.assertIn("unknown", str(caught.exception))
+
     def test_the_focused_window_is_listed_last(self):
         # `Session.windows()` promises bottom-to-top and the tie-break in
         # find_window()/window_at() reads only the last entry. niri publishes
@@ -2049,13 +2073,33 @@ class TestSubscriptionUsesASeparateSocket(unittest.TestCase):
 
 class TestMinimize(unittest.TestCase):
     def test_sway_uses_the_scratchpad(self):
-        transport = FakeSway()
+        import copy
+
+        # Restore reads the window's state first, so the fake has to show
+        # the hidden state a real minimize leaves behind.
+        hidden = copy.deepcopy(SWAY_TREE)
+        hidden["nodes"][0]["nodes"][0]["nodes"][0]["visible"] = False
+        transport = FakeSway(trees=[SWAY_TREE, hidden])
         gui = SwayBackend(transport)
         window = gui.windows()[0]
         gui.minimize_window(window)
         self.assertIn("scratchpad", transport.commands[-1])
         gui.minimize_window(window, minimized=False)
         self.assertIn("show", transport.commands[-1])
+
+    def test_sway_restore_is_not_a_toggle(self):
+        # sway's own `scratchpad show` is a toggle for a criteria-matched
+        # scratchpad window: shown-and-focused, it is hidden back. A
+        # restore of an already-visible window must therefore issue no
+        # command at all -- the defensive second restore used to vanish
+        # the window under a success reply, and a never-minimized window
+        # got sway's "not in the scratchpad" refusal for a state request
+        # that was already satisfied.
+        transport = FakeSway()
+        gui = SwayBackend(transport)
+        window = gui.windows()[0]
+        gui.minimize_window(window, minimized=False)
+        self.assertEqual(transport.commands, [])
 
     def test_hyprland_uses_a_special_workspace(self):
         transport = FakeHyprland()
@@ -2165,6 +2209,82 @@ class TestKdotool(unittest.TestCase):
 
         gui = KdotoolBackend(runner=failing_runner)
         self.assertEqual(gui.active_window().title, "")
+
+    def test_a_listing_is_three_spawns_not_one_plus_two_per_window(self):
+        # Each kdotool invocation is a fork/exec plus KWin's D-Bus
+        # scripting round trip (~50-200ms), so per-window title and class
+        # reads made a 10-toplevel listing cost ~21 spawns and 1-4 seconds
+        # -- overrunning find_window's own 0.5s poll interval. kdotool
+        # chains commands the way xdotool does: one invocation per field.
+        from pyguitest.backends.windows import KdotoolBackend
+
+        chained = dict(KDOTOOL)
+        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
+            "Dolphin\nKonsole\n"
+        )
+        chained[
+            (
+                "kdotool",
+                "getwindowclassname",
+                "{aaa-1}",
+                "getwindowclassname",
+                "{bbb-2}",
+            )
+        ] = "org.kde.dolphin\nkonsole\n"
+        calls = []
+
+        def runner(argv):
+            calls.append(argv)
+            return chained[tuple(argv)]
+
+        gui = KdotoolBackend(runner=runner)
+        windows = gui.windows()
+        self.assertEqual([w.title for w in windows], ["Dolphin", "Konsole"])
+        self.assertEqual([w.app_id for w in windows], ["org.kde.dolphin", "konsole"])
+        self.assertEqual(len(calls), 3)
+
+    def test_an_empty_title_keeps_its_line_in_the_batch(self):
+        from pyguitest.backends.windows import KdotoolBackend
+
+        chained = dict(KDOTOOL)
+        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
+            "\nKonsole\n"
+        )
+        chained[
+            (
+                "kdotool",
+                "getwindowclassname",
+                "{aaa-1}",
+                "getwindowclassname",
+                "{bbb-2}",
+            )
+        ] = "org.kde.dolphin\nkonsole\n"
+        gui = KdotoolBackend(runner=lambda argv: chained[tuple(argv)])
+        self.assertEqual([w.title for w in gui.windows()], ["", "Konsole"])
+
+    def test_a_misaligned_batch_falls_back_to_per_window_reads(self):
+        # A title carrying its own newline breaks the one-line-per-command
+        # count, and trusting the batch anyway would swap two windows'
+        # fields. The fallback trades the speed back for the old,
+        # known-correct per-window shape -- which is also what the setUp
+        # fixture exercises, since it answers a chained argv with nothing.
+        from pyguitest.backends.windows import KdotoolBackend
+
+        chained = dict(KDOTOOL)
+        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
+            "Dol\nphin\nKonsole\n"
+        )
+        chained[
+            (
+                "kdotool",
+                "getwindowclassname",
+                "{aaa-1}",
+                "getwindowclassname",
+                "{bbb-2}",
+            )
+        ] = "org.kde.dolphin\nkonsole\n"
+        gui = KdotoolBackend(runner=lambda argv: chained.get(tuple(argv), ""))
+        self.assertEqual([w.title for w in gui.windows()], ["Dolphin", "Konsole"])
 
     def test_maximize_is_not_claimed(self):
         # kdotool's own README: windowstate is MISSING maximized_vert and

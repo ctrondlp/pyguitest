@@ -18,10 +18,8 @@ gnome-shell-extension/README.md.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import os
-import re
 import tempfile
 import time
 
@@ -33,6 +31,7 @@ from ..errors import (
     WindowNotFound,
 )
 from . import displayconfig
+from . import portalrequest as _portalrequest
 from .base import GUIBackend, Screen, Window
 from .windows import WindowEvent
 
@@ -57,26 +56,9 @@ _INTERFACE = "org.gnome.Shell.Extensions.Pyguitest"
 _CALL_TIMEOUT_MS = 5000
 
 
-def _gio():
-    """Import Gio (and GLib, for Variant construction), or return None.
-
-    Same PyGObject dependency the atspi extra already needs -- see
-    docs/developers/adr-001-dependencies.md -- so this adds nothing new to
-    install, just a new use of it.
-    """
-    try:
-        import gi
-
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio, GLib
-    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
-        return None
-    return Gio, GLib
-
-
 def available():
     """Whether the library this backend needs is importable."""
-    return _gio() is not None
+    return _portalrequest.available()
 
 
 class _EventSubscription:
@@ -121,7 +103,7 @@ class GnomeShellBackend(GUIBackend):
         disabled extension would surface confusingly late, on whatever the
         caller's first real operation happened to be, instead of here.
         """
-        modules = _gio()
+        modules = _portalrequest.gio()
         if modules is None:
             raise BackendUnavailable(
                 "PyGObject is not installed; pip install 'pyguitest[atspi]' "
@@ -632,53 +614,21 @@ class GnomeShellBackend(GUIBackend):
     def wait_for_window(self, title, timeout=None):
         """Block until a window whose title matches `title` (regex) appears.
 
-        Checks existing windows first, so one already open is not missed --
-        the same race a bare window_events() subscription would have.
-        `timeout`, in seconds, bounds the total wait; None blocks
-        indefinitely. Mirrors SwayBackend/NiriBackend's own override of
-        this method for the same reason: Session delegates here rather
-        than polling once WINDOW_EVENTS is supported.
-
-        The *last* match among the existing windows, not the first, because
-        `Session.find_window` is `find_windows(...)[-1]` over this same
-        `windows()` list -- so taking the last is what makes a title several
-        windows share mean the same window through both calls. Taking the
-        first made this method and `find_window` disagree, which is the
-        collision bug `find_window` was itself fixed for.
-
-        Subscribes before it scans, which is the half "checks existing
-        windows first" left open: the two answers describe two instants,
-        and asked in the other order there was a gap between them that a
-        window could open in -- too late for the list, too early for the
-        subscription -- and this then waited out its whole timeout for a
-        signal that had already been emitted. The eager pair
-        (`_subscribe_window_events`/`_window_event_stream`) is used rather
-        than the public `window_events`, which subscribes only once it is
-        iterated: the ordering this method needs is exactly the one that
-        method must not impose on everybody. `contextlib.closing` drops the
-        subscription on the early return, where a bare loop would leave it
-        to garbage collection.
+        `GUIBackend._wait_for_window_via_events` is the whole algorithm --
+        subscribe before scanning, last existing match first, a stale
+        backlog event rechecked against the live list -- shared with the
+        sway, KWin and COSMIC event backends: the deadline cap on the
+        recheck was fixed here first and took two review rounds to reach
+        the sway copy, which is what a hand-synchronized algorithm costs.
+        What stays this backend's own is in the hooks: `_still_open`, with
+        the GDBus millisecond-cap arithmetic. `timeout`, in seconds,
+        bounds the total wait; None blocks indefinitely.
         """
-        self.require(Capability.WINDOW_EVENTS)
-        pattern = re.compile(title)
-        # The caller's own budget, so the live-list check below cannot outlast
-        # it: that check is another synchronous call with a timeout of its own.
-        deadline = None if timeout is None else time.monotonic() + timeout
-        subscription = self._subscribe_window_events()
-        with contextlib.closing(
-            self._window_event_stream(subscription, timeout)
-        ) as events:
-            existing = [w for w in self.windows() if pattern.search(w.title)]
-            if existing:
-                return existing[-1]
-            for event in events:
-                if (
-                    event.change in ("new", "title")
-                    and pattern.search(event.window.title)
-                    and self._still_open(event.window, deadline)
-                ):
-                    return event.window
-        return None
+        return self._wait_for_window_via_events(title, timeout)
+
+    def _opened_window_events(self, timeout=None):
+        """The eager subscription `_wait_for_window_via_events` scans under."""
+        return self._window_event_stream(self._subscribe_window_events(), timeout)
 
     def _still_open(self, window, deadline=None):
         """Whether the shell still lists `window`, asked by handle.

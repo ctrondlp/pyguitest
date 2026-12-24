@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from ..capabilities import Capability, CapabilitySet
 from ..errors import PyGUITestError
 from .base import GUIBackend, Screen, layout_region
+from .windows import _logical
 
 __all__ = ["KScreenBackend", "available"]
 
@@ -62,33 +63,6 @@ compositor call can. Short, because this is one read of a handful of
 outputs, and a caller asking for screens is usually in the middle of
 something.
 """
-
-
-def _logical(size: int, scale: float) -> int:
-    """`size` in logical units: a physical pixel count over the scale.
-
-    The same conversion `windows._logical` makes for Hyprland, and for the
-    same reason -- see `KScreenBackend.screens`. Rounded rather than
-    truncated, since a fractional scale rarely divides exactly and `int()`
-    on a value a hair under the integer loses a pixel off the edge a
-    caller is aiming at. KWin rounds in both orientations, measured; the
-    ceiling `kscreen-doctor -o` prints is the tool's own display and not
-    the space windows are laid out in.
-
-    A scale of zero, None, or anything that is not a number is a
-    compositor saying nothing rather than a 1:1 output, so the size is
-    passed through instead of being divided by a guess. The same answer
-    `windows._logical` gives, down to the non-numeric case: these two are
-    read side by side and a reader should not have to check which of them
-    is the forgiving one.
-    """
-    try:
-        factor = float(scale)
-    except (TypeError, ValueError):
-        return int(size)
-    if factor <= 0:
-        return int(size)
-    return round(size / factor)
 
 
 def _coordinate(raw: object) -> int:

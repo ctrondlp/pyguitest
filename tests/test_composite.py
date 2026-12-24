@@ -2036,6 +2036,144 @@ class TestWindowIdentityAcrossMembers(unittest.TestCase):
             Window(handle=1, backend=Fake("x11", {Capability.WINDOW_LIST})),
         )
 
+    def test_a_second_composite_does_not_rebind_a_members_scope(self):
+        # Window.__hash__ promises the scope is "set once ... and never
+        # changes afterwards". Composing a second composite over a member
+        # that has already issued Windows -- CompositeBackend and member()
+        # are both public API -- used to rebind it: those Windows' hashes
+        # changed while they sat in callers' sets (membership silently
+        # broken), and they stopped comparing equal to the first
+        # composite's other members' windows, so is_window_open answered
+        # False about an open window. First composite wins.
+        listed, watched = self._pair()
+        held = {listed}
+        before = hash(listed)
+        aux = CompositeBackend(
+            [self.lister, Fake("capture", {Capability.SCREEN_CAPTURE})]
+        )
+        self.assertEqual(hash(listed), before)
+        self.assertIn(listed, held)
+        self.assertEqual(listed, watched)
+        # The aux composite still claims its own unclaimed members.
+        self.assertIs(aux.members[1]._identity_scope, aux)
+
+
+class TestSyncConfirmsTheInjectingMembers(unittest.TestCase):
+    """sync() is a claim about the input *this composite* injected.
+
+    Routed purely by capability, it could ping a member other than the one
+    that injected the caller's input. The live shape: an EIS keyboard
+    arriving without a keymap makes eiinput withhold KEY_EVENT/TEXT_ENTRY
+    while keeping POINTER_* and INPUT_SYNC, so send_keys dispatched to
+    uinput while sync() pinged eiinput -- a True that proved nothing about
+    the keystrokes, silently reopening the has-my-input-arrived race the
+    call exists to close.
+    """
+
+    def _syncing(self, name, caps, answer=True):
+        log = self.log
+
+        class Member(Fake):
+            def sync(self, timeout=1.0):
+                log.append((self.name, timeout))
+                return answer
+
+        return Member(name, caps)
+
+    def setUp(self):
+        self.log = []
+
+    def test_an_unconfirmable_injector_withdraws_the_capability(self):
+        # The measured shape: pointer through a member that can sync,
+        # keys through one that cannot.
+        eiinput = self._syncing(
+            "eiinput",
+            {
+                Capability.POINTER_MOVE,
+                Capability.POINTER_BUTTON,
+                Capability.INPUT_SYNC,
+            },
+        )
+        uinput = Fake("uinput", {Capability.KEY_EVENT, Capability.TEXT_ENTRY})
+        composite = CompositeBackend([eiinput, uinput])
+        self.assertNotIn(Capability.INPUT_SYNC, composite.capabilities)
+        with self.assertRaises(CapabilityUnsupported):
+            composite.sync()
+        self.assertEqual(self.log, [])
+
+    def test_every_distinct_injector_is_pinged_once(self):
+        pointer = self._syncing(
+            "eiinput",
+            {
+                Capability.POINTER_MOVE,
+                Capability.POINTER_BUTTON,
+                Capability.POINTER_SCROLL,
+                Capability.INPUT_SYNC,
+            },
+        )
+        keys = self._syncing(
+            "other",
+            {Capability.KEY_EVENT, Capability.TEXT_ENTRY, Capability.INPUT_SYNC},
+        )
+        composite = CompositeBackend([pointer, keys])
+        self.assertIn(Capability.INPUT_SYNC, composite.capabilities)
+        self.assertTrue(composite.sync(timeout=2.0))
+        # Once each; the order follows the injection-capability table, not
+        # member priority.
+        self.assertEqual(sorted(name for name, _ in self.log), ["eiinput", "other"])
+
+    def test_one_member_saying_no_is_the_composites_no(self):
+        pointer = self._syncing(
+            "eiinput", {Capability.POINTER_MOVE, Capability.INPUT_SYNC}
+        )
+        keys = self._syncing(
+            "other", {Capability.KEY_EVENT, Capability.INPUT_SYNC}, answer=False
+        )
+        composite = CompositeBackend([pointer, keys])
+        self.assertFalse(composite.sync())
+
+    def test_a_sync_only_member_with_nothing_injecting_claims_nothing(self):
+        # Nothing to confirm is not a confirmation service: INPUT_SYNC is
+        # withheld rather than advertised on the strength of a member whose
+        # ping describes no input this composite ever sent.
+        syncer = self._syncing("eiinput", {Capability.INPUT_SYNC})
+        lister = Fake("kdotool", {Capability.WINDOW_LIST})
+        composite = CompositeBackend([syncer, lister])
+        self.assertNotIn(Capability.INPUT_SYNC, composite.capabilities)
+        with self.assertRaises(CapabilityUnsupported):
+            composite.sync()
+
+
+class TestDesktopRegionSpansDesktopFollowsTheMember(unittest.TestCase):
+    """The flag answers for the member `desktop_region()` is routed to.
+
+    The Session aim guard reads it off the session's backend before it lets
+    a `desktop_region()` bound refuse anything, so a composite fronting the
+    macOS member must hand through that member's own "main display only"
+    answer -- a composite-level True over a member-level False would
+    reintroduce the multi-display refusal on exactly the sessions that
+    compose.
+    """
+
+    def _info(self, spans):
+        class Info(Fake):
+            @property
+            def desktop_region_spans_desktop(self):
+                return spans
+
+        return Info("info", {Capability.SCREEN_INFO})
+
+    def test_the_screen_info_members_own_answer_is_the_composites(self):
+        for spans in (True, False):
+            composite = CompositeBackend(
+                [self._info(spans), Fake("other", {Capability.KEY_EVENT})]
+            )
+            self.assertIs(composite.desktop_region_spans_desktop, spans)
+
+    def test_with_no_screen_info_member_the_default_stands(self):
+        composite = CompositeBackend([Fake("other", {Capability.KEY_EVENT})])
+        self.assertTrue(composite.desktop_region_spans_desktop)
+
 
 class TestTheCompositeLendsItsLogicalEnvelope(unittest.TestCase):
     """A scaled session the capture member cannot measure on its own.
@@ -2133,25 +2271,90 @@ class TestTheCompositeLendsItsLogicalEnvelope(unittest.TestCase):
             self._cropped(composite, (100, 100, 200, 100)), "200x100+100+100"
         )
 
-    def test_mutters_own_answer_is_preferred_over_the_screens_fallback(self):
-        # DisplayConfig is multi-output aware where `screens()` cannot be,
-        # so it answers first wherever it answers at all -- and then
-        # `screens()` is never even asked, which is what keeps this free
-        # on the desktop that already worked.
+    def test_the_members_answer_outranks_the_mutter_probe(self):
+        # The lender is the session's own authority, so it answers first
+        # and the D-Bus probe is never made. The order used to be the
+        # reverse, and it was wrong twice over: inside a nested compositor
+        # on a GNOME host (a headless sway rig, a nested kwin_wayland) the
+        # session bus still answers for the HOST's Mutter, so the crop was
+        # converted against the host desktop's layout while the right
+        # answer sat in the lent source -- and every non-GNOME session
+        # with PyGObject paid a doomed probe per region crop besides.
         self.mutter.stop()
-        with mock.patch.object(
-            capture_module._displayconfig, "layout_size", return_value=(1280, 720)
-        ):
+        probe = mock.patch.object(
+            capture_module._displayconfig, "layout_size", return_value=(999, 999)
+        )
+        with probe as asked:
             composite = CompositeBackend(
                 [
-                    self._info([self._screen(0, 999, 999)]),
+                    self._info([self._screen(0, 1280, 720, scale=1.5)]),
                     self._capturer((1920, 1080)),
                 ]
             )
             cropped = self._cropped(composite, (100, 100, 200, 100))
+            asked.assert_not_called()
         self.mutter.start()
         self.assertEqual(cropped, "300x150+150+150")
+
+    def test_a_multi_output_member_with_desktop_region_converts_the_crop(self):
+        # The case the lender used to refuse outright: more than one
+        # output. Every backend that reports screens now implements
+        # desktop_region() -- the multi-output logical bounding box,
+        # origin included -- and the lender asks it first, so a dual
+        # 1280x720-at-150% session converts its crops instead of treating
+        # logical units as pixels (the exact wrong-rectangle defect this
+        # mechanism was built to prevent). screens() is not consulted.
+        outer = self
+
+        class Info(Fake):
+            def desktop_region(self):
+                outer.calls.append("desktop_region")
+                return (0, 0, 2560, 720)
+
+            def screens(self):
+                outer.calls.append("screens")
+                return [
+                    outer._screen(0, 1280, 720, 1.5),
+                    outer._screen(1, 1280, 720, 1.5),
+                ]
+
+        composite = CompositeBackend(
+            [
+                Info("kscreen", {Capability.SCREEN_INFO}),
+                self._capturer((3840, 1080)),
+            ]
+        )
+        # A region on the second output, in logical screen coordinates.
+        self.assertEqual(
+            self._cropped(composite, (1300, 100, 200, 100)), "300x150+1950+150"
+        )
+        self.assertIn("desktop_region", self.calls)
         self.assertNotIn("screens", self.calls)
+
+    def test_a_member_whose_desktop_region_is_none_falls_back_to_screens(self):
+        # x11's documented answer -- and any member that declines -- keeps
+        # the single-output screens() reading.
+        outer = self
+
+        class Info(Fake):
+            def desktop_region(self):
+                outer.calls.append("desktop_region")
+                return
+
+            def screens(self):
+                outer.calls.append("screens")
+                return [outer._screen(0, 1280, 720, 1.5)]
+
+        composite = CompositeBackend(
+            [
+                Info("kscreen", {Capability.SCREEN_INFO}),
+                self._capturer((1920, 1080)),
+            ]
+        )
+        self.assertEqual(
+            self._cropped(composite, (100, 100, 200, 100)), "300x150+150+150"
+        )
+        self.assertIn("screens", self.calls)
 
     def test_a_multi_output_session_without_mutter_is_left_as_it_was(self):
         # `Screen` carries no origin, so a bounding box cannot be built

@@ -124,13 +124,16 @@ class KeySender:
         """The contents of the `{...}` opening at `start`, and what follows it.
 
         `{}}` is the escape for a literal closing brace, so a `}` directly
-        after the terminator belongs to this token rather than starting the
-        next one.
+        after an *empty* pair belongs to this token rather than starting the
+        next one. Only an empty pair: after a named token the same `}` is
+        the next literal character, so `{TAB}}` is Tab followed by a typed
+        brace -- absorbing it there turned the token into the unknown key
+        name `TAB}` and blamed the caller for a well-formed string.
         """
         end = keys.find("}", start + 1)
         if end == -1:
             raise ValueError(f"unterminated '{{' in send_keys at position {start}")
-        if keys[end + 1 : end + 2] == "}":
+        if end == start + 1 and keys[end + 1 : end + 2] == "}":
             end += 1
         return keys[start + 1 : end], end + 1
 

@@ -248,12 +248,12 @@ gui.assert_tab_order(["Name", "Email", "Country", "Submit"])
 ```
 
 `send_keys()` carries X11::GUITest's grammar: `^` Ctrl, `%` Alt, `+` Shift,
-`#` Meta, `&` AltGr, `~` Enter, parenthesised groups that nest (`^(+(l)x)`
+`#` Super, `&` AltGr, `~` Enter, parenthesised groups that nest (`^(+(l)x)`
 holds Ctrl across both), a repeat count (`{TAB 3}`), `{PAUSE 500}` for a
 wait in milliseconds, and `{}` key names like `{TAB}` or `{BAC}` — the
 aliases are short, so `{SPC}` rather than `{SPACE}`. [api.md's **Key
-names** section](api.md#key-names) lists every alias and the two modifier
-prefixes that differ per platform. `quote_for_type()` escapes a string that
+names** section](api.md#key-names) lists every alias and what each modifier
+prefix holds per platform. `quote_for_type()` escapes a string that
 contains those characters literally.
 
 **Check before you rely on focus.** Some desktops do not publish per-widget
@@ -419,8 +419,8 @@ note for each — they are collected under the table.
 |---|---|---|
 | `StartApp` / `RunApp` | `start_app` / `run_app` | `start_app` returns an `Application`, not a pid; `run_app` a `CompletedProcess`, not a wait status |
 | `WaitSeconds` | `wait` | Prefer a `wait_for_*` |
-| `SendKeys` | `send_keys` | Same grammar |
-| `QuoteStringForSendKeys` | `quote_for_type` | Also escapes `#` (Meta), which the original missed. Like it, leaves `&` (AltGr) alone — `.replace("&", "{&}")` the result, not the input |
+| `SendKeys` | `send_keys` | Same grammar, one meaning parted: `#` holds the Super/Windows key here, where the original presses the `Meta_L` keysym — spell `{LMA}`/`{RMA}` for that literal key |
+| `QuoteStringForSendKeys` | `quote_for_type` | Also escapes `#`, which the original missed. Like it, leaves `&` (AltGr) alone — `.replace("&", "{&}")` the result, not the input |
 | `PressKey` / `ReleaseKey` / `PressReleaseKey` | `press_key` / `release_key` / `tap_key` | |
 | `MoveMouseAbs` | `move_mouse` | |
 | `ClickMouseButton` | `click` | Buttons 4/5 are now `scroll()` |

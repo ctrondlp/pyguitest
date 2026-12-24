@@ -42,20 +42,20 @@ the desktops that scale."""
 
 
 def _gio():
-    """Import Gio, or return None.
+    """Gio alone, from the one shared PyGObject probe, or None.
 
-    The same PyGObject dependency the atspi extra already needs -- see
-    docs/developers/adr-001-dependencies.md -- so this adds nothing new to
-    install.
+    `portalrequest.gio()` is the import -- the fifth hand copy of it that
+    used to live here had already drifted in shape (it returned Gio with no
+    GLib), which is exactly how a future change to the probe (an added
+    `gi.require_version`, a narrower exception policy) would land in the
+    portal backends and silently not here, forking which sessions each
+    module thinks PyGObject is usable on. This keeps only the unpacking,
+    because nothing in this module wants GLib.
     """
-    try:
-        import gi
+    from . import portalrequest
 
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio
-    except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
-        return None
-    return Gio
+    modules = portalrequest.gio()
+    return None if modules is None else modules[0]
 
 
 def new_proxy():
