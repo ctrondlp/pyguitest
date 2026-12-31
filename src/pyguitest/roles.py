@@ -248,7 +248,7 @@ see `Role.POPUP_MENU` and `MENU_ROLES`.
 
 _SPELLINGS = {name: group for group in _ALIASES for name in group}
 
-_CANONICAL = {"button": Role.PUSH_BUTTON}
+_CANONICAL = {"button": Role.PUSH_BUTTON, "push button menu": Role.PUSH_BUTTON}
 """The one spelling `canonical_role` normalizes each alias group's other
 members to -- `Role`'s own constant, so a script written against
 `Role.PUSH_BUTTON` sees exactly that back from `Element.role`, never the
