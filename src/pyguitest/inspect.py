@@ -54,18 +54,35 @@ def _node_data(element):
 
 
 def tree_data(gui, window=None):
-    """Every window's accessible tree, grouped by owning application.
+    r"""Every window's accessible tree, grouped by owning application.
 
-    `window`, given, is a regex matched against window titles the same way
-    Session.find_window matches (`pattern.search`), so a busy desktop can be
-    scoped to one application's tree.
+    `window`, given, is a regex matched against window titles with
+    `pattern.search`, so a busy desktop can be scoped to one application's
+    tree. A real regex, *unlike* `Session.find_window`, which escapes a
+    plain string to match literally: a CLI flag cannot carry a compiled
+    pattern, so the flag is the regex -- which means a title's own
+    metacharacters need escaping here (`--window "New Document \(Draft\)"`).
+    A string that does not compile raises ValueError naming the fault,
+    rather than letting `re.error` escape as a traceback.
 
     Reaches every toplevel the way the AT-SPI backend's own windows() does --
     gui.elements(role=r) for each r in Role.WINDOW_ROLES, then each match's
     parent is the owning application -- rather than through Window.handle,
     which is documented backend-private.
     """
-    pattern = re.compile(window) if window is not None else None
+    try:
+        pattern = re.compile(window) if window is not None else None
+    except re.error as exc:
+        # Names the parameter, not the CLI flag: `__main__._inspect`
+        # pre-validates and prints its own `--window` copy of this sentence
+        # before connecting, so the only caller that reaches this one is a
+        # library caller -- which this module exists to serve, and which
+        # passed `window=`, never `--window`.
+        raise ValueError(
+            f"window= takes a regular expression, and {window!r} is not "
+            f"one ({exc}); escape regex metacharacters to match a literal "
+            "title"
+        ) from exc
     windows_by_app: dict[str, list] = {}
     app_order: list[str] = []
     for role in Role.WINDOW_ROLES:

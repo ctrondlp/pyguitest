@@ -2155,10 +2155,10 @@ def detect(env: Mapping[str, str] | None = None) -> Environment:
             )
     if uinput_writable and not has_evdev:
         notes.append(
-            "/dev/uinput is writable but python-evdev is not installed; "
-            "install the 'uinput' extra (pip install 'pyguitest[uinput]') to "
-            "use it -- building it needs a C compiler and the matching "
-            "kernel headers"
+            "/dev/uinput is writable but python-evdev cannot be imported; if "
+            "it is not installed, the 'uinput' extra (pip install "
+            "'pyguitest[uinput]') provides it -- building it needs a C "
+            "compiler and the matching kernel headers"
         )
     # A tool that only talks to an X server cannot see native Wayland
     # clients, so it is not a usable transport in a pure Wayland session --

@@ -30,6 +30,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import sys
 from collections import Counter
 from enum import Enum
@@ -195,6 +196,16 @@ def _sandbox_kind() -> str | None:
     return None
 
 
+def _read_host_release(path: pathlib.Path | None) -> str | None:
+    """The Flatpak host's distro family, or None where it cannot be read."""
+    if path is None:
+        return None
+    try:
+        return detect_distro(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+
+
 def _os_release_pretty(path: pathlib.Path) -> str | None:
     """PRETTY_NAME (or NAME plus VERSION_ID) from an os-release file.
 
@@ -258,11 +269,11 @@ def _debug_data(gui) -> dict:
         "distro": {
             "family": detect_distro(),
             "pretty": _os_release_pretty(_OS_RELEASE),
-            "host_family": detect_distro(
-                host_release.read_text(encoding="utf-8", errors="replace")
-            )
-            if host_release is not None and host_release.exists()
-            else None,
+            # _read_host_release rather than a bare read_text: exists() does
+            # not promise readability, and diagnostics must never fail the
+            # report -- _os_release_pretty below already swallows its own
+            # OSError for the same reason.
+            "host_family": _read_host_release(host_release),
             "host_pretty": _os_release_pretty(host_release)
             if host_release is not None
             else None,
@@ -539,7 +550,7 @@ def _format_debug(data: dict) -> str:
     if libei:
         lines.append(
             "libei        "
-            + (f"libei {libei['version']}" if libei["version"] else "version unknown")
+            + (libei["version"] if libei["version"] else "version unknown")
             + (" (native library not loadable)" if not libei["available"] else "")
             + (
                 f" -- eiinput withheld: {libei['unusable_reason']}"
@@ -578,8 +589,24 @@ def _inspect(json_output: bool = False, window: str | None = None) -> int:
 
     Needs Capability.ELEMENT_TREE -- printed as install advice rather than
     a traceback when it is missing, the same way every other capability gap
-    in this file is reported.
+    in this file is reported. A `--window` that is not a valid regex is
+    refused before a session is even opened: `pyguitest inspect --window
+    "New Document (Draft"` -- an unterminated group, the shape a literal
+    title with a parenthesis in it produces -- used to die with an uncaught
+    `re.error` traceback after the connect, for a mistake that was knowable
+    up front.
     """
+    if window is not None:
+        try:
+            re.compile(window)
+        except re.error as exc:
+            print(
+                f"--window takes a regular expression, and {window!r} is "
+                f"not one ({exc}); escape regex metacharacters to match a "
+                "literal title",
+                file=sys.stderr,
+            )
+            return 2
     with connect() as gui:
         if not gui.supports(Capability.ELEMENT_TREE):
             # Threaded here too so every advice() in this file reports

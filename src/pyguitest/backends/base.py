@@ -138,6 +138,25 @@ def matches_text(value: str | None, wanted) -> bool:
     return value == wanted
 
 
+def focused_last(rows, is_focused):
+    """`rows` stably reordered so the focused one is last.
+
+    The one copy of the ordering contract `Session.find_window` reads off
+    the tail: `windows()` lists bottom-to-top where a platform publishes
+    stacking, and where it publishes none -- sway, Hyprland, niri, COSMIC,
+    kdotool, AT-SPI, a pre-stacking Shell extension -- the one position
+    anything can vouch for is the focused window's, so that one goes last
+    and the rest keep the platform's own order. One helper for the same
+    reason `matches_text` above is one: the contract is cross-platform, and
+    the per-backend copies it replaced each spelled the focus signal its own
+    way with nothing but mirror comments holding them together.
+
+    `is_focused` answers for one row, whatever shape the backend's rows
+    are; the sort is stable, so nothing else reorders.
+    """
+    return sorted(rows, key=is_focused)
+
+
 def check_region(
     region: Sequence[float] | None,
     window: Window | None = None,
@@ -866,8 +885,8 @@ class Element(Protocol):
         UIA control types and macOS AX roles are both translated on the way
         out, which is what makes one `Role.PUSH_BUTTON` locator match on all
         three. at-spi2's own disagreements are folded in too -- a push button
-        reads back the same whether the bridge calls it `"button"` or `"push
-        button"`.
+        reads back the same whether the bridge calls it `"button"`, `"push
+        button"` or, for one that opens a menu, `"push button menu"`.
 
         What an *untranslated* role reads as differs, and only one of the two
         is `unknown`: Windows reports `unknown` for a control type outside
@@ -1600,6 +1619,22 @@ class GUIBackend(ABC):
         """Release a key by name."""
         self.require(Capability.KEY_EVENT)
         raise NotImplementedError
+
+    @property
+    def undelivered_held_keys(self) -> tuple[str, ...]:
+        """Keys press_key accepted but has not yet delivered to the desktop.
+
+        Empty for every backend whose press reaches the desktop before
+        press_key returns -- which is all of them except a batching input
+        tool (wtype), whose holds live and die with one subprocess and so
+        are queued until the final release runs the whole chord at once
+        (see ToolInputBackend). CompositeBackend consults this before
+        routing an injection to any other member, because input sent while
+        a queued modifier is still undelivered arrives unmodified with
+        nothing raised -- the silent wrong-result failure the capability
+        set exists to prevent.
+        """
+        return ()
 
     def type_text(
         self, text: str, delay: float = 0.0, allow_keymap_unsafe: bool = True

@@ -65,9 +65,8 @@ spelling, chosen here, not a name the platform uses:
 
 - **UIA has no push button versus toggle button.** There is one control type
   for both, and the difference is a control *pattern*: an element that also
-  answers `TogglePattern` is what at-spi would call `toggle button`. Both
-  come back as `push button` here, and a caller that has to tell them apart
-  asks the pattern rather than the role.
+  answers `TogglePattern` is what at-spi calls a `toggle button`, and
+  `_CONTEXT_CONTROL_TYPES` is where that is asked.
 - **UIA `Text` is at-spi's `label`.** at-spi splits static text into `label`
   (a caption) and `text` (a text body); UIA has one Text control type for
   both, and this backend maps it to `label` flatly. Measured across four
@@ -79,9 +78,9 @@ spelling, chosen here, not a name the platform uses:
   what at-spi would call a `scroll pane`, a `viewport` or a `filler`
   depending on what it contains; there is no scroll-pane control type,
   because scrolling is a pattern here rather than a kind of widget.
-- **The menu-item family collapses too.** at-spi's `check menu item` and
-  `radio menu item` are one UIA control type, for the same reason as the
-  button split: the checked state is a pattern, not a type.
+- **The menu-item family is one control type too.** An item that answers
+  `TogglePattern` is a `check menu item`, by the same rule; nothing tells a
+  `radio menu item` apart, so that role has no Windows spelling.
 
 Five of the values below are real at-spi role names that `roles.py` has no
 constant for -- `calendar`, `menu bar` and `tool tip` among them. They are
@@ -93,6 +92,8 @@ which, and a test checks that they are the only values not in `Role`.
 
 from __future__ import annotations
 
+import contextlib
+import time
 from typing import TYPE_CHECKING, Any
 
 from ..capabilities import Capability, CapabilitySet
@@ -424,8 +425,49 @@ ExpandCollapse still reaches the shim below it.
 Deliberately only a combo box, and not "any element publishing
 ExpandCollapse": a tree item publishes that same pattern and its click means
 *select this row* -- opening it is `expand()`, or a double click, and widening
-this set would quietly rewrite every recorded tree click.
+this set would quietly rewrite every recorded tree click. A menu entry that
+opens a submenu is the other element whose click is an expand, and it has a
+rule of its own in `Element.click`: its Invoke has to be passed over too.
 """
+
+_CLICK_IS_A_SELECTION = frozenset(
+    {Role.LIST_ITEM, Role.TREE_ITEM, Role.TABLE_ROW, Role.TABLE_CELL}
+)
+"""Roles where a click selects, whatever Invoke or a default action answered.
+
+Measured live on Windows 10 19045: Qt 6 publishes Invoke on every element it
+has, and on an item of a list, tree or table it returns success and does
+nothing. WinForms and WPF items do the same with the default action. So
+`click()` reported a row as clicked that was never selected. Invoke is still
+tried first where it is offered, because an item that carries an action of its
+own means something by it.
+"""
+
+_LIST_OPEN_TIMEOUT = 2.0
+"""How long `Element.choose` waits for a drop-down's items to be published.
+
+They do not exist until the list is on screen (WinForms, WPF and native Win32
+alike), and the call that opens it can return first.
+"""
+
+_CHOICE_TIMEOUT = 0.4
+"""How long each route to a drop-down's item is given to show in the control."""
+
+_MENU_TIMEOUT = 0.4
+"""How long a click on a menu opener waits for the menu to report the change.
+
+A native Win32 menu reported itself open about 45 ms after the call returned,
+and a second click made before then opened it again instead of closing it.
+"""
+
+_POLL_INTERVAL = 0.05
+"""Seconds between reads while any of those waits runs."""
+
+_DROPDOWN_DEPTH = 4
+"""How far above an item its combo box is looked for: `list`, then the box."""
+
+_ITEM_HOLDERS = (Role.COMBO_BOX, Role.LIST, Role.MENU_BAR)
+"""What an item under it belongs to, so it is no loose drop-down's item."""
 
 _MAX_DEPTH = 24
 """Descent limit for `element_at`, so a cyclic tree cannot spin forever.
@@ -438,6 +480,16 @@ deepest one.
 
 _ABSENT = object()
 """A default no COM property can return. See `Element.alive`."""
+
+
+def _wait_until(answer, timeout):
+    """Poll `answer()` until it is true or `timeout` runs out; its last value."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = answer()
+        if value or time.monotonic() >= deadline:
+            return value
+        time.sleep(_POLL_INTERVAL)
 
 
 def _null_to_none(pointer):
@@ -1247,21 +1299,33 @@ class Element(SharedElement):
     def click(self, via=None):
         """Act on the element directly -- no coordinates, no injection.
 
-        Four routes, in the order providers implement them: the Invoke
-        pattern, which is a button's own "I have been pressed"; the Toggle
-        pattern, which is what a check box or a switch publishes instead --
-        `atspi.Element.click` reaches both on Linux, so a role of `check box`
-        has to keep working here; and then `LegacyIAccessiblePattern`'s
-        default action, which is how a provider written for MSAA exposes its
-        click -- *except* on a combo box, where the widget's own
-        ExpandCollapse pattern is tried first and the MSAA shim after it. That
-        one reordering is the whole of `_CLICK_IS_AN_EXPAND`, which is where
-        the live measurement behind it lives: a combo box advertises a default
-        action and then raises from it, so the shim cannot be the route a
-        recorded `gui.dropdown(...).click()` depends on. A click on a combo
-        box toggles its list, which is what the native control does with one;
-        `expand()` and `collapse()` are the explicit forms for a script that
-        wants one direction only.
+        Three kinds of element have a click of their own, because on most
+        toolkits Invoke reports success on them and does nothing:
+
+        - A menu entry that opens a menu has it opened, and a second click on
+          a menu bar's closes it. See `_click_submenu_opener`.
+        - An item in a combo box's open list is chosen, as `choose` does it,
+          and the list closes.
+        - Any other list, tree or table item is selected after its Invoke, if
+          Invoke left it unselected. See `_CLICK_IS_A_SELECTION`, and
+          `_qt_selected_another_row` for the Qt items that takes the pointer.
+
+        For everything else there are four routes, in the order providers
+        implement them: the Invoke pattern, which is a button's own "I have
+        been pressed"; the Toggle pattern, which is what a check box or a
+        switch publishes instead -- `atspi.Element.click` reaches both on
+        Linux, so a role of `check box` has to keep working here; and then
+        `LegacyIAccessiblePattern`'s default action, which is how a provider
+        written for MSAA exposes its click -- *except* on a combo box, where
+        the widget's own ExpandCollapse pattern is tried first and the MSAA
+        shim after it. That one reordering is the whole of
+        `_CLICK_IS_AN_EXPAND`, which is where the live measurement behind it
+        lives: a combo box advertises a default action and then raises from
+        it, so the shim cannot be the route a recorded
+        `gui.dropdown(...).click()` depends on. A click on a combo box toggles
+        its list, which is what the native control does with one; `expand()`
+        and `collapse()` are the explicit forms for a script that wants one
+        direction only.
 
         A pattern that is offered but refuses -- a disabled button, a provider
         that answers an error -- raises through `_call_pattern` with the
@@ -1303,14 +1367,21 @@ class Element(SharedElement):
             return
         if route == "action":
             require_click_route(self, "action")
-        for action in ("invoke", "toggle"):
-            if self._backend._call_pattern(self.node, action):
-                return
-        if self.role in _CLICK_IS_AN_EXPAND and self.expandable:
-            if self.expanded:
-                self.collapse()
-            else:
-                self.expand()
+        role = self.role
+        if role in Role.MENU_ITEM_ROLES and self.expandable:
+            self._click_submenu_opener()
+            return
+        if self._chosen_from_a_dropdown():
+            return
+        acted = any(
+            self._backend._call_pattern(self.node, action)
+            for action in ("invoke", "toggle")
+        )
+        if role in _CLICK_IS_A_SELECTION and self._select_if_offered(route):
+            return
+        if acted:
+            return
+        if role in _CLICK_IS_AN_EXPAND and self._toggle_list():
             return
         # The last resort is different from Invoke and Toggle above, whose
         # failure is a real refusal the caller must see (a disabled button's
@@ -1335,9 +1406,9 @@ class Element(SharedElement):
             raise ElementNotActionable(
                 self.role,
                 self.name,
-                "UI Automation offers it no Invoke, Toggle, ExpandCollapse or "
-                "LegacyIAccessible pattern, and via='action' forbids the "
-                "pointer fallback",
+                "UI Automation offers it no Invoke, Toggle, SelectionItem, "
+                "ExpandCollapse or LegacyIAccessible pattern, and via='action' "
+                "forbids the pointer fallback",
             )
         click_by_pointer(
             self,
@@ -1347,6 +1418,130 @@ class Element(SharedElement):
             else "UI Automation offers it no Invoke, Toggle or "
             "LegacyIAccessible pattern, so there is no accessible action to "
             "perform",
+        )
+
+    def _click_submenu_opener(self):
+        """Open the menu this entry leads to, or close it where a click would.
+
+        Through ExpandCollapse and not Invoke, which these entries mostly
+        publish as well. Measured on Windows 10 19045: Qt's Invoke on "File"
+        returns success and opens nothing, WPF's entry has no Invoke, and
+        Expand opens the menu on both, on WinForms and on a native Win32 menu,
+        for a menu bar entry and for a submenu's alike.
+
+        A second click closes a menu bar's menu. On an entry inside a menu it
+        leaves the submenu open, and so does this.
+
+        One case has no accessible route: while the real pointer rests on a
+        native Win32 menu bar, Windows closes a submenu again as soon as Expand,
+        Invoke or the default action opens it. Moving the pointer away first
+        opens it, and so does `click(via="pointer")`.
+        """
+        if not self.expanded:
+            self.expand()
+            _wait_until(lambda: self.expanded, _MENU_TIMEOUT)
+            return
+        parent = self.parent
+        if parent is not None and parent.role == Role.MENU_BAR:
+            self.collapse()
+            _wait_until(lambda: not self.expanded, _MENU_TIMEOUT)
+
+    def _select_if_offered(self, route):
+        """Select this item; False where it cannot be, or is already gone.
+
+        A disabled one is asked even where it is selected already, and its
+        refusal is raised, as a disabled button's is.
+        """
+        if not self.selectable:
+            return False
+        if self.selected and self.enabled:
+            return True
+        try:
+            if not self._backend._call_pattern(self.node, "select"):
+                return False
+        except CapabilityUnsupported:
+            if not self.enabled:
+                raise
+            return False
+        if self._qt_selected_another_row():
+            self._select_by_pointer(route)
+        return True
+
+    def _qt_selected_another_row(self):
+        """Whether a Select on this item went to a different row of its tree.
+
+        Qt finds the row by the item's position *within its own parent item*,
+        so an item nested in a tree selects one further up: Select on "Child
+        A", first under "Parent", selected "Parent" and reported success. Seen
+        on Windows 10 19045 with Qt 6.11, for `do default action` as well, and
+        in Qt's accessibility on Linux too. UI Automation has no call that
+        names the row another way.
+        """
+        return (
+            self.role == Role.TREE_ITEM
+            and _current(self.node, "CurrentFrameworkId", "") == "Qt"
+            and not _wait_until(lambda: self.selected, _CHOICE_TIMEOUT)
+        )
+
+    def _select_by_pointer(self, route="auto"):
+        """Click this item where it is, once Qt has selected another row.
+
+        Refused where the click would land on something else, which is where
+        the tree has it scrolled out of view, and checked afterwards: at the
+        edge of the tree a row's center can be too close to the frame for the
+        click to count.
+        """
+        refusal = "Qt selected another row of its tree instead"
+        if route == "action":
+            raise ElementNotActionable(
+                self.role,
+                self.name,
+                f"{refusal}, and via='action' forbids the pointer fallback",
+            )
+        # The landing check needs a Session (element_at and extents are
+        # composed there, not on this backend), so an element nobody bound
+        # proceeds unchecked rather than refusing: every user-facing route
+        # arrives bound, and a backend-level caller who built their own
+        # Element keeps the pre-check-era behavior -- a blind pointer click
+        # -- instead of losing the selection outright.
+        if self._session is not None and not self._session.pointer_reaches(self):
+            raise ElementNotActionable(
+                self.role,
+                self.name,
+                f"{refusal}, and a pointer click would not land on it: it is "
+                "scrolled out of view, or something covers it",
+            )
+        click_by_pointer(self, refusal)
+        if not _wait_until(lambda: self.selected, _CHOICE_TIMEOUT):
+            raise ElementNotActionable(
+                self.role,
+                self.name,
+                f"{refusal}, and a pointer click did not select it either. In a "
+                "tree that selects nothing, use click(via='pointer'), which "
+                "does not check",
+            )
+
+    def _toggle_list(self):
+        """Open or close this combo box's list; False where nothing does."""
+        if not self.expandable:
+            return self._press_drop_button()
+        if self.expanded:
+            self.collapse()
+        else:
+            self.expand()
+        return True
+
+    def _press_drop_button(self):
+        """Press the button a combo box opens its list with; False without one.
+
+        For a combo box publishing no ExpandCollapse. A WinForms one whose
+        application uses the older accessibility support is that: its default
+        action returns success and opens nothing, and the button inside it,
+        named "Open" or "Close", works.
+        """
+        buttons = [child for child in self.children if child.role == Role.PUSH_BUTTON]
+        return len(buttons) == 1 and self._backend._call_pattern(
+            buttons[0].node, "invoke"
         )
 
     def focus(self):
@@ -1421,14 +1616,26 @@ class Element(SharedElement):
         no SelectionItem pattern, for the same reason `set_text` refuses: a
         caller who asked for a selection and got nothing has no way to tell
         that apart from a selection that happened.
+
+        An item in a combo box's open list is chosen, as `choose` does it, and
+        the list closes. Selecting it alone is not enough on most toolkits --
+        see `_commit`.
+
+        A nested item of a Qt tree is clicked with the pointer where Qt selects
+        a different row, and `ElementNotActionable` is raised where that does
+        not select it either. See `_qt_selected_another_row`.
         """
-        if self._backend._call_pattern(self.node, "select"):
+        if self._chosen_from_a_dropdown():
             return
-        raise CapabilityUnsupported(
-            Capability.ELEMENT_ACTION,
-            self._backend.name,
-            f"{self!r} publishes no SelectionItem pattern, so it cannot be selected",
-        )
+        if not self._backend._call_pattern(self.node, "select"):
+            raise CapabilityUnsupported(
+                Capability.ELEMENT_ACTION,
+                self._backend.name,
+                f"{self!r} publishes no SelectionItem pattern, so it cannot be "
+                "selected",
+            )
+        if self._qt_selected_another_row():
+            self._select_by_pointer()
 
     def expand(self):
         """Open this tree item or similar disclosure control.
@@ -1466,36 +1673,324 @@ class Element(SharedElement):
         """Pick `option` from this dropdown by its visible text.
 
         UIA has no combo-box value setter the way dogtail's `combovalue` is, so
-        this is the two real steps: expand the control, then find the item and
-        select it. Expanded first because a combo box's list usually does not
-        exist in the tree until the popup opens.
+        this is what a person does: open the list, find the item, pick it.
+        Opened first because a combo box's items usually do not exist in the
+        tree until the list is on screen, and waited for because opening it can
+        return before they do.
 
-        The item is looked for among this element's own descendants and then
-        under the tree root, in that order, because the two kinds of combo box
-        put it in different places: a Win32 one keeps its list inside the
-        control, and a UWP or WPF one puts the popup beside the whole window
-        rather than inside the box. Whatever is found is selected through its
-        SelectionItem pattern, or clicked where it has none -- a menu entry in a
-        popup is often Invoke-only. Raises ElementNotFound naming the option
-        when neither place has it.
+        `_listed` is where the item is looked for, then `_loose`; `_commit`
+        picks it and checks that the control took it.
+        Raises ElementNotFound naming the option when nothing has it, with the
+        list closed again, ElementNotActionable when the control did not take
+        it, and CapabilityUnsupported for a disabled option.
         """
-        self._backend._call_pattern(self.node, "expand")
-        for container in (self, self._backend.root_element()):
-            # The entry can be any of the menu-item roles -- a checkable one
-            # is a `check menu item`, not a `menu item` -- and the sequence
-            # keeps it one walk; see Role.MENU_ITEM_ROLES.
-            for role in (Role.MENU_ITEM_ROLES, Role.LIST_ITEM):
-                candidate = container.child(role=role, name=option)
-                if candidate is None:
-                    continue
-                if candidate.selectable:
-                    candidate.select()
-                else:
-                    candidate.click()
-                return
-        raise ElementNotFound(
-            f"no list item or menu item named {option!r} is in {self!r} or "
-            "anywhere on the desktop"
+        self._open_list()
+        found = _wait_until(
+            lambda: next(iter(self._listed(option)), None), _LIST_OPEN_TIMEOUT
+        ) or self._loose(option)
+        if found is None:
+            self._close_list()
+            raise ElementNotFound(
+                f"no list item or menu item named {option!r} is in {self!r} or "
+                "anywhere else in its application"
+            )
+        self._commit(found)
+
+    def _open_list(self):
+        """Put this combo box's list on screen, where it is not there already."""
+        if self.expanded is True:
+            return
+        if not self._backend._call_pattern(self.node, "expand"):
+            self._press_drop_button()
+
+    def _close_list(self):
+        """Take the list down again, where it is still up.
+
+        A box with no ExpandCollapse does not say, so there it is up while the
+        desktop has a list of this process. Its window is asked to close it:
+        the button that opened it is out of the tree while the list is up, and
+        pressing it only toggles.
+        """
+        if self.expanded:
+            with contextlib.suppress(CapabilityUnsupported):
+                self.collapse()
+        elif self.expanded is None and self._popup_lists():
+            hwnd = _property_value(self.node, UIA_NativeWindowHandlePropertyId, 0)
+            lib = _winapi.user32()
+            if hwnd and lib is not None:
+                lib.SendMessageTimeoutW(
+                    hwnd,
+                    _winapi.CB_SHOWDROPDOWN,
+                    0,
+                    0,
+                    _winapi.SMTO_ABORTIFHUNG,
+                    1000,
+                    None,
+                )
+
+    def _popup_lists(self):
+        """This process's lists that are windows straight on the desktop."""
+        pid = self.pid
+        return [
+            element
+            for element in self._backend.root_element().children
+            if element.pid == pid and element.role == Role.LIST
+        ]
+
+    def _listed(self, option):
+        """The open list's items named `option`, in this process.
+
+        Two places, because toolkits put a drop-down's list in different ones.
+        WinForms opens it as a window of its own, straight on the desktop.
+        Win32 and Qt keep it inside the combo box, and WPF publishes the items
+        there as well.
+
+        The desktop is asked first, and only for its own children. While a
+        WinForms list is open the combo box claims the whole desktop as its
+        descendants, so searching the box takes a second and turns up other
+        applications' items; that is also why an item has to be this process's.
+
+        The pid filter knowingly trades away a popup whose items UIA
+        attributes to *another* process (out-of-process hosting, as some
+        shell-hosted flyouts do): such an item cannot be verified as this
+        box's at all, and the unfiltered desktop search that used to find it
+        also picked other applications' same-named items -- a confidently
+        wrong choice, which is worse than the ElementNotFound this raises.
+        """
+        for container in (*self._popup_lists(), self):
+            items = self._items_named(option, container)
+            if items:
+                return items
+        return []
+
+    def _loose(self, option):
+        """The first `option` in this process that no other control holds.
+
+        The third place, for a popup that sits beside the whole window rather
+        than on the desktop or in the box. Looked in only once the list has had
+        its time to appear in the other two: this search also reaches every
+        other list and menu of the application, and an item of the same name in
+        one of those is not a choice in this box.
+        """
+        for item in self._items_named(option, None):
+            above = item.parent
+            for _ in range(_MAX_DEPTH):
+                if above is None:
+                    return item
+                if above.role in _ITEM_HOLDERS:
+                    break
+                above = above.parent
+        return None
+
+    def _items_named(self, option, container):
+        """Every entry named `option` of this process, under `container`."""
+        pid = self.pid
+        # The entry can be any of the menu-item roles -- a checkable one is a
+        # `check menu item`, not a `menu item` -- and the sequence keeps it one
+        # walk; see Role.MENU_ITEM_ROLES.
+        return [
+            item
+            for item in self._backend.find_elements(
+                role=(*Role.MENU_ITEM_ROLES, Role.LIST_ITEM),
+                name=option,
+                within=container,
+            )
+            if item.pid == pid
+        ]
+
+    def _commit(self, item):
+        """Make `item`, from this combo box's open list, the value it holds.
+
+        Every toolkit takes a different call here, and most accept the wrong
+        one and do nothing or half of it. Measured on Windows 10 19045:
+
+        - Native Win32 takes Invoke. Select changes what the box shows and
+          never tells the application (no `CBN_SELCHANGE`).
+        - WinForms takes Select. Invoke does nothing, except that on an
+          editable box it closes the list. On one that is not editable the list
+          stays open after Select, and closing it puts the old value back;
+          selecting the item once more with the list closed is what holds.
+          With the older accessibility support it takes Invoke, like Win32.
+        - WPF takes Select and leaves the list open; closing it keeps the value.
+        - Qt 6 returns success from Invoke, only highlights on Select, and
+          takes the default action. It publishes a disabled item as enabled,
+          and that action then closes the list and changes nothing. Select is
+          what tells: a disabled item is not highlighted by it.
+
+        So the routes are tried in that order, each until the control shows
+        the choice: its text is the item's, or has changed. A list that closed
+        counts as well, for an application that acts on the choice and then
+        puts the box back, except on WinForms, where it proves nothing. So does
+        an open list that no longer holds the item, for one that fills its list
+        anew. A box that is gone went with the window the choice closed.
+        """
+        name, before = item.name, self.text
+        framework = _current(self.node, "CurrentFrameworkId", "")
+        closing_counts = self.expanded is True and framework != "WinForm"
+
+        def taken():
+            if not self.alive:
+                return True
+            text = self.text
+            if text is None:
+                # Neither the box nor the item says anything: nothing to doubt.
+                shown = item.selected is not False
+            else:
+                shown = text == name or text != before
+            if shown or (closing_counts and self.expanded is False):
+                return True
+            return refilled()
+
+        def holds_it():
+            return any(
+                self._backend._same(other.node, item.node)
+                for other in self._listed(name)
+            )
+
+        # An item `_loose` found was never in there, and its absence later says
+        # nothing.
+        was_listed = holds_it()
+
+        def refilled():
+            # Not `item.alive`: WPF and WinForms still answer for an item that
+            # was taken out. Asked in this order because a closed list holds
+            # nothing either.
+            return was_listed and not holds_it() and self.expanded is True
+
+        refusal = None
+        for action in ("invoke", "select", "do default action"):
+            try:
+                offered = self._backend._call_pattern(item.node, action)
+            except CapabilityUnsupported as exc:
+                # The window can close before the call has its answer.
+                if not self.alive:
+                    return
+                if not item.enabled:
+                    self._close_list()
+                    raise self._disabled(item) from exc
+                refusal = exc
+                continue
+            if offered and _wait_until(taken, _CHOICE_TIMEOUT):
+                break
+            if action == "select" and framework == "Qt" and item.selected is False:
+                self._close_list()
+                raise self._disabled(item)
+        else:
+            self._close_list()
+            raise self._not_taken(item, name, before) from refusal
+        if self.expanded:
+            # What a list filled anew shows is the application's own doing.
+            self._close_on(item, name, None if refilled() else self.text)
+
+    def _close_on(self, item, name, chosen):
+        """Close the list, and see that the box still shows `chosen` after it.
+
+        WinForms puts the old value back, and takes one more Select. None is a
+        value nothing is known about.
+        """
+        self._close_list()
+        if chosen is None or self.text == chosen:
+            return
+        with contextlib.suppress(CapabilityUnsupported):
+            self._backend._call_pattern(item.node, "select")
+        if not _wait_until(
+            lambda: self.text == chosen or not self.alive, _CHOICE_TIMEOUT
+        ):
+            raise self._not_taken(item, name, self.text)
+
+    def _disabled(self, item):
+        """The error for an item its application has disabled."""
+        return CapabilityUnsupported(
+            Capability.ELEMENT_ACTION,
+            self._backend.name,
+            f"{item!r} is disabled, so {self!r} does not take it",
+        )
+
+    def _not_taken(self, item, name, shown):
+        """The error for an item this combo box did not take."""
+        return ElementNotActionable(
+            item.role, name, f"{self!r} did not take it: it still shows {shown!r}"
+        )
+
+    def _chosen_from_a_dropdown(self):
+        """Choose this item where it is in a combo box's open list; else False.
+
+        Win32 and Qt keep the list under the combo box, so the box is two up.
+        WinForms puts the list on the desktop, and WPF gives the items a window
+        of their own; from there nothing leads back, so the box is the one in
+        this process that says it is open. The older WinForms accessibility
+        support does not say that either, and there it is the box the list is
+        named after.
+
+        A WPF item is published twice, under that window and inside the box,
+        and only the second takes a selection.
+        """
+        if self.role != Role.LIST_ITEM:
+            return False
+        above = []
+        element = self
+        for _ in range(_DROPDOWN_DEPTH):
+            element = element.parent
+            if element is None:
+                break
+            if element.role == Role.COMBO_BOX:
+                element._commit(self)
+                return True
+            above.append(element)
+        in_a_window = bool(above) and above[0].role == Role.WINDOW
+        # `[list, desktop]`, the desktop being what has no parent.
+        on_the_desktop = len(above) == 2 and above[0].role == Role.LIST
+        if not (in_a_window or on_the_desktop):
+            return False
+        pid = self.pid
+        boxes = self._backend.find_elements(
+            role=Role.COMBO_BOX, predicate=lambda box: box.pid == pid
+        )
+        box = next((box for box in boxes if box.expanded), None)
+        if box is None and on_the_desktop:
+            named = [
+                box
+                for box in boxes
+                if box.expanded is None and box.name == above[0].name
+            ]
+            box = named[0] if len(named) == 1 else None
+        if box is None:
+            return False
+        box._commit(self._twin_in(box, above[0]) if in_a_window else self)
+        return True
+
+    def _twin_in(self, box, window):
+        """This WPF item as `box` publishes it, where it takes a selection.
+
+        Matched by name, and by position among the items that share it.
+        """
+        inside = box._listed(self.name)
+        if not inside:
+            return self
+        outside = [
+            item
+            for item in window.children
+            if item.role == Role.LIST_ITEM and item.name == self.name
+        ]
+        if len(inside) == len(outside):
+            for twin, item in zip(inside, outside, strict=True):
+                if self._backend._same(item.node, self.node):
+                    return twin
+            # Equal counts with no identity match is a different story from
+            # a count mismatch, and saying "N where its list shows N" for it
+            # asserted a contradiction that hid the real cause.
+            raise ElementNotActionable(
+                self.role,
+                self.name,
+                f"none of the {len(outside)} items of that name in {box!r} "
+                "is this one any more -- its list refreshed its items since "
+                "this element was found, so look it up again",
+            )
+        raise ElementNotActionable(
+            self.role,
+            self.name,
+            f"{box!r} has {len(inside)} items of that name where its list shows "
+            f"{len(outside)}, so which of them this is cannot be told",
         )
 
     def child(self, role=None, name=None):
@@ -2270,7 +2765,36 @@ class UiaBackend(GUIBackend):
             return None
         if node is None or not self._covers(node, x, y):
             return None
-        return Element(self._descend(node, x, y), self)
+        node = self._descend(node, x, y)
+        button = self._button_over_a_tab(node, x, y)
+        return Element(node if button is None else button, self)
+
+    def _button_over_a_tab(self, node, x, y):
+        """The button drawn over the tab `node` at the point, or None.
+
+        A Qt tab bar too narrow for its tabs draws its two scroll buttons on
+        top of them and publishes the buttons as the tabs' siblings, listed
+        after them, so the hit test names the tab underneath. A click there
+        scrolls the bar. Measured on Windows 10: the middle of "Scroll Right"
+        answered `page tab 'Sliders & Ranges'`. A bar whose tabs all fit
+        publishes neither button.
+
+        One of three hand-synchronized copies of this quirk's rule --
+        `AtspiBackend._button_over_a_tab` (which also requires SHOWING,
+        because the Qt builds there publish both buttons on every bar) and
+        `MacosBackend._hit` are the others. A refinement here almost
+        certainly belongs in them too.
+        """
+        if Element(node, self).role != Role.PAGE_TAB:
+            return None
+        bar = self._parent(node)
+        for sibling in () if bar is None else self._children(bar):
+            if (
+                self._covers(sibling, x, y)
+                and Element(sibling, self).role == Role.PUSH_BUTTON
+            ):
+                return sibling
+        return None
 
     def _descend(self, node, x, y):
         """Follow the point down to the deepest child that really covers it.

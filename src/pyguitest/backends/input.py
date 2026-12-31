@@ -83,7 +83,7 @@ _YDOTOOL_KEY_ALIASES = {
     "END": "107",  # KEY_END
     "HOM": "102",  # KEY_HOME
     "ENT": "28",  # KEY_ENTER
-    "ESC": "1",  # KEY_ESC
+    "ESC": "01",  # KEY_ESC
     "INS": "110",  # KEY_INSERT
     "NUM": "69",  # KEY_NUMLOCK
     "PGD": "109",  # KEY_PAGEDOWN
@@ -118,7 +118,146 @@ _YDOTOOL_KEY_ALIASES = {
 }
 """ydotool's version of GUIBackend.KEY_ALIASES: send_keys()'s `{BAC}`-style
 abbreviations, but as numeric codes. BRE(ak), CAN(cel), HEL(p) and PRT are
-left out, same as UinputBackend -- no settled evdev key for them either."""
+left out, same as UinputBackend -- no settled evdev key for them either.
+
+Codes below 10 are written with two digits in every table here, because
+`press_key` reads a lone digit as the digit key -- see `_ydotool_key_code`."""
+
+_YDOTOOL_KEYSYM_NAMES = {
+    "return": "28",  # KEY_ENTER
+    "escape": "01",  # KEY_ESC
+    "backspace": "14",  # KEY_BACKSPACE
+    "tab": "15",  # KEY_TAB
+    "space": "57",  # KEY_SPACE
+    "prior": "104",  # KEY_PAGEUP
+    "next": "109",  # KEY_PAGEDOWN
+    "page_up": "104",
+    "page_down": "109",
+    "home": "102",  # KEY_HOME
+    "end": "107",  # KEY_END
+    "insert": "110",  # KEY_INSERT
+    "delete": "111",  # KEY_DELETE
+    "up": "103",  # KEY_UP
+    "down": "108",  # KEY_DOWN
+    "left": "105",  # KEY_LEFT
+    "right": "106",  # KEY_RIGHT
+    "print": "99",  # KEY_SYSRQ -- Print Screen, not the printer key
+    "sys_req": "99",
+    "caps_lock": "58",  # KEY_CAPSLOCK
+    "num_lock": "69",  # KEY_NUMLOCK
+    "scroll_lock": "70",  # KEY_SCROLLLOCK
+    "menu": "127",  # KEY_COMPOSE -- the context-menu key, not KEY_MENU
+    "control_l": "29",  # KEY_LEFTCTRL
+    "control_r": "97",  # KEY_RIGHTCTRL
+    "alt_l": "56",  # KEY_LEFTALT
+    "alt_r": "100",  # KEY_RIGHTALT
+    "shift_l": "42",  # KEY_LEFTSHIFT
+    "shift_r": "54",  # KEY_RIGHTSHIFT
+    "meta_l": "125",  # KEY_LEFTMETA
+    "meta_r": "126",  # KEY_RIGHTMETA
+    "super_l": "125",  # evdev has no separate Super keycode; same as Meta
+    "super_r": "126",
+    "iso_level3_shift": "100",  # KEY_RIGHTALT
+    "minus": "12",
+    "equal": "13",
+    "bracketleft": "26",  # KEY_LEFTBRACE
+    "bracketright": "27",  # KEY_RIGHTBRACE
+    "semicolon": "39",
+    "apostrophe": "40",
+    "grave": "41",
+    "backslash": "43",
+    "comma": "51",
+    "period": "52",  # KEY_DOT
+    "slash": "53",
+    "f1": "59",
+    "f2": "60",
+    "f3": "61",
+    "f4": "62",
+    "f5": "63",
+    "f6": "64",
+    "f7": "65",
+    "f8": "66",
+    "f9": "67",
+    "f10": "68",
+    "f11": "87",
+    "f12": "88",
+    "kp_add": "78",  # KEY_KPPLUS
+    "kp_subtract": "74",  # KEY_KPMINUS
+    "kp_multiply": "55",  # KEY_KPASTERISK
+    "kp_divide": "98",  # KEY_KPSLASH
+    "kp_enter": "96",  # KEY_KPENTER
+    "kp_decimal": "83",  # KEY_KPDOT
+    "kp_separator": "121",  # KEY_KPCOMMA
+    "kp_0": "82",
+    "kp_1": "79",
+    "kp_2": "80",
+    "kp_3": "81",
+    "kp_4": "75",
+    "kp_5": "76",
+    "kp_6": "77",
+    "kp_7": "71",
+    "kp_8": "72",
+    "kp_9": "73",
+}
+"""X11 keysym names as numeric input-event codes, lowercased for lookup.
+
+UinputBackend's `_KEYSYM_NAMES` for this tool. The key vocabulary this
+package documents is the X11 keysym, and ydotool speaks only numeric codes:
+`ydotool key Return:1` presses nothing and exits 0 (1.0.4), so an
+untranslated name would be a key silently lost.
+
+The name set is uinput's `_KEYSYM_NAMES` plus the spellings uinput reaches
+through its `KEY_<NAME>` fallback, spelled out because there is no evdev
+module here to ask. Values follow include/uapi/linux/input-event-codes.h.
+`test_key_vocabulary` checks that no name uinput translates is missing."""
+
+
+_YDOTOOL_NO_STANDARD_KEY = frozenset({"break", "cancel", "help"})
+"""Documented names no ordinary keyboard emits, refused as uinput refuses them."""
+
+
+def _ydotool_key_code(key: str) -> str:
+    """Resolve a key name to the numeric input-event code ydotool takes.
+
+    One digit is the digit key, as on every other backend. Two or more are a
+    raw input-event code, ydotool's own vocabulary and what this adapter's
+    send_keys tables hand back to press_key; a code below 10 is therefore
+    written `"01"`, and the padding is dropped before the tool sees it.
+    Anything else is an X11 keysym name or a single unshifted character.
+
+    A name that is no key at all is a ValueError. A documented key with no
+    code on an ordinary keyboard is CapabilityUnsupported, whether it arrives
+    spelled out or as the brace alias `_YDOTOOL_KEY_ALIASES` leaves out.
+    """
+    if key not in _YDOTOOL_KEY_ALIASES:
+        key = GUIBackend.KEY_ALIASES.get(key, key)
+    lowered = key.lower()
+    if lowered in _YDOTOOL_NO_STANDARD_KEY:
+        raise CapabilityUnsupported(
+            Capability.KEY_EVENT,
+            "ydotool",
+            f"{key!r} is not a key an ordinary keyboard sends, so nothing is "
+            "obliged to act on it",
+        )
+    if len(key) > 1 and key.isascii() and key.isdigit():
+        code: str | None = key
+    elif lowered in _YDOTOOL_KEYSYM_NAMES:
+        code = _YDOTOOL_KEYSYM_NAMES[lowered]
+    else:
+        code = (
+            _YDOTOOL_LETTERS.get(lowered)
+            or _YDOTOOL_DIGITS.get(key)
+            or _YDOTOOL_PLAIN.get(key)
+        )
+    if code is None:
+        raise ValueError(
+            f"unknown key name {key!r} on ydotool; names are X11 keysyms "
+            "(`Return`, `F5`, `space`), one unshifted printable ASCII "
+            "character, or a Linux input-event code of two or more digits "
+            "(`28`, or `01` for a code below 10)"
+        )
+    return str(int(code))
+
 
 _YDOTOOL_LETTERS = {
     "a": "30",
@@ -150,14 +289,14 @@ _YDOTOOL_LETTERS = {
 }
 _YDOTOOL_DIGITS = {
     "0": "11",
-    "1": "2",
-    "2": "3",
-    "3": "4",
-    "4": "5",
-    "5": "6",
-    "6": "7",
-    "7": "8",
-    "8": "9",
+    "1": "02",
+    "2": "03",
+    "3": "04",
+    "4": "05",
+    "5": "06",
+    "6": "07",
+    "7": "08",
+    "8": "09",
     "9": "10",
 }
 _YDOTOOL_PLAIN = {
@@ -179,14 +318,14 @@ _YDOTOOL_PLAIN = {
     #             raised ValueError mid-string on this backend alone.
 }
 _YDOTOOL_SHIFTED = {
-    "!": "2",
-    "@": "3",
-    "#": "4",
-    "$": "5",
-    "%": "6",
-    "^": "7",
-    "&": "8",
-    "*": "9",
+    "!": "02",
+    "@": "03",
+    "#": "04",
+    "$": "05",
+    "%": "06",
+    "^": "07",
+    "&": "08",
+    "*": "09",
     "(": "10",
     ")": "11",
     "_": "12",
@@ -284,21 +423,51 @@ def _xdotool_like(name: str) -> CommandTable:
     }
 
 
+_WTYPE_LAST_KEY = ("-p", "VoidSymbol")
+"""Ends a wtype invocation with a key nobody needs, so GTK3 honors the rest.
+
+wtype uploads a keymap holding only the keys it was asked for, in the order it
+met them, and GTK3 never looks at a keymap's last keycode when it resolves a
+key binding. A lone Return, arrow or Ctrl+C was therefore always the one it
+could not see: the application received the key and did nothing. Measured on
+Hyprland and COSMIC with wtype directly; GTK4 and Qt resolve the last keycode
+like any other. This is a release of a key that was never pressed, which no
+application measured does anything with.
+"""
+
+_WTYPE_BOUND_CHARS = frozenset("\n\t\x1b")
+"""Characters wtype sends as Return, Tab and Escape: keys a toolkit acts on
+through a binding, where every other character is inserted as text."""
+
+
+def _wtype_type(text: str, ms: int = 0) -> list[str]:
+    """The wtype invocation that types `text`.
+
+    `-d` only for a nonzero delay, unlike _xdotool_like: wtype REFUSES an
+    explicit zero -- measured live on COSMIC (2026-12-22), `wtype -d 0 -- hi`
+    exits 1 with "Invalid sleep time", which broke every default-delay
+    type_text there -- and its own default is no inter-key sleep at all, so
+    omitting the flag IS the documented 0 for this one tool.
+
+    `_WTYPE_LAST_KEY` is an option, and nothing after `--` is read as one. So
+    text that needs it goes without the `--`, any leading dashes as the keys
+    they are.
+    """
+    argv = ["wtype", *(["-d", str(ms)] if ms else [])]
+    if _WTYPE_BOUND_CHARS.isdisjoint(text):
+        return [*argv, "--", text]
+    rest = text.lstrip("-")
+    dashes = ["-k", "minus"] * (len(text) - len(rest))
+    return [*argv, *dashes, rest, *_WTYPE_LAST_KEY]
+
+
 _COMMANDS: dict[str, CommandTable] = {
     "wdotool": _xdotool_like("wdotool"),
     "xdotool": _xdotool_like("xdotool"),
     "wtype": {
         "key_down": lambda k: ["wtype", "-P", k],
         "key_up": lambda k: ["wtype", "-p", k],
-        # `-d` only for a nonzero delay, unlike _xdotool_like: wtype
-        # REFUSES an explicit zero -- measured live on COSMIC (2026-12-22),
-        # `wtype -d 0 -- hi` exits 1 with "Invalid sleep time", which broke
-        # every default-delay type_text there -- and its own default is no
-        # inter-key sleep at all, so omitting the flag IS the documented 0
-        # for this one tool.
-        "type": lambda t, ms=0: (
-            ["wtype", "-d", str(ms), "--", t] if ms else ["wtype", "--", t]
-        ),
+        "type": _wtype_type,
     },
     "ydotool": {
         "move": lambda x, y: [
@@ -343,9 +512,9 @@ def _require_modern_ydotool(timeout: float) -> None:
     """Reject a ydotool this adapter's command table cannot drive.
 
     The commands in _COMMANDS speak ydotool 1.0's syntax (`mousemove
-    --absolute -x`, hex click codes, `key CODE:1`), but Ubuntu and
-    Debian still ship 0.1.8, whose CLI shares none of it -- every call
-    exits with a usage error. Probed at construction, the way grim and
+    --absolute -x`, hex click codes, `key CODE:1`), but Ubuntu 24.04
+    ships 0.1.8, whose CLI shares none of it -- every call exits with
+    a usage error. Probed at construction, the way grim and
     spectacle are gated at discovery, so the capability is withheld
     here rather than advertised and broken on first use. `mousemove
     --help` naming `--absolute` is the discriminator: 0.1.8 rejects the
@@ -416,6 +585,11 @@ class _ToolProfile:
     resolve_char_key: Callable[[str], tuple[str, bool]] | None = None
     """Per-character key resolution, or None for GUIBackend's."""
 
+    key_code: Callable[[str], str] | None = None
+    """press_key/release_key's name resolution, for a tool whose key
+    vocabulary is not the X11 keysym names the public API documents
+    (ydotool's numeric codes); None passes the name through as written."""
+
     buttons: dict[int, int] | None = None
     """X11 button number -> the tool's own code, for a tool whose command
     table indexes one; None for a tool that takes X11 numbers directly."""
@@ -428,6 +602,9 @@ class _ToolProfile:
     """X11 keysym -> the tool's held-modifier vocabulary, for a batching
     tool whose modifiers need a dedicated flag (wtype's `-M`/`-m`)."""
 
+    batch_tail: tuple[str, ...] = ()
+    """Arguments ending every batched invocation (wtype's `_WTYPE_LAST_KEY`)."""
+
     probe: Callable[[float], None] | None = None
     """Construction-time gate, handed the subprocess timeout; raises
     BackendUnavailable for an installation the command table cannot drive."""
@@ -438,6 +615,7 @@ _PROFILES: dict[str, _ToolProfile] = {
         modifier_keys=_YDOTOOL_MODIFIER_KEYS,
         key_aliases=_YDOTOOL_KEY_ALIASES,
         resolve_char_key=_ydotool_resolve_char_key,
+        key_code=_ydotool_key_code,
         buttons=_YDOTOOL_BUTTONS,
         # A lambda, deliberately: it late-binds the module global, so the
         # suite can patch `_require_modern_ydotool` without reaching into
@@ -447,6 +625,7 @@ _PROFILES: dict[str, _ToolProfile] = {
     "wtype": _ToolProfile(
         batches_held_keys=True,
         modifier_names=_WTYPE_MODIFIER_NAMES,
+        batch_tail=_WTYPE_LAST_KEY,
     ),
 }
 
@@ -606,6 +785,21 @@ class ToolInputBackend(GUIBackend):
 
     # -- keyboard ----------------------------------------------------------
 
+    @property
+    def undelivered_held_keys(self):  # type: ignore[override]
+        """Keys press_key accepted but has not yet handed to the desktop.
+
+        Non-empty only for a `batches_held_keys` tool (wtype), whose press
+        is queued until the matching release runs the whole chord as one
+        invocation -- see release_key. CompositeBackend reads this before
+        routing an injection to any *other* member: a click dispatched to
+        the pointer member while this one still holds a queued Ctrl would
+        land before the modifier ever reaches the compositor, the same
+        silent unmodified-input failure type_text's own guard below refuses
+        for the in-member case.
+        """
+        return tuple(sorted(self._held))
+
     def press_key(self, key):
         """Press a key by name.
 
@@ -621,6 +815,8 @@ class ToolInputBackend(GUIBackend):
             self._held_queue += [flag, names.get(key, key)]
             self._held.add(key)
             return None
+        if self._profile.key_code is not None:
+            key = self._profile.key_code(key)
         return self._runner(self._commands["key_down"](key))
 
     def release_key(self, key):
@@ -656,8 +852,11 @@ class ToolInputBackend(GUIBackend):
             self._held.discard(key)
             if self._held:
                 return None
-            argv, self._held_queue = [self.tool.name, *self._held_queue], []
+            argv = [self.tool.name, *self._held_queue, *self._profile.batch_tail]
+            self._held_queue = []
             return self._runner(argv)
+        if self._profile.key_code is not None:
+            key = self._profile.key_code(key)
         return self._runner(self._commands["key_up"](key))
 
     def type_text(self, text, delay=0.0, allow_keymap_unsafe=True):

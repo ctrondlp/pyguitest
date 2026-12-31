@@ -16,6 +16,7 @@ therefore declared only where those coordinates can be trusted.
 """
 
 import contextlib
+import functools
 import io
 import os
 import queue
@@ -26,7 +27,7 @@ import subprocess
 import threading
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import (
@@ -45,6 +46,7 @@ from .base import (
     SharedElement,
     Window,
     click_by_pointer,
+    focused_last,
     numeric_value,
     rect_contains,
     require_click_route,
@@ -703,25 +705,107 @@ def _node_attr(node, attr, default=_NO_DEFAULT):
     every property gets the same protection without hand-wiring each one.
 
     An application that dies between two reads surfaces here as a raw
-    `GLib.GError` out of the property's bus call -- measured live against a
-    Qt fixture dying mid-walk, where it escaped through `Element.role`
-    untyped. Translated to `ElementGone` when the message says the peer is
-    gone (`_GONE_SIGNATURES`); every other exception passes through
-    unchanged, including `BackendCallTimeout` for a call that never
-    returned at all. No liveness read first, unlike the action routes: a
-    property read never legitimately blocks on an application-modal
+    `GLib.GError` out of the property's bus call -- measured live against a Qt
+    fixture dying mid-walk, where it escaped through `Element.role` untyped.
+    Translated to `ElementGone` when the message says the peer is gone
+    (`_GONE_SIGNATURES`), and to a plain `PyGUITestError` when it says the peer
+    is there but did not answer (`_UNANSWERED_SIGNATURES`); every other
+    exception passes through unchanged, including `BackendCallTimeout` for a
+    call that never returned at all. No liveness read first, unlike the action
+    routes: a property read never legitimately blocks on an application-modal
     handler, so a dead-peer answer to one is already decisive.
     """
+    fallback = () if default is _NO_DEFAULT else (default,)
+    return _element_call(f"reading {attr!r}", getattr, node, attr, *fallback)
+
+
+def _raise_peer_failure(what: str, exc: Exception) -> NoReturn:
+    """Re-raise `exc`, typed where it says the peer is dead or unanswering.
+
+    The one translation `_element_call` applies, shared with the two
+    `_perform_action` routes (whose except blocks keep their own
+    `_is_no_reply` check first): the next translated signature class is
+    added here once, where a copy missed used to leak a raw `GLib.GError`
+    from one DoAction path only.
+    """
+    if _is_gone(exc):
+        raise _element_gone(what, exc) from exc
+    if _is_unanswered(exc):
+        raise _unanswered(what, exc) from exc
+    raise exc
+
+
+def _element_call(what, fn, *args):
+    """Run one call on an element's node, bounded, with a dead peer typed.
+
+    `what` names the call in the message. See `_node_attr` for which
+    failures are translated and which pass through.
+    """
     try:
-        if default is _NO_DEFAULT:
-            return _run_bounded(_DEFAULT_CALL_TIMEOUT, getattr, node, attr)
-        return _run_bounded(_DEFAULT_CALL_TIMEOUT, getattr, node, attr, default)
+        return _run_bounded(_DEFAULT_CALL_TIMEOUT, fn, *args)
     except PyGUITestError:
         raise
-    except Exception as exc:
-        if _is_gone(exc):
-            raise _element_gone(f"reading {attr!r}", exc) from exc
-        raise
+    except Exception as exc:  # noqa: BLE001 - re-raised typed in _raise_peer_failure
+        _raise_peer_failure(what, exc)
+
+
+_NO_SUCH_INTERFACE = ("no such interface", "no such object path")
+"""What a call on an interface the object does not publish fails with.
+
+GTK 4's wording, then Qt's: Qt answers for an interface it does not have as if
+the object were not there at all. Qt has no Selection interface before 6.5.
+"""
+
+
+def _action_key(name):
+    """An action's name with the spelling differences between toolkits removed.
+
+    Qt publishes `ShowMenu` up to 6.11 and `Show Menu` from 6.12.
+    """
+    return name.lower().replace(" ", "")
+
+
+_QT_SELECTION_TOGGLE = "Toggle"
+"""The action Qt publishes on every item of a list, table or tree view.
+
+It flips whether the item is *selected*. On a checkable cell it leaves the
+check mark alone (measured on Qt 6.11.3 and 6.12.0), so `click()` performing it
+on a selected cell deselected the cell. Compared exactly, because GTK3 spells
+the action that ticks a check box cell "toggle".
+"""
+
+_QT_ITEM_ROLES = (
+    Role.LIST_ITEM,
+    Role.TREE_ITEM,
+    Role.TABLE_ROW,
+    Role.TABLE_CELL,
+)
+"""The roles Qt publishes `_QT_SELECTION_TOGGLE` on; see there."""
+
+
+def _select_tree_row(node):
+    """Select a tree's row through the tree's Table interface; whether it did.
+
+    For Qt, which selects the wrong row through Selection. That interface takes
+    a child's index and Qt answers with the row holding the same position
+    *within its own parent item*, so a nested item selects one further up:
+    "Child A", first under "Parent", selected "Parent". Nothing failed, and
+    `select()` reported success. Measured on Qt 6.11.3 (X11) and 6.12.0
+    (Wayland); the Table interface selected the row asked for on both.
+
+    False wherever that route is not on offer or fails, which leaves the
+    ordinary one and whatever it has to say. GTK calls its own a "tree table"
+    and is not asked.
+    """
+    try:
+        parent = node.parent
+        if parent is None or parent.roleName != Role.TREE:
+            return False
+        table = parent.get_table_iface()
+        row = table.get_row_at_index(node.get_index_in_parent())
+        return row >= 0 and bool(table.add_row_selection(row))
+    except Exception:  # noqa: BLE001 - the ordinary route answers instead
+        return False
 
 
 _CHECKABLE_ROLES = frozenset(
@@ -800,7 +884,10 @@ class Element(SharedElement):
         whichever raw spelling (`"button"` on 2.61.1, `"push button"` on
         2.56) this one happens to use -- the same version difference
         `find_elements(role=...)` already hides on the way in, now hidden
-        on the way back out too.
+        on the way back out too. A button with a menu reads the same, where
+        some builds of Qt say `"push button menu"`. A toplevel reads as
+        `frame` where GTK 4.22.1 publishes it as `filler`; see
+        `_is_window_reported_as_filler`.
         """
         # Memoized: an accessible's role never changes over its lifetime
         # (a push button stays a push button), so the answer is stable for
@@ -811,6 +898,19 @@ class Element(SharedElement):
         raw = _node_attr(self.node, "roleName")
         if _is_entry_reported_as_text(self.node, (Role.ENTRY,), raw):
             self._role = Role.ENTRY
+        elif raw == Role.FILLER and _element_call(
+            # Through _element_call, not bare _run_bounded: the helper's
+            # parent/roleName reads are bus round trips like any other, and
+            # an application dying between them must surface as the typed
+            # ElementGone every other read in this property raises -- not as
+            # the raw GLib.GError no `except PyGUITestError` can hold.
+            "reading 'parent'",
+            _is_window_reported_as_filler,
+            self.node,
+            (Role.FRAME,),
+            raw,
+        ):
+            self._role = Role.FRAME
         else:
             self._role = canonical_role(raw)
         return self._role
@@ -1040,7 +1140,7 @@ class Element(SharedElement):
         if isinstance(index, int) and not isinstance(index, bool):
             try:
                 dispatched = _dispatch_action(self.node, index)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - re-raised typed below
                 # The same guard the synchronous route below gets, and for
                 # the same reason: GDBus reports an application that has
                 # gone as a no-reply too ("message recipient
@@ -1048,9 +1148,7 @@ class Element(SharedElement):
                 # where the message says the peer is gone outright.
                 if _is_no_reply(exc) and self._application_answers():
                     return
-                if _is_gone(exc):
-                    raise _element_gone(f"DoAction {name!r}", exc) from exc
-                raise
+                _raise_peer_failure(f"DoAction {name!r}", exc)
             if dispatched is _Dispatch.REPLIED:
                 return
             if dispatched is _Dispatch.PENDING:
@@ -1066,13 +1164,11 @@ class Element(SharedElement):
             # concluded about whether it was even dispatched. Left as the
             # hang signal it has always been.
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - re-raised typed below
             if _is_no_reply(exc) and self._application_answers():
                 # The action ran; its handler simply has not returned.
                 return
-            if _is_gone(exc):
-                raise _element_gone(f"DoAction {name!r}", exc) from exc
-            raise
+            _raise_peer_failure(f"DoAction {name!r}", exc)
 
     def _application_answers(self):
         """Whether this element's application is still serving AT-SPI.
@@ -1247,20 +1343,34 @@ class Element(SharedElement):
         # otherwise raised ElementNotActionable -- on an element with a
         # perfectly good action. `click` and `press` still win where present.
         # `show menu` comes after those three because a submenu entry's own
-        # click is "open this menu": Qt publishes `Show Menu` alone on its
-        # submenu items, so without it `menu_item("Tools").click()` found no
+        # click is "open this menu": Qt publishes `ShowMenu` alone on its
+        # menu openers, so without it `menu_item("Tools").click()` found no
         # clickable action and fell to the coordinate path, which hangs where
         # there is no pointer (a headless session) and misses the point where
         # there is one.
         name = next(
             (
                 a
-                for wanted in ("click", "press", "toggle", "show menu")
+                for wanted in ("click", "press", "toggle", "showmenu")
                 for a in actions
-                if a.lower() == wanted
+                if _action_key(a) == wanted
             ),
             None,
         )
+        if self.role == Role.PUSH_BUTTON and {_action_key(a) for a in actions} == {
+            "showmenu"
+        }:
+            # A `QToolButton` in `InstantPopup` mode, whose action does
+            # nothing and reports nothing (measured on Qt 6.5.3, 6.8.3 and
+            # 6.12.0). A `QPushButton` with a menu publishes `Set Focus` too,
+            # and its action works.
+            name = None
+            unusable = (
+                "its only action is show-menu, which does nothing on a Qt tool "
+                "button that opens a menu at once"
+            )
+        else:
+            unusable = "it publishes no click, press, toggle or show-menu action"
         if name is None and self.role not in Role.TEXT_ROLES:
             # 'activate' means "click me" everywhere except a text-bearing
             # role, where it means "the user pressed Enter" instead -- so
@@ -1285,6 +1395,31 @@ class Element(SharedElement):
                 (a for a in actions if a.lower() == "activate"),
                 None,
             )
+        # Neither route reports a disabled control: DoAction's reply does not
+        # say whether anything happened, and Qt withdraws a disabled widget's
+        # actions, which would send the click to the pointer route and have a
+        # press that lands on nothing reported as successful. The type is the
+        # one UIA and AX raise when they refuse the same press.
+        if (name is not None or self.role in _PRESSED_ROLES) and _run_bounded(
+            _DEFAULT_CALL_TIMEOUT, _reports_disabled, self.node
+        ):
+            raise CapabilityUnsupported(
+                Capability.ELEMENT_ACTION,
+                _BACKEND_NAME,
+                f"{self!r} is disabled, so a click would do nothing",
+                hint=". Wait for it with expect_enabled(), or use "
+                "click(via='pointer') to press at its position regardless",
+            )
+        if name == _QT_SELECTION_TOGGLE and self.role in _QT_ITEM_ROLES:
+            if self.selected:
+                return
+            try:
+                self.select()
+                return
+            except CapabilityUnsupported:
+                # Qt 6.4 and older, where the toggle is all there is. The item
+                # is not selected, so it can only select it.
+                pass
         if name is not None:
             # Dispatched so that a handler which opens a modal dialog does
             # not leave the connection held -- see `_perform_action` and
@@ -1297,8 +1432,7 @@ class Element(SharedElement):
             raise ElementNotActionable(
                 self.role,
                 self.name,
-                "it publishes no click, press, toggle or show-menu action, and "
-                "via='action' forbids the pointer fallback",
+                f"{unusable}, and via='action' forbids the pointer fallback",
             )
         self._click_by_coordinate()
 
@@ -1430,7 +1564,7 @@ class Element(SharedElement):
         nothing and raised nothing. Windows and macOS raise here, which
         `base.py` records as deliberate.
         """
-        written = _run_bounded(_DEFAULT_CALL_TIMEOUT, self.node.set_text_contents, text)
+        written = _element_call("set_text", self.node.set_text_contents, text)
         if written is False:
             raise CapabilityUnsupported(
                 Capability.TEXT_ENTRY,
@@ -1450,7 +1584,7 @@ class Element(SharedElement):
         for when they know the action's name, so it is at least as likely to
         be aimed at a menu item that opens a file chooser.
         """
-        actions = _run_bounded(_DEFAULT_CALL_TIMEOUT, lambda: self.node.actions) or {}
+        actions = _node_attr(self.node, "actions") or {}
         self._perform_action(name, actions.get(name))
 
     def select(self):
@@ -1463,7 +1597,19 @@ class Element(SharedElement):
         macOS raise `CapabilityUnsupported` here, having asked `selectable`
         first.
         """
-        selected = _run_bounded(_DEFAULT_CALL_TIMEOUT, self.node.select)
+        if _element_call("select", _select_tree_row, self.node):
+            return
+        try:
+            selected = _element_call("select", self.node.select)
+        except PyGUITestError:
+            raise
+        except Exception as exc:
+            # GTK4 publishes Selection on a list and not on a `GtkColumnView`,
+            # so asking the parent of a table cell fails rather than refusing.
+            text = str(exc).lower()
+            if not any(signature in text for signature in _NO_SUCH_INTERFACE):
+                raise
+            selected = False
         if selected is False:
             raise CapabilityUnsupported(
                 Capability.ELEMENT_ACTION,
@@ -1555,6 +1701,13 @@ class Element(SharedElement):
         caller following this method's own advice -- catch the failure, print
         `options()` -- could not catch it at all. Chained with `from`, so the
         dogtail traceback is still there for anyone who wants it.
+
+        An option that *is* there and will not be taken raises
+        `ElementNotActionable` for the same reason, with dogtail's own
+        sentence as its reason: that is a non-editable Qt combo box, which
+        publishes its items with the popup shut, so `combovalue` finds the
+        item and then finds no `click` action on it. Both halves of the one
+        public call are now this package's own error on every platform.
         """
 
         def _pick():
@@ -1563,12 +1716,14 @@ class Element(SharedElement):
             # the narrowing this also brings. Where the matcher declines,
             # the fall-through is the combovalue path below, which on Qt has
             # nothing to click: driven into that path on a real editable Qt
-            # combo, it leaks dogtail's own `ActionNotSupported` -- not even
-            # a `PyGUITestError` -- because Qt publishes its list-item
-            # children with the popup shut, so `options()` finds the option
-            # and the "not there" branch is never reached. (No desktop
-            # measured publishes a raw `entry` role, so that path was
-            # reached by injection rather than found in the field.)
+            # combo, dogtail's `ActionNotSupported` comes out of it, because
+            # Qt publishes its list-item children with the popup shut, so
+            # `options()` finds the option and the "not there" branch is
+            # never reached. That is translated below into
+            # `ElementNotActionable`, keeping dogtail's sentence as the
+            # reason. (No desktop measured publishes a raw `entry` role, so
+            # that path was reached by injection rather than found in the
+            # field.)
             is_entry = _build_predicate(Role.ENTRY, None, None, None, None, None)
             for child in self.node.children:
                 if is_entry(child):
@@ -1598,7 +1753,23 @@ class Element(SharedElement):
                 # cannot be consulted on a machine where dogtail is absent.
                 offered = [o.name for o in self.options()]
                 if option in offered:
-                    raise
+                    # The option is there and the widget would not take it.
+                    # That is `ElementNotActionable`'s exact meaning, and the
+                    # reason carries dogtail's own sentence, so the diagnosis
+                    # is unchanged and a caller can finally catch it: a
+                    # non-editable Qt combo publishes its items with the popup
+                    # shut, so `combovalue` finds the item and then raises
+                    # dogtail's `ActionNotSupported` because the item has no
+                    # `click` action to perform. Re-raising that bare leaked a
+                    # dependency's class out of a public method, which no
+                    # `except PyGUITestError` could hold -- the same defect
+                    # this method's own docstring describes for `SearchError`.
+                    raise ElementNotActionable(
+                        self.role,
+                        self.name,
+                        f"{self.role} {self.name!r} offers {option!r} but "
+                        f"would not take it: {error}",
+                    ) from error
                 raise ElementNotFound(
                     f"no option named {option!r} is in {self!r}; it offers "
                     f"{', '.join(repr(name) for name in offered) or 'none'}"
@@ -1665,6 +1836,40 @@ if TYPE_CHECKING:
         type error in whoever called it, a module away from the cause.
         """
         return element
+
+
+_PRESSED_ROLES = (
+    Role.PUSH_BUTTON,
+    Role.TOGGLE_BUTTON,
+    Role.CHECK_BOX,
+    Role.RADIO_BUTTON,
+    Role.SWITCH,
+    Role.COMBO_BOX,
+    *Role.MENU_ITEM_ROLES,
+)
+"""Roles whose missing input states mean "disabled" even with no action.
+
+Other roles prove nothing by it: GNOME Shell publishes neither state on its
+labels and panels, and clicking one of those by position is ordinary."""
+
+
+def _reports_disabled(node):
+    """Whether a live node positively says it does not accept input.
+
+    Narrower than `not Element.enabled`, which is also False for a node whose
+    widget is gone (it publishes DEFUNCT) and for a read-only control under
+    AccessKit, the toolkit layer COSMIC's applications use, which publishes
+    READ_ONLY *instead of* the two input states. Both of those have to be
+    missing, because GTK 4 publishes only SENSITIVE on a usable control. A
+    node whose states cannot be read says nothing either way.
+    """
+    states = _node_state_names(node)
+    return bool(states) and not states & {
+        "DEFUNCT",
+        "ENABLED",
+        "READ_ONLY",
+        "SENSITIVE",
+    }
 
 
 def _node_state_names(node):
@@ -1751,6 +1956,25 @@ def _is_entry_reported_as_text(node, wanted, role_name=None):
     return "EDITABLE" in names and "MULTI_LINE" not in names
 
 
+def _is_window_reported_as_filler(node, wanted, role_name):
+    """Whether `node` is really a `frame` that this GTK reports as `filler`.
+
+    GTK 4.22.1, which Fedora 44 ships, publishes `Gtk.Window`,
+    `Gtk.ApplicationWindow` and `Gtk.Dialog` with the role it uses for a layout
+    box. 4.14.5, 4.18.6, 4.22.4, 4.22.5 and 4.24.1 all say `frame` (`dialog`
+    for `Gtk.Dialog`), so a window found on any of those was missing from
+    `windows()` and `window_element()` there. Measured live on each.
+
+    The place in the tree tells the two apart: an application's direct children
+    are its toplevels, and a layout box is always inside one. The parent is
+    read only for a filler, and only when a frame is wanted.
+    """
+    if Role.FRAME not in wanted or role_name != Role.FILLER:
+        return False
+    parent = node.parent
+    return parent is not None and parent.roleName == _APPLICATION_ROLE
+
+
 def _build_predicate(role, name, enabled, visible, description, predicate):
     """A `node -> bool` function for `Node.findChildren`.
 
@@ -1768,13 +1992,15 @@ def _build_predicate(role, name, enabled, visible, description, predicate):
         # for: at-spi2 renamed push button to button without changing the
         # integer, so the string a desktop reports depends on its version.
         if wanted is not None:
-            # Read once and reuse for the entry-as-text fallback, rather than
-            # letting that helper read roleName a second time -- each read is
+            # Read once and reuse for the two fallbacks, rather than letting
+            # those helpers read roleName a second time -- each read is
             # an AT-SPI round trip. Only when a role filter is in force: a
             # name-only search must not pay for a roleName read per node.
             role_name = node.roleName
-            if role_name not in wanted and not _is_entry_reported_as_text(
-                node, wanted, role_name
+            if (
+                role_name not in wanted
+                and not _is_entry_reported_as_text(node, wanted, role_name)
+                and not _is_window_reported_as_filler(node, wanted, role_name)
             ):
                 return False
         if name is not None and not _matches_text(node.name, name):
@@ -1792,6 +2018,22 @@ def _build_predicate(role, name, enabled, visible, description, predicate):
         return True
 
     return matches
+
+
+_ALSO_REPORTED_AS = {
+    Role.ENTRY: "TEXT",
+    Role.FRAME: "FILLER",
+    Role.PUSH_BUTTON: "PUSH_BUTTON_MENU",
+}
+"""The second `Atspi.Role` member a role's control can be published under.
+
+ENTRY and FRAME are context checks of this backend's own (`
+_is_entry_reported_as_text`, `_is_window_reported_as_filler`), but
+PUSH_BUTTON restates a `roles._ALIASES` group: a spelling added there
+without a row here would match on the tree walk and be missed by the
+Collection fast path -- on exactly the desktops where Collection works, so
+nothing visible would disagree. `test_atspi` pins the two tables together.
+"""
 
 
 def _atspi_role_ids(role, partial=False):
@@ -1812,11 +2054,14 @@ def _atspi_role_ids(role, partial=False):
     Matching by the role's integer enum, not its string, is also more robust
     than the walk's string compare: at-spi2 renamed PUSH_BUTTON's *name* to
     "button" without changing the integer, so an enum query matches both
-    spellings with no per-version special case. ENTRY additionally pulls in
-    TEXT, because an at-spi2 with no ENTRY role reports a single-line field as
-    TEXT; the predicate re-run on the candidates then keeps only the editable,
-    non-multiline ones -- exactly what the tree walk does (see
-    `_is_entry_reported_as_text`).
+    spellings with no per-version special case. PUSH_BUTTON additionally pulls
+    in PUSH_BUTTON_MENU, where this typelib has it: some builds of Qt report a
+    button with a menu as that, which is a different integer (see
+    `roles._ALIASES`). ENTRY likewise pulls in TEXT, because an at-spi2 with
+    no ENTRY role reports a single-line field as TEXT; the predicate re-run on
+    the candidates then keeps only the editable, non-multiline ones -- exactly
+    what the tree walk does (see `_is_entry_reported_as_text`). FRAME pulls in
+    FILLER the same way, for `_is_window_reported_as_filler` to narrow.
     """
     import gi
 
@@ -1833,11 +2078,70 @@ def _atspi_role_ids(role, partial=False):
                 return None
             continue
         ids.append(member)
-        if canonical == Role.ENTRY:
-            text = getattr(Atspi.Role, "TEXT", None)
-            if text is not None:
-                ids.append(text)
+        also = _ALSO_REPORTED_AS.get(canonical)
+        if also is not None:
+            member = getattr(Atspi.Role, also, None)
+            if member is not None:
+                ids.append(member)
     return ids or None
+
+
+_COLLECTION_ROLES = 128
+"""How many role numbers a Collection match rule has room for.
+
+libatspi keeps a rule's roles in a mask of this many bits and drops a role past
+it, so a rule naming `push button menu` (129) or `switch` (130) matches none of
+them. All it does about it is print a warning on stderr. Measured on
+at-spi2-core 2.60.4 against Qt 6.11.3.
+"""
+
+
+def _role_matches(node, ids, call_timeout):
+    """`node`'s descendants whose role is one of `ids`, through Collection.
+
+    Two queries when a wanted role is past what a rule can name (see
+    `_COLLECTION_ROLES`). Those roles can still be reached by excluding every
+    role that *can* be named, so the first asks whether the subtree holds any
+    of them. Usually it does not, and the ordinary query follows. If it does,
+    the second excludes all but the wanted roles, which keeps the answer in
+    tree order; it may bring other high-numbered roles along, which the
+    caller's predicate drops.
+
+    None when only such roles are wanted and the first query finds nothing:
+    an application that ignores an excluding rule would look the same, so the
+    walk decides.
+    """
+    from gi.repository import Atspi
+
+    every, none = Atspi.CollectionMatchType.ALL, Atspi.CollectionMatchType.NONE
+
+    def ask(roles, how):
+        """The nodes one rule matches."""
+        rule = Atspi.MatchRule.new(
+            Atspi.StateSet.new([]), none, {}, every, roles, how, [], none, False
+        )
+        return _run_bounded(
+            call_timeout,
+            node.get_matches,
+            rule,
+            Atspi.CollectionSortOrder.CANONICAL,
+            0,
+            True,
+        )
+
+    wanted = [r for r in ids if int(r) < _COLLECTION_ROLES]
+    if len(wanted) < len(ids):
+        members = (getattr(Atspi.Role, n) for n in dir(Atspi.Role))
+        nameable = {
+            r
+            for r in members
+            if isinstance(r, Atspi.Role) and int(r) < _COLLECTION_ROLES
+        }
+        if ask(list(nameable), none):
+            return ask(list(nameable.difference(wanted)), none)
+        if not wanted:
+            return None
+    return ask(wanted, Atspi.CollectionMatchType.ANY)
 
 
 def _collection_candidates(
@@ -1889,33 +2193,10 @@ def _collection_candidates(
     except Exception:  # noqa: BLE001 - no get_interfaces / any failure => use the walk
         return None
     try:
-        import gi
-
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
-
         ids = _atspi_role_ids(role, partial=partial_roles)
         if not ids:
             return None
-        rule = Atspi.MatchRule.new(
-            Atspi.StateSet.new([]),
-            Atspi.CollectionMatchType.NONE,
-            {},
-            Atspi.CollectionMatchType.ALL,
-            ids,
-            Atspi.CollectionMatchType.ANY,
-            [],
-            Atspi.CollectionMatchType.NONE,
-            False,
-        )
-        return _run_bounded(
-            call_timeout,
-            node.get_matches,
-            rule,
-            Atspi.CollectionSortOrder.CANONICAL,
-            0,
-            True,
-        )
+        return _role_matches(node, ids, call_timeout)
     except BackendCallTimeout:
         if propagate_timeout:
             raise
@@ -2049,6 +2330,41 @@ def _element_gone(what, exc):
         f"{what}: this element's application has left the accessibility "
         f"bus -- it crashed, exited, or the bus dropped it for not "
         f"replying ({exc})"
+    )
+
+
+_UNANSWERED_SIGNATURES = (
+    *_NO_REPLY_SIGNATURES,
+    "timeout from dbind",
+    "the process appears to be hung",
+)
+"""Message fragments that mean the application is there and did not answer.
+
+The last two are libatspi's own, for a call it gave up on and for the calls
+it then refuses to make until the application answers again. Measured on a
+stopped GTK application (GNOME, KDE), where the first escaped
+`Element.click()` as a raw `GLib.GError`."""
+
+
+def _is_unanswered(exc):
+    """Whether `exc` says the application did not answer in time."""
+    text = str(exc).lower()
+    return any(signature in text for signature in _UNANSWERED_SIGNATURES)
+
+
+def _unanswered(what, exc):
+    """A typed error for `what` put to an application that did not answer.
+
+    A plain `PyGUITestError` rather than `BackendCallTimeout` on purpose:
+    libatspi gives up after 0.8s, which a merely busy application can miss,
+    and the tree walks abort on a `BackendCallTimeout` where they skip past
+    any other failure. Typing this one as that would have let one slow
+    application end a search for a control in another.
+    """
+    return PyGUITestError(
+        f"{what}: this element's application did not answer on the "
+        f"accessibility bus in time -- it is hung, or too busy to reply "
+        f"({exc})"
     )
 
 
@@ -2572,6 +2888,14 @@ class AtspiBackend(GUIBackend):
         return (
             self.environment is None
             or self.environment.session_type is not SessionType.WAYLAND
+        )
+
+    @property
+    def _mixes_native_clients(self):
+        """Whether X11 clients share this session with native Wayland ones."""
+        return (
+            self.environment is not None
+            and self.environment.session_type is SessionType.XWAYLAND
         )
 
     @property
@@ -3145,6 +3469,22 @@ class AtspiBackend(GUIBackend):
                     "drive the element through its accessible action rather "
                     "than a coordinate",
                 )
+            if self._window_geometry_source is None:
+                raise CapabilityUnsupported(
+                    Capability.ELEMENT_GEOMETRY,
+                    self.name,
+                    "this element's application reports its window at the "
+                    "screen's corner in both coordinate types, which is what "
+                    "a client never told where its window is reports wherever "
+                    "it sits -- and this connection has no backend that could "
+                    "say where that is. An X11 client genuinely at (0, 0) "
+                    "reads the same from here, so this refuses rather than "
+                    "risk a coordinate that is wrong for the other kind. The "
+                    f"element itself is fine: its size is {size}. Connect "
+                    "without naming backends, or name one that reports window "
+                    "geometry beside this one, or drive the element through "
+                    "its accessible action rather than a coordinate",
+                )
             raise CapabilityUnsupported(
                 Capability.ELEMENT_GEOMETRY,
                 self.name,
@@ -3564,6 +3904,8 @@ class AtspiBackend(GUIBackend):
                 descended = None
                 if self._covers(frame, px, py, window):
                     descended = self._descend(frame, px, py, window)
+                    if window:
+                        descended = self._out_of_overlay(descended, px, py)
                 overlay_hit = False
                 if not window:
                     # Asked whether or not the frame itself covers the
@@ -3607,13 +3949,106 @@ class AtspiBackend(GUIBackend):
         """
         coords = self._coord_type(window)
         for _ in range(_MAX_DEPTH):
-            child = _at_point(coords, node, x, y)
+            hit = child = _at_point(coords, node, x, y)
             if child is None or not self._covers(child, x, y, window):
                 child = self._past_a_container(coords, node, x, y, window)
+                if child is None and hit is not None:
+                    child = self._covering_ancestor(hit, node, x, y, window)
             if child is None:
-                return node
+                return self._button_over_a_tab(node, x, y, window) or node
             node = child
         return node
+
+    def _button_over_a_tab(self, node, x, y, window=False):
+        """The button drawn over the tab `node` at the point, or None.
+
+        A Qt tab bar too narrow for its tabs draws its two scroll buttons on
+        top of them and publishes the buttons as the tabs' siblings, listed
+        after them, so the hit test names the tab underneath. A click there
+        scrolls the bar: measured on a `QTabWidget` at 1024x768, where the
+        center of a tab lay under "Scroll Right" and clicking it selected
+        nothing.
+
+        SHOWING is what says a button is there to be hit. A bar whose tabs all
+        fit still publishes both -- which is why this copy checks it and the
+        other two need not: on Windows and macOS a bar whose tabs fit
+        publishes neither button. One of three hand-synchronized copies of
+        the quirk's rule, with `UiaBackend._button_over_a_tab` and
+        `MacosBackend._hit`; a refinement here almost certainly belongs in
+        them too.
+        """
+        ask = functools.partial(_run_bounded, self._call_timeout)
+        try:
+            if ask(lambda: node.roleName) != Role.PAGE_TAB:
+                return None
+            for sibling in ask(lambda: list(node.parent.children)):
+                role_name = ask(lambda n=sibling: n.roleName)
+                if (
+                    canonical_role(role_name) == Role.PUSH_BUTTON
+                    and "SHOWING" in ask(_node_state_names, sibling)
+                    and self._covers(sibling, x, y, window)
+                ):
+                    return sibling
+        except BackendCallTimeout:
+            raise
+        except Exception:  # noqa: BLE001 - a tab bar gone mid-check has no buttons
+            return None
+        return None
+
+    def _covering_ancestor(self, hit, node, x, y, window=False):
+        """The nearest ancestor of `hit`, below `node`, that covers the point.
+
+        For a toolkit that names a control for a point just outside the
+        rectangle it publishes. Qt does it on every table with grid lines: the
+        pixel between two cells belongs to the cell before it, whose rectangle
+        stops short of it. The cell is rightly refused, but Qt's answer is the
+        deepest node rather than the next one down, so refusing it with nothing
+        in its place left `element_at` answering the window. Measured on a
+        `QTableWidget` whose own center fell on such a line.
+
+        None where no ancestor below `node` covers the point, or the chain
+        never reaches `node`: a hit from some other part of the tree.
+        """
+        found = None
+        for _ in range(_MAX_DEPTH):
+            hit = _run_bounded(self._call_timeout, lambda n=hit: n.parent)
+            if hit is None:
+                return None
+            if hit == node:
+                return found
+            if found is None and self._covers(hit, x, y, window):
+                found = hit
+        return None
+
+    def _out_of_overlay(self, node, x, y):
+        """`node`, or the control under the point where `node` is a GTK popup's.
+
+        The hit test's half of the refusal in `_placed_extents`: a GTK menu
+        hangs under its opener while its rectangles are in its own space, so
+        a WINDOW-coordinate descent compares the point with them as if they
+        were in the frame's. Measured with an eight-item File menu open, the
+        center of "File" itself answered "Item number 2" on GNOME and COSMIC
+        and "Item number 0" on Hyprland. What is really under the point is
+        the nearest ancestor outside the popup that covers it. GTK4 never
+        answered with an item that was there either, so nothing right is lost.
+        """
+        _frame, crossed = self._ascent(node)
+        if not crossed or not self._gtk_toolkit(node):
+            return node
+
+        def parent_and_role(node):
+            parent = node.parent
+            return parent, None if parent is None else parent.roleName
+
+        for _ in range(_MAX_DEPTH):
+            node, role_name = _run_bounded(
+                self._call_timeout, lambda node=node: parent_and_role(node)
+            )
+            if node is None or role_name == _APPLICATION_ROLE:
+                return None
+            if self._covers(node, x, y, window=True) and not self._ascent(node)[1]:
+                return node
+        return None
 
     def _open_overlay_at(self, frame, x, y):
         """A currently-open popup/menu/tooltip covering the point, if any.
@@ -3944,12 +4379,16 @@ class AtspiBackend(GUIBackend):
         is the application's, so any of its nodes answers it, and the read
         goes to the bus daemon, not the application. That keeps the cached
         path at one bounded call per `extents()`; the walk up to the frame
-        is paid only on a miss. Without a geometry source there is nothing
-        this could ever check against, so that path costs nothing at all
-        -- the strict majority of sessions, and every existing X11
-        behaviour in them, stays exactly as it was.
+        is paid only on a miss.
+
+        Without a geometry source there is no listing to check against, so
+        on X11 that path costs nothing at all and stays exactly as it was.
+        An XWayland session is still asked, because the frame's own two
+        rectangles settle it for the clients that are wrong there: with
+        `backend="atspi"` alone, a native Wayland client's window-relative
+        numbers went out as screen coordinates.
         """
-        if self._window_geometry_source is None:
+        if self._window_geometry_source is None and not self._mixes_native_clients:
             return True
         pid = _frame_pid(node)
         if pid is None:
@@ -3981,8 +4420,15 @@ class AtspiBackend(GUIBackend):
         where its window is, and it is complete in itself -- a toolkit
         that *has* been told puts the WINDOW origin on its client window
         and the screen origin on the screen, and the two agree only for an
-        undecorated window actually at the screen's corner, which the
-        placement path answers identically anyway. GTK4 shows it on every
+        undecorated window actually at the screen's corner -- which the
+        placement path answers identically **where a geometry source is
+        wired in**. Where none is, such a window is condemned with the
+        broken toolkits, and that is deliberate rather than overlooked:
+        nothing here can tell an X11 client genuinely at (0, 0) from a
+        native Wayland client that reports (0, 0) wherever it is, so the
+        choice is a refusal that names the missing source or a coordinate
+        that is silently wrong for the second kind. This package refuses.
+        GTK4 shows it on every
         desktop; a native Wayland GTK3 or Qt client shows it in an
         XWayland-classified session. Measured on every box, and the one
         verdict the listing could never reach: a window still unmapped is
@@ -4040,7 +4486,7 @@ class AtspiBackend(GUIBackend):
     # -- windows -----------------------------------------------------------
 
     def windows(self):
-        """Toplevel frames, gathered per application.
+        """Toplevel frames, gathered per application, the active one last.
 
         Works on GNOME, where no foreign-toplevel protocol exists -- the
         accessibility bus knows the frames even though the compositor will not
@@ -4096,27 +4542,52 @@ class AtspiBackend(GUIBackend):
                         role = getattr(frame, "roleName", "")
                     except Exception:  # noqa: BLE001,S112 - died mid-enumeration
                         continue
-                    if role not in Role.WINDOW_ROLES:
+                    # An application's direct children are its toplevels, so
+                    # a filler here is one GTK 4.22.1 gave the wrong role; see
+                    # `_is_window_reported_as_filler`.
+                    if role not in Role.WINDOW_ROLES and role != Role.FILLER:
                         continue
                     try:
                         title = getattr(frame, "name", "") or ""
                     except Exception:  # noqa: BLE001 - an unnamed frame
                         title = ""
-                    kept.append((frame, title))
+                    # The ACTIVE read lives inside this same bounded worker
+                    # rather than as one more `_run_bounded` per window --
+                    # windows() sits on the polling hot path and a worker
+                    # costs a thread, the economy the harvest comment above
+                    # already explains. Degrades per frame like the reads
+                    # above: a state set that cannot be read sorts as
+                    # inactive rather than failing the listing.
+                    try:
+                        active = "ACTIVE" in _node_state_names(frame)
+                    except Exception:  # noqa: BLE001 - died mid-enumeration
+                        active = False
+                    kept.append((frame, title, active))
                 return app_id, kept
 
             app_id, kept = _run_bounded(self._call_timeout, harvest)
-            for frame, title in kept:
+            for frame, title, active in kept:
                 found.append(
-                    Window(
-                        handle=frame,
-                        backend=self,
-                        title=title,
-                        app_id=app_id,
-                        pid=_frame_pid(frame),
+                    (
+                        active,
+                        Window(
+                            handle=frame,
+                            backend=self,
+                            title=title,
+                            app_id=app_id,
+                            pid=_frame_pid(frame),
+                        ),
                     )
                 )
-        return found
+        # Active frame last, stably -- the order `find_window` reads off the
+        # tail as "topmost", which X11, Windows, macOS, COSMIC and niri
+        # already answer in. The per-application harvest order says nothing
+        # about stacking, and AT-SPI publishes no stacking at all; what it
+        # does publish is the ACTIVE state, the same signal active_window()
+        # reads, so the focused frame is moved to the end and the rest keep
+        # harvest order -- the stable move SwayBackend and NiriBackend
+        # document for the same reason.
+        return [window for _, window in focused_last(found, lambda entry: entry[0])]
 
     def active_window(self):
         """The focused window, or None."""

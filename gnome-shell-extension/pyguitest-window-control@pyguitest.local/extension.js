@@ -205,8 +205,19 @@ class PyguitestService {
     }
 
     ListWindows() {
+        // Stacking order, bottom-to-top, for the same reason WindowAtPoint
+        // sorts: the Python side's find_window reads the *last* listed match
+        // as the topmost, and list_all_windows() answers in Mutter's
+        // internal order. Same older-Mutter fallback as WindowAtPoint; the
+        // Python side additionally moves the focused window last off the
+        // `focused` field below, which is what covers that fallback and any
+        // deployed extension predating this sort.
+        const all = global.display.list_all_windows();
+        const ordered = typeof global.display.sort_windows_by_stacking === 'function'
+            ? global.display.sort_windows_by_stacking(all)
+            : all;
         const result = [];
-        for (const window of global.display.list_all_windows()) {
+        for (const window of ordered) {
             // override-redirect windows (tooltips, menus, ...) have no
             // frame and are not toplevels a caller means by "a window".
             if (window.is_override_redirect())

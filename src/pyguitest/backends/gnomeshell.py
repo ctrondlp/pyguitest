@@ -32,7 +32,7 @@ from ..errors import (
 )
 from . import displayconfig
 from . import portalrequest as _portalrequest
-from .base import GUIBackend, Screen, Window
+from .base import GUIBackend, Screen, Window, focused_last
 from .windows import WindowEvent
 
 __all__ = ["GnomeShellBackend", "available"]
@@ -443,9 +443,27 @@ class GnomeShellBackend(GUIBackend):
         )
 
     def windows(self):
-        """Every open window."""
+        """Every open window, the focused one last.
+
+        The order is load-bearing: `find_window` returns the *last* match as
+        the topmost (see `find_windows`), and `list_all_windows()` inside the
+        extension answers in Mutter's internal order, which says nothing
+        about stacking -- so two same-titled windows resolved to an arbitrary
+        one here while X11, Windows, macOS, COSMIC and niri resolved to the
+        front one. The extension's own `ListWindows` now answers in stacking
+        order (bottom-to-top, the same `sort_windows_by_stacking` its
+        `WindowAtPoint` already relies on), but an already-deployed extension
+        predates that -- so the `focused` field, which every extension
+        vintage carries at the same tuple index (it sits *before* the
+        appended wm_class, see `_window`), is used here to move the focused
+        window last regardless. Against the new extension that move is a
+        no-op in all but the corner where the focused window is not topmost;
+        against an old one it is the whole fix. The sort is stable, so
+        nothing else reorders.
+        """
         self.require(Capability.WINDOW_LIST)
-        return [self._window(raw) for raw in self._list_windows()]
+        raws = focused_last(self._list_windows(), lambda raw: bool(raw[8]))
+        return [self._window(raw) for raw in raws]
 
     def window_events(self, timeout=None):
         """Yield WindowEvents as the extension reports them.

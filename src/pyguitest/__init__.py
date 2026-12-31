@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 from . import backends, compat, inspect, macapp, winapp
 from .app import Application
 from .backends import Element, GUIBackend, ImageMatch, NullBackend, Screen, Window
-from .backends.base import CLICK_ROUTES
+from .backends.base import CLICK_ROUTES, matches_text
 from .backends.composite import CaptureFallbackWarning
 from .backends.cosmic import HandshakeRefusalWarning
 from .backends.input import KeymapWarning
@@ -90,7 +90,16 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-__version__ = "0.39.0"
+_ROLE_NAMES = spellings(
+    [
+        value
+        for key, value in vars(Role).items()
+        if key.isupper() and isinstance(value, str)
+    ]
+)
+"""Every role name `Role` lists, in each spelling at-spi2 gives it."""
+
+__version__ = "0.40.0"
 
 __all__ = [
     "connect",
@@ -284,8 +293,11 @@ def _title_pattern(title: str | re.Pattern[str]) -> re.Pattern[str]:
     Editor's own default title, "New Document (Draft) - Text Editor",
     does not match itself unescaped, since `(Draft)` reads as a capture
     group). An already-compiled `re.Pattern` is used as-is, for callers who
-    want real regex power -- the same convention `elements`/`element` use
-    for `name`/`description` via `_matches_text`.
+    want real regex power -- that half, and only that half, is the
+    convention `elements`/`element` use for `name`/`description` via
+    `matches_text`: a plain-string name there matches exactly, where a
+    plain-string title here matches as a substring. See find_windows'
+    docstring for why the two differ on purpose.
     """
     if isinstance(title, re.Pattern):
         return title
@@ -1218,6 +1230,13 @@ def _hesitation(plan: Sequence[_Keystroke]) -> int:
     return middle
 
 
+_HIT_ANCESTOR_LIMIT = 24
+"""How far above the element under a point `pointer_reaches` looks.
+
+Bounded for the reason every walk here is: a toolkit can report a tree with a
+cycle in it. The same number the backends stop descending at.
+"""
+
 _BACKEND_ONLY_NAMES = {
     "find_element": (
         "Session.element(), which takes the same arguments and binds what it "
@@ -1881,9 +1900,10 @@ class Session:
         package's real double_click lives. Needs Capability.ELEMENT_GEOMETRY.
 
         Raises PyGUITestError if extents() has no rectangle for this element
-        -- it is not showing, or the backend reports none -- rather than
-        ElementNotActionable, which means something more specific: no click
-        or press action for element.click() to fall back to.
+        -- it is not showing, or the backend reports none. ElementNotActionable
+        is reserved for the more specific refusals: no click or press action
+        for element.click() to fall back to, or a rectangle whose aim point
+        lies outside the desktop entirely.
         """
         cx, cy = self._element_center(element, "double-click")
         self.move_mouse(cx, cy)
@@ -2509,13 +2529,16 @@ class Session:
     def press_key(self, key: str) -> None:
         """Press a key by name, without releasing it.
 
-        `key` is passed to the backend as written, in that backend's own
-        key vocabulary: X11 keysym names (`"Return"`, `"Escape"`,
-        `"Control_L"`, `"a"`) on X11 and the xdotool/wdotool/wtype adapters,
-        evdev names on uinput. The abbreviations in GUIBackend.KEY_ALIASES
-        (`{BAC}`, `{PGU}`) are send_keys's `{}` grammar, not this -- nothing
-        is resolved here, so a name this backend does not know surfaces as
-        the backend's own error.
+        `key` is the X11 keysym name (`"Return"`, `"Escape"`,
+        `"Control_L"`, `"a"`) on every Linux transport: the X11 and
+        xdotool/wdotool/wtype adapters take it natively, uinput and ydotool
+        translate it. Each of those two also takes its own spelling: evdev
+        names on uinput, and on ydotool an input-event code written with two
+        or more digits (one digit is the digit key, as everywhere else). The
+        abbreviations in GUIBackend.KEY_ALIASES (`{BAC}`, `{PGU}`) are
+        send_keys's `{}` grammar, not this -- nothing is resolved here, so
+        a name this backend does not know surfaces as the backend's own
+        error.
 
         The name is a key, not a character to type: press_key("A") is the A
         *key*, not a capital A (that is Shift held plus `"a"`, or simply
@@ -2525,6 +2548,16 @@ class Session:
         pressed. For a single keystroke use tap_key, and for a combination
         prefer send_keys("^(c)"), which releases in the right order even if
         something between the press and the release raises.
+
+        One transport cannot honor an open-ended hold: wtype, which serves
+        the keyboard on a wlroots session without wdotool, is a short-lived
+        process whose holds die with it. A press there is queued, and the
+        whole chord runs only when the last held key is released. In
+        between, anything that would land "under" the hold -- type_text, a
+        click, a scroll, a pointer move -- raises PyGUITestError rather than
+        arriving silently unmodified. A modifier held around a *pointer*
+        action needs a transport that delivers holds immediately:
+        connect(backend="pointer") serves both halves.
         """
         self.backend.press_key(key)
         self._after_event()
@@ -2907,11 +2940,13 @@ class Session:
         Key names inside `{}` are looked up case-insensitively against the
         aliases -- see **Key names** in docs/api.md for the full table, and
         for which modifier prefixes differ per platform. `&` is the one that
-        does: it does not exist at all on macOS, and on Windows it presses
-        the right Alt key alone, which is half of what AltGr means there --
-        Windows forms AltGr from Ctrl plus right Alt -- so press the Ctrl
-        alongside it, or reach for type_text() when the third-level
-        character rather than the chord is what is wanted. `#` is the
+        does: it does not exist at all on macOS, where it raises the typed
+        CapabilityUnsupported rather than typing a literal ampersand. On
+        Windows -- which forms AltGr from Ctrl plus right Alt rather than
+        as a key of its own -- `&(...)` presses both halves for you, so a
+        recorded AltGr chord replays as the chord it was; reach for
+        type_text() when the third-level *character* rather than the chord
+        is what is wanted. `#` is the
         Super/Windows key -- Command on macOS -- on every backend; for the
         literal `Meta_L`/`Meta_R` keysyms, which a default XKB keymap puts
         on level 2 of *Alt* rather than on the OS key, use `{LMA}`/`{RMA}`.
@@ -2978,15 +3013,16 @@ class Session:
         with; a caller doing its own filtering should take `[-1]`, not
         `[0]`. On X11 the order is `_NET_CLIENT_LIST_STACKING`'s.
 
-        **Two compositors can only approximate it.** COSMIC and niri publish
-        no stacking order at all -- their lists arrive in creation and window-id
-        order respectively -- so there the *activated* window is moved to the
-        end and the rest keep the order the compositor gave. That serves the
-        tie-break, which reads only the last entry, and it is as much as those
-        protocols allow; with nothing activated, two same-titled windows are
-        separated by neither stacking nor focus, and `app_id` or geometry is
-        the filter to reach for. Each backend's own `windows()` says which it
-        is.
+        **Elsewhere on Linux only the last entry can be relied on.** Sway,
+        Hyprland, COSMIC, niri, KDE through kdotool and the accessibility
+        tree offer no stacking order here, so the *focused* window is moved
+        to the end and the rest keep the order they arrived in. GNOME's list
+        does come back in stacking order, given a Shell extension new enough
+        to answer in it, and an older one gets the same focused-last
+        treatment. That serves the tie-break, which reads only the last
+        entry; with nothing focused, two same-titled windows are separated by
+        neither stacking nor focus, and `app_id` or geometry is the filter to
+        reach for. Each backend's own `windows()` says which it is.
 
         "Every window" is the window manager's own list, which is not the
         same as what the user can see: it includes windows parked
@@ -3013,10 +3049,14 @@ class Session:
 
         At least one of `title`/`app_id`/`pid` is required. Given several, a
         window must satisfy each. `title` takes a plain string (matched
-        literally, as a substring -- see _title_pattern) or a compiled regex
-        (matched with `.search()`), the same convention `elements`/`element`
-        use for `name`/`description` -- over an identifier that can drift
-        after a window opens (see Window's docstring). `app_id` is an exact
+        literally, as a **substring** -- see _title_pattern) or a compiled
+        regex (matched with `.search()`). The regex half is the convention
+        `elements`/`element` use for `name`/`description`; the plain-string
+        half deliberately is not -- a name filter matches **exactly**, a
+        title substring -- because a title is prose that accretes suffixes
+        ("README.md - Editor") where an accessible name is an identifier. A
+        title can also drift after its window opens (see Window's
+        docstring). `app_id` is an exact
         match against one that should not drift, and may be several ids
         where the same window is named differently by each protocol
         (`app_id=("a", "b")`) -- the one case a single id cannot cover: see
@@ -3032,8 +3072,8 @@ class Session:
         nothing (measured: TextEdit). `start_app` on a `.app` bundle returns
         an Application whose `.pid` is the real application's, exactly so it
         can be used here. Like `app_id`, it matches nothing on a backend
-        that cannot fill `Window.pid` (kdotool is one -- see the KDE notes),
-        rather than everything.
+        that cannot fill `Window.pid` (COSMIC's is one), rather than
+        everything.
 
         Raises ValueError unless at least one of `title`, `app_id` or `pid`
         is given: an unfiltered call would return every window, which is
@@ -3810,6 +3850,86 @@ class Session:
             return f"the {role!r} element"
         return "the element"
 
+    @staticmethod
+    def _was_renamed(element: Element, name: str | None) -> bool:
+        """Whether an element found by `name` is on screen under another one.
+
+        A control can change its name in reaching the state being waited for:
+        a GTK or Qt label is named after its text, and a Play button turns
+        into Pause. Told from a destroyed one by its name, because neither
+        `visible` nor `enabled` settles it everywhere -- Windows and macOS
+        answer True for both when the read fails. Measured on GTK 3, GTK 4,
+        Qt 6.4 and 6.12: a renamed widget answers its new name, a destroyed
+        one an empty name or an error.
+        """
+        if name is None:
+            return False
+        try:
+            now = element.name
+            return bool(now) and not matches_text(now, name) and element.visible
+        except (BackendCallTimeout, ElementGone):
+            raise
+        except Exception:  # noqa: BLE001 - dogtail raises on a destroyed widget
+            return False
+
+    def _settle(
+        self,
+        read: Callable[[Element], _T],
+        accept: Callable[[_T], bool],
+        *,
+        role: str | None,
+        name: str | None,
+        within: Element | None,
+        timeout: float,
+    ) -> tuple[bool, _T | None]:
+        """Poll one property of the element a locator names until accepted.
+
+        Returns whether `accept` took a reading, and the last reading made --
+        the caller's failure message reports that one, because reading once
+        more after the deadline can name the very value that was wanted.
+        `ElementNotFound` covers both an element that never appeared and one
+        that left the tree and did not come back.
+
+        Locates again on every poll after the first rather than re-reading
+        one wrapper, because a wrapper outlives its widget without saying
+        so: measured on GTK 3 and GTK 4 (at-spi2 2.62), a widget its
+        application had destroyed and rebuilt went on answering `checked`
+        False, `enabled` False and `text` None, so waiting for "unchecked"
+        or "disabled" passed on a control that no longer existed. The first
+        poll reads the element the lookup just returned, so a state that is
+        already right costs no second search. Nor is the wrapper given up
+        when a search finds nothing because the widget changed its name; see
+        `_was_renamed`.
+        """
+        element = self.expect_element(
+            role=role, name=name, within=within, timeout=timeout
+        )
+        first = present = True
+        seen: _T | None = None
+
+        def settled() -> bool:
+            nonlocal element, first, present, seen
+            if not first:
+                matching = self.elements(role=role, name=name, within=within)
+                if matching:
+                    element = matching[0]
+                present = bool(matching) or self._was_renamed(element, name)
+                if not present:
+                    return False
+            first = False
+            reading = seen = read(element)
+            return accept(reading)
+
+        if self.wait_until(settled, timeout=timeout):
+            return True, seen
+        if not present:
+            wanted = self._locator_text(role=role, name=name, within=within)
+            raise ElementNotFound(
+                f"the element with {wanted} left the tree while its state was "
+                f"being waited on, and none was there when the {timeout:g}s ran out"
+            )
+        return False, seen
+
     def expect_text(
         self,
         role: str | None = None,
@@ -3831,6 +3951,14 @@ class Session:
         and again waiting for the text to match, where a mismatch raises
         `AssertionError` naming both sides.
 
+        The element is looked up again on every poll, so an application that
+        answers the action by destroying the widget and building a new one
+        is judged by the new one. A widget that only changes its name, as a
+        label does when its text changes, is still followed. If nothing
+        matches when the wait ends, that is `ElementNotFound` again rather
+        than a verdict on a widget that is no longer there. The same holds
+        for every expect_* in this family.
+
             gui.button("Save").click()
             gui.expect_text(name="Status", equals="Saved", timeout=10)
 
@@ -3841,14 +3969,19 @@ class Session:
                 within=gui.window_element("Editor"),
             )
         """
-        element = self.expect_element(
-            role=role, name=name, within=within, timeout=timeout
+        settled, seen = self._settle(
+            lambda element: element.text,
+            lambda text: text == equals,
+            role=role,
+            name=name,
+            within=within,
+            timeout=timeout,
         )
-        if self.wait_until(lambda: element.text == equals, timeout=timeout):
+        if settled:
             return
         raise AssertionError(
             f"expected {self._expect_label(role, name)} to read {equals!r}, "
-            f"but it reads {element.text!r}"
+            f"but it reads {seen!r}"
         )
 
     def expect_checked(
@@ -3899,13 +4032,17 @@ class Session:
             if gui.checkbox("Read only").checkable:
                 gui.expect_checked(name="Read only", checked=True)
         """
-        element = self.expect_element(
-            role=role, name=name, within=within, timeout=timeout
+        settled, state = self._settle(
+            lambda element: element.checked,
+            lambda state: state == checked,
+            role=role,
+            name=name,
+            within=within,
+            timeout=timeout,
         )
-        if self.wait_until(lambda: element.checked == checked, timeout=timeout):
+        if settled:
             return
         wanted = "checked" if checked else "unchecked"
-        state = element.checked
         if state is None:
             # None is the "the toolkit published no checked state" value this
             # method's own docstring describes for Windows/macOS. Collapsing it
@@ -3941,10 +4078,15 @@ class Session:
         those two than it looks; where it matters, the stronger check is that
         the action the element exists for actually worked.
         """
-        element = self.expect_element(
-            role=role, name=name, within=within, timeout=timeout
+        settled, _ = self._settle(
+            lambda element: element.visible,
+            bool,
+            role=role,
+            name=name,
+            within=within,
+            timeout=timeout,
         )
-        if self.wait_until(lambda: element.visible, timeout=timeout):
+        if settled:
             return
         raise AssertionError(
             f"expected {self._expect_label(role, name)} to be showing, "
@@ -3983,13 +4125,18 @@ class Session:
 
             gui.expect_enabled(name="Save", enabled=False)  # greyed out
         """
-        element = self.expect_element(
-            role=role, name=name, within=within, timeout=timeout
+        settled, seen = self._settle(
+            lambda element: element.enabled,
+            lambda state: state == enabled,
+            role=role,
+            name=name,
+            within=within,
+            timeout=timeout,
         )
-        if self.wait_until(lambda: element.enabled == enabled, timeout=timeout):
+        if settled:
             return
         wanted = "enabled" if enabled else "disabled"
-        actual = "enabled" if element.enabled else "disabled"
+        actual = "enabled" if seen else "disabled"
         raise AssertionError(
             f"expected {self._expect_label(role, name)} to be {wanted}, "
             f"but it is {actual}"
@@ -4037,14 +4184,19 @@ class Session:
             gui.button("Start").click()
             gui.expect_value(role=Role.PROGRESS_BAR, name="Copying", equals=100.0)
         """
-        element = self.expect_element(
-            role=role, name=name, within=within, timeout=timeout
+        settled, seen = self._settle(
+            lambda element: element.value,
+            lambda value: value == equals,
+            role=role,
+            name=name,
+            within=within,
+            timeout=timeout,
         )
-        if self.wait_until(lambda: element.value == equals, timeout=timeout):
+        if settled:
             return
         raise AssertionError(
             f"expected {self._expect_label(role, name)} to have value {equals!r}, "
-            f"but it reads {element.value!r}"
+            f"but it reads {seen!r}"
         )
 
     def wait_for_file(
@@ -4249,8 +4401,9 @@ class Session:
 
         How a window is captured depends on what the session offers, and
         the difference is visible in the image. A backend declaring
-        Capability.WINDOW_CAPTURE (X11, GNOME Shell, Windows and macOS
-        today) reads the window's own pixels, so anything stacked on top of
+        Capability.WINDOW_CAPTURE (X11, GNOME Shell, COSMIC, Windows and
+        macOS today -- `gui.supports(Capability.WINDOW_CAPTURE)` is the
+        live answer) reads the window's own pixels, so anything stacked on top of
         it is absent, and a window hanging off the edge of the desktop comes
         back whole. Everywhere else the window's rectangle is looked up
         through WINDOW_GEOMETRY and cut out of a full-screen shot, which does
@@ -4307,7 +4460,7 @@ class Session:
         propagating:
 
             with gui.capture_on_failure("artifacts"):
-                gui.click_button("Save")
+                gui.button("Save").click()
                 assert gui.element(name="Saved")
 
         Each artifact is attached to the exception under its own name --
@@ -4325,7 +4478,11 @@ class Session:
         swallowed -- the original exception is what the caller needs to see.
 
         `directory` defaults to $PYGUITEST_SCREENSHOT_DIR, then the
-        system temporary directory. `window` narrows the screenshot the same
+        system temporary directory. `name` is the artifact filenames' stem
+        -- in its absence the exception class's own name is used, so
+        bundles from two different assertions in one test land as e.g.
+        `AssertionError-...` twice, indistinguishable; name the block when
+        a test has more than one. `window` narrows the screenshot the same
         way it does for :meth:`screenshot`; the other artifacts are never
         window-scoped.
         """
@@ -4479,9 +4636,14 @@ class Session:
     ) -> list[Element]:
         """Return every accessible element matching every given filter.
 
-        `name`/`description` take a plain string (exact match) or a compiled
-        regex, matched with `.search()` -- the same convention find_window
-        uses for titles:
+        `name`/`description` take a plain string (**exact** match) or a
+        compiled regex, matched with `.search()`. Only the regex half is
+        shared with find_window's titles: a plain-string *title* matches as
+        a substring there, where a plain-string name here must match
+        exactly -- a name is an identifier, a title is prose that accretes
+        suffixes; see find_windows for the other side of the same note.
+        For substring semantics on a name, pass the regex
+        (`name=re.compile(re.escape("Sav"))`):
 
             gui.elements(role=Role.PUSH_BUTTON, enabled=True)
             gui.elements(name=re.compile(r"^Save"))
@@ -4903,8 +5065,8 @@ class Session:
 
     def assert_focused(
         self,
-        name: str | re.Pattern[str] | None = None,
         role: str | None = None,
+        name: str | re.Pattern[str] | None = None,
         enabled: bool | None = None,
         visible: bool | None = None,
         description: str | re.Pattern[str] | None = None,
@@ -4912,17 +5074,25 @@ class Session:
     ) -> Element:
         """Raise FocusMismatch unless the focus matches every given filter.
 
-        Filters mean the same as elements()'s. Returns the focused Element
+        Filters mean the same as elements()'s, in the same order: `role`
+        first, then `name`, like element(), elements(), wait_for_element()
+        and the whole expect_* family. Through 0.39.0 this pair took `name`
+        first, so a positional call written for it now filters on the wrong
+        thing: a compiled regex passed first raises TypeError, and a failure
+        whose `role` is not a role name says so. Returns the focused Element
         on success, so a caller can chain into it the same way element()
         does.
 
-        Ask focus_tracking_works() first on an unknown desktop: where
-        per-widget focus is not published at all -- a session with no
-        element tree, such as KDE through kdotool and uinput -- this raises
-        for every element, which reads as a test failure rather than the
-        unsupported-desktop answer it actually is. GNOME is **not** an
-        example of that, whatever this docstring said before 2026-12-18;
-        see focus_tracking_works() for what that reading really was.
+        Ask focus_tracking_works() first on an unknown desktop. A session
+        with no element tree at all -- KDE through kdotool and uinput --
+        refuses with a typed CapabilityUnsupported, which is the honest
+        unsupported-desktop answer. The trap is a desktop *with* a tree
+        that publishes no per-widget FOCUSED state: there this raises
+        FocusMismatch for every element, which reads as a test failure
+        rather than the unsupported-desktop answer it actually is. GNOME
+        is **not** an example of that, whatever this docstring said before
+        2026-12-18; see focus_tracking_works() for what that reading
+        really was.
 
             # Where the click should have put focus.
             gui.assert_focused(name="Name", role=Role.ENTRY)
@@ -4933,6 +5103,11 @@ class Session:
             if gui.focus_tracking_works():
                 gui.assert_focused(name="Name", role=Role.ENTRY)
         """
+        if isinstance(role, re.Pattern):
+            raise TypeError(
+                f"role= takes a role name, not a regex ({role.pattern!r}); the "
+                "order is (role, name), so pass a name as name="
+            )
 
         def is_focused_and_matches(e: Element) -> bool:
             """Whether the element has focus and satisfies the caller's predicate."""
@@ -4971,12 +5146,28 @@ class Session:
             )
             or "any element"
         )
-        raise FocusMismatch(f"expected focus on {wanted}; actual focus: {got}")
+        message = f"expected focus on {wanted}; actual focus: {got}"
+        if isinstance(role, str) and role not in _ROLE_NAMES:
+            # Worded as "not one of `Role`'s constants", which is all this
+            # check can actually tell: `_ROLE_NAMES` holds `Role`'s own names
+            # and nothing else, while a backend may report a role `Role` does
+            # not list -- `calendar`, `header`, `title bar`, `thumb`, `custom`
+            # and `semantic zoom` from uia, `application`, `thumb` and
+            # `unknown` from macos, and the whole of at-spi2's set on Linux.
+            # Those are legitimate locators (`pyguitest inspect` prints them to
+            # be copied), so calling one "not a role name this package knows"
+            # sent the reader to move a correct role into `name=`, where it
+            # would match nothing.
+            message += (
+                f". Note the order is (role, name): {role!r} is not one of "
+                "Role's constants, so if a name was meant, pass it as name="
+            )
+        raise FocusMismatch(message)
 
     def expect_focused(
         self,
-        name: str | re.Pattern[str] | None = None,
         role: str | None = None,
+        name: str | re.Pattern[str] | None = None,
         enabled: bool | None = None,
         visible: bool | None = None,
         description: str | re.Pattern[str] | None = None,
@@ -5010,8 +5201,9 @@ class Session:
 
         Needs a desktop that publishes per-widget focus -- ask
         focus_tracking_works() first, for the reason assert_focused's own
-        docstring gives, because where none is published this raises for
-        every element.
+        docstring gives: a session with no element tree refuses typed,
+        while a tree that publishes no per-widget focus raises for every
+        element.
 
             gui.text_field("Name").click()
             gui.expect_focused(name="Name", role=Role.ENTRY)
@@ -5182,10 +5374,10 @@ class Session:
     def button(self, name: str, within: Element | None = None) -> Element:
         """Return the push button labelled `name`.
 
-        Push buttons only. A toolbar item, a tab, or a menu entry that looks
-        like a button to a user usually publishes a different role -- reach
-        for menu_item(), or element(role=...), rather than assuming this
-        covers them.
+        Push buttons only, including one that opens a menu. A toolbar item, a
+        tab, or a menu entry that looks like a button to a user usually
+        publishes a different role -- reach for menu_item(), or
+        element(role=...), rather than assuming this covers them.
 
         Raises ElementNotFound if nothing matches, the same as element():
         it never returns None, so there is nothing to test for.
@@ -5767,6 +5959,84 @@ class Session:
         else:
             found = self.backend.element_at(x, y, pid=pid)
         return None if found is None else self._bind(found)
+
+    def pointer_reaches(self, element: Element) -> bool:
+        """Whether a pointer click on `element` would land on it.
+
+        `click(via="pointer")`, `double_click()` and `drag_element` aim at the
+        centre of the element's rectangle and send the event whatever is
+        there. An element keeps its rectangle while it is scrolled out of
+        view or has another window over it, and the click then goes to the
+        status bar, the taskbar or the other application, without an error.
+        This asks first::
+
+            save = gui.button("Save")
+            if gui.pointer_reaches(save):
+                save.click(via="pointer")
+            else:
+                save.click(via="action")  # needs no position
+
+        True where the element under that centre is this one or something
+        inside it: a combo box shows its current item there, a table a cell.
+        False where the point belongs to anything else or to nothing, and
+        where the element has no rectangle. It is a reading of this moment,
+        so ask right before the click. On X11 a window that publishes no
+        accessible tree, as xterm's does not, is not noticed over the
+        element; window_at() at the same point names it.
+
+        Raises CapabilityUnsupported where a position cannot be worked out at
+        all, as extents() and element_at() do; that is not an answer about
+        the element.
+        """
+        extents = self.extents(element)
+        if extents is None:
+            return False
+        x, y, width, height = extents
+        aim = (x + width // 2, y + height // 2)
+        try:
+            hit = self.element_at(*aim)
+        except CapabilityUnsupported:
+            # A Wayland session answers for one process at a time, and
+            # window_at() is what knows whose window is on top.
+            if not self.supports(Capability.WINDOW_AT_POINT):
+                raise
+            window = self.window_at(*aim)
+            if window is None:
+                return False
+            # COSMIC lists its windows without a process. The element's own does
+            # there: a lookup scoped to a process answers only where one of its
+            # windows is the one on top.
+            pid = element.pid if window.pid is None else window.pid
+            if pid is None:
+                raise
+            hit = self.element_at(*aim, pid=pid)
+        # Compared by what the two publish and not by asking whether they are
+        # one object: an application registered twice on the accessibility bus
+        # has two objects for each of its widgets, and the hit can come from
+        # the other registration. Field by field with the role first, because
+        # each read of the hit is its own bus round trip and a role mismatch
+        # settles almost every level -- an eager four-property tuple paid
+        # five reads per non-matching ancestor on the exact covered or
+        # scrolled-away path this method exists to detect.
+        role, name, description, owner = (
+            element.role,
+            element.name,
+            element.description,
+            element.pid,
+        )
+        for _ in range(_HIT_ANCESTOR_LIMIT):
+            if hit is None:
+                return False
+            if (
+                hit.role == role
+                and hit.name == name
+                and hit.description == description
+                and hit.pid == owner
+                and self.extents(hit) == extents
+            ):
+                return True
+            hit = hit.parent
+        return False
 
     def locate(
         self,
