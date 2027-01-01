@@ -94,6 +94,7 @@ the short forms stay canonical, because the recorder emits those.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import queue
@@ -1485,7 +1486,30 @@ class Win32Backend(GUIBackend):
         """
         self.require(Capability.KEY_EVENT)
         keys = tuple(self._virtual_key(name) for name in _compound_keys(key))
-        self._send([self._key_event(vk) for vk in keys], Capability.KEY_EVENT)
+        try:
+            self._send([self._key_event(vk) for vk in keys], Capability.KEY_EVENT)
+        except Exception:
+            # SendInput reports how many events it queued, and a compound
+            # press can fail half-delivered: AltGr's Ctrl-down in, the right
+            # Alt not. The hold is only recorded below, so nothing upstream
+            # would ever release that Ctrl -- it stayed down and modified
+            # the user's own typing. Which half got in is not knowable here
+            # (the count is spent composing the error), so every key of this
+            # press is released best-effort -- a key-up for a key that never
+            # went down is a no-op to the OS -- except one some *other*
+            # recorded hold still owns, which release_key's own sharing rule
+            # protects for the same reason.
+            elsewhere = {
+                vk for combo, count in self._holds.items() if count > 0 for vk in combo
+            }
+            for vk in reversed(keys):
+                if vk in elsewhere:
+                    continue
+                # The press's own error is the answer; a cleanup refusal
+                # (the same UIPI block, likely) adds nothing over it.
+                with contextlib.suppress(Exception):
+                    self._send([self._key_event(vk, up=True)], Capability.KEY_EVENT)
+            raise
         self._holds[keys] += 1
 
     def release_key(self, key):

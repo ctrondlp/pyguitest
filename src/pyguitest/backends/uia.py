@@ -443,6 +443,19 @@ tried first where it is offered, because an item that carries an action of its
 own means something by it.
 """
 
+_POPUP_ANCHOR_SLACK = 16
+"""Pixels a drop-down list may sit clear of its combo box and still be its.
+
+A popup opens against its box -- under it, flipped above it at a screen
+edge, or over it -- so the rectangles touch. The slack absorbs what pushes
+them apart in practice: a drop shadow's margin, and the pixel drift a WPF
+slide animation leaves between two reads of the same list (the recorder's
+own drop-down matcher met the identical drift and matches by overlap for
+the same reason). Deliberately far smaller than any plausible distance to a
+*different* combo box's popup, which is what `_anchored_to_me` exists to
+reject.
+"""
+
 _LIST_OPEN_TIMEOUT = 2.0
 """How long `Element.choose` waits for a drop-down's items to be published.
 
@@ -1729,13 +1742,60 @@ class Element(SharedElement):
                 )
 
     def _popup_lists(self):
-        """This process's lists that are windows straight on the desktop."""
+        """THIS box's open list, found as a window straight on the desktop.
+
+        Process and role alone are not ownership: two combo boxes of one
+        application can have a list up (a second one opened by code while
+        the first is still closing), and choosing by pid picked whichever
+        the desktop listed first -- measured changing control B to "Blue"
+        while A, the one asked, stayed "Red" and the caller got
+        ElementNotActionable on top. Each candidate list must also sit
+        anchored to this box's rectangle (`_anchored_to_me`), which is
+        where a drop-down is by construction -- over its box or against
+        one of its edges. A list whose geometry cannot be read cannot be
+        verified as this box's, and an unverifiable popup is skipped for
+        the same reason `_listed` skips another process's: a confidently
+        wrong choice is worse than falling through to the box's own
+        subtree. Best-effort on the desktop read itself -- a failed
+        enumeration means no popups found, never a failed `choose()`,
+        since the box subtree is still a usable search path.
+        """
         pid = self.pid
-        return [
-            element
-            for element in self._backend.root_element().children
-            if element.pid == pid and element.role == Role.LIST
-        ]
+        try:
+            candidates = [
+                element
+                for element in self._backend.root_element().children
+                if element.pid == pid and element.role == Role.LIST
+            ]
+        except PyGUITestError:
+            return []
+        return [element for element in candidates if self._anchored_to_me(element)]
+
+    def _anchored_to_me(self, popup):
+        """Whether `popup`'s rectangle touches this box's, with slack.
+
+        A drop-down list opens against its box -- under it, over it where
+        the screen edge flips it, or on top of it -- so the two rectangles
+        touch or overlap. `_POPUP_ANCHOR_SLACK` absorbs the shadow gap and
+        the pixel drift a WPF slide animation leaves between re-reads. A
+        rectangle that cannot be read on either side is False: unverifiable
+        is unowned here, see `_popup_lists`.
+        """
+        try:
+            mine = self._backend.extents(self)
+            theirs = self._backend.extents(popup)
+        except PyGUITestError:
+            return False
+        if mine is None or theirs is None:
+            return False
+        x, y, width, height = mine
+        px, py, pwidth, pheight = theirs
+        return (
+            px < x + width + _POPUP_ANCHOR_SLACK
+            and px + pwidth > x - _POPUP_ANCHOR_SLACK
+            and py < y + height + _POPUP_ANCHOR_SLACK
+            and py + pheight > y - _POPUP_ANCHOR_SLACK
+        )
 
     def _listed(self, option):
         """The open list's items named `option`, in this process.
@@ -2703,6 +2763,31 @@ class UiaBackend(GUIBackend):
         """
         self.require(Capability.ELEMENT_GEOMETRY)
         return self._rect(element.node)
+
+    def same_element(self, a, b):
+        """Whether two wrappers name one element, by UIA runtime identity.
+
+        True or False where both identities can be read -- and False is
+        authoritative here, unlike on the AT-SPI side: there is no second
+        registration a Windows element could be reached through, so two
+        different runtime ids are two different controls, however alike
+        their published fields. `Session.pointer_reaches` turns that into
+        refusing a covered same-named twin it used to bless. None where an
+        identity cannot be read, which hands the caller back its own
+        field-by-field judgement.
+
+        `GetRuntimeId` is read directly rather than through `_runtime_key`:
+        that helper's refusal fallback is `id(node)` -- pointer identity,
+        which two COM wrappers of one element do not share. For its caller
+        (deduplication) that only under-merges; here it would turn "could
+        not read" into an authoritative False.
+        """
+        try:
+            mine = tuple(a.node.GetRuntimeId())
+            theirs = tuple(b.node.GetRuntimeId())
+        except Exception:  # noqa: BLE001 - an unreadable identity is no answer
+            return None
+        return mine == theirs
 
     def _rect(self, node):
         """One element's screen rectangle, or None where it has no useful one.

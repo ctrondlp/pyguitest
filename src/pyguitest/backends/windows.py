@@ -1795,6 +1795,51 @@ def _kdotool_phrasings(argv):
     return [list(argv)]
 
 
+def _bare_answer(result, has_answer, markers_rejected, believed, left):
+    """The bare phrasing's verdict: ``(answer_or_None, believed)``.
+
+    None keeps `run_kdotool` retrying. A bare command cannot mark
+    completeness, so its empty success is one of two things: a real answer
+    (an empty desktop's `search .`, which used to retry until the deadline
+    turned a valid empty listing into PyGUITestError), or the
+    0.1.0-on-Plasma-6.6 liar that prints nothing for every command.
+    `_answers_get_desktop` tells them apart, asked once per call rather
+    than once per retry -- `believed` is that cached verdict, threaded
+    back to the caller's loop.
+    """
+    if result.stdout or not has_answer:
+        return result.stdout, believed
+    if markers_rejected:
+        if believed is None:
+            believed = _answers_get_desktop(left)
+        if believed:
+            return result.stdout, believed
+    return None, believed
+
+
+def _answers_get_desktop(timeout):
+    """Whether this kdotool prints anything at all for `get_desktop`.
+
+    The legacy path's lie detector: 0.1.0 on Plasma 6.6 exits 0 having
+    printed nothing, for every command -- which made an empty `search .`
+    read as a desktop with no windows -- while every vintage that answers
+    anything answers `get_desktop`, windows or none. So a marker-less empty
+    success is believed exactly when this prints, and the known liar keeps
+    the retry-then-PyGUITestError it always earned.
+    """
+    try:
+        result = subprocess.run(
+            ["kdotool", "get_desktop"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=max(timeout, 0.1),
+        )
+    except Exception:  # noqa: BLE001 - an unanswerable probe proves nothing
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
 def run_kdotool(argv, timeout=DEFAULT_TIMEOUT):
     """Run a kdotool command and return its whole stdout, or raise.
 
@@ -1828,6 +1873,8 @@ def run_kdotool(argv, timeout=DEFAULT_TIMEOUT):
     phrasings = _kdotool_phrasings(argv)
     active = argv[1:2] == ["getactivewindow"]
     has_answer = active or len(phrasings) > 1
+    markers_rejected = False
+    empty_believable = None
     deadline = time.monotonic() + timeout
     left = timeout
     while left > 0:
@@ -1846,6 +1893,11 @@ def run_kdotool(argv, timeout=DEFAULT_TIMEOUT):
         left = deadline - time.monotonic()
         if result.returncode != 0:
             if len(phrasings) > 1 and "Unknown command" in result.stderr:
+                # The marked phrasings are what let a lost answer be told
+                # from an empty one, so once they are rejected the bare
+                # command's word has to be final -- see the single-phrasing
+                # branch below.
+                markers_rejected = True
                 del phrasings[0]
                 continue
             if active and any(
@@ -1857,8 +1909,11 @@ def run_kdotool(argv, timeout=DEFAULT_TIMEOUT):
                 f"{result.stderr.strip() or 'no output'}"
             )
         if len(phrasings) == 1:
-            if result.stdout or not has_answer:
-                return result.stdout
+            answer, empty_believable = _bare_answer(
+                result, has_answer, markers_rejected, empty_believable, left
+            )
+            if answer is not None:
+                return answer
             continue
         ended = _KDOTOOL_ENDED.search(result.stdout)
         if ended is None:
@@ -2013,26 +2068,49 @@ class KdotoolBackend(_WindowBackend):
     def _chained(self, handles, command):
         """One field for every handle in a single invocation, or None.
 
-        `kdotool <command> <id> <command> <id> ...` -- the xdotool-style
-        chaining kdotool implements -- prints one line per command, in
-        order. The answer is trusted only when the line count matches the
-        handle count exactly: `splitlines()` unfiltered, so an empty title
-        keeps its (empty) line and its place. Anything else -- a title
-        carrying its own newline, a kdotool that answers differently, any
-        error at all -- is None, and the caller falls back to the
-        per-window reads this batch replaces, trading the speed back for
-        the old, known-correct shape rather than risking the fields of two
-        windows swapping.
+        `kdotool <command> <id> getwindowid <id> ...` -- the xdotool-style
+        chaining kdotool implements -- prints each command's lines in
+        order, and every window's field is followed by its own handle,
+        echoed back by `getwindowid`. That echo is the framing: the parse
+        walks the output taking everything up to each expected handle line
+        as that window's value, so a value carrying its own newline stays
+        whole, and a value that *looks* like another answer cannot shift
+        the fields of the windows after it. Counting lines could: the
+        marked invocation's terminator is the desktop number printed
+        twice, and a window titled exactly that number, met by a kdotool
+        old enough to lose the final answer, made the count come out right
+        with every later title moved up one window -- a silent
+        mis-assignment where this batch's whole contract is that the
+        fields cannot swap. A handle is a braced UUID minted per window,
+        so nothing a title can plausibly be; one that is anyway, or any
+        other shape surprise -- a missing echo, trailing lines, any error
+        at all -- is None, and the caller falls back to the per-window
+        reads this batch replaces, trading the speed back for the old,
+        known-correct shape.
         """
         argv = ["kdotool"]
         for handle in handles:
-            argv += [command, handle]
+            argv += [command, handle, "getwindowid", handle]
         try:
             output = self._runner(argv) or ""
         except Exception:  # noqa: BLE001 - best-effort; the fallback answers
             return None
-        values = [line.strip() for line in output.splitlines()]
-        if len(values) != len(handles):
+        lines = output.splitlines()
+        values = []
+        start = 0
+        for handle in handles:
+            # kdotool prints some window answers bare and some as
+            # "Window {id}" -- `_run_kdotool`'s search normalizer already
+            # accepts both spellings, so the echo does here too.
+            echoes = (handle, f"Window {handle}")
+            for index in range(start, len(lines)):
+                if lines[index].strip() in echoes:
+                    values.append("\n".join(lines[start:index]).strip())
+                    start = index + 1
+                    break
+            else:
+                return None
+        if any(line.strip() for line in lines[start:]):
             return None
         return values
 

@@ -6010,14 +6010,26 @@ class Session:
             if pid is None:
                 raise
             hit = self.element_at(*aim, pid=pid)
-        # Compared by what the two publish and not by asking whether they are
-        # one object: an application registered twice on the accessibility bus
-        # has two objects for each of its widgets, and the hit can come from
-        # the other registration. Field by field with the role first, because
-        # each read of the hit is its own bus round trip and a role mismatch
-        # settles almost every level -- an eager four-property tuple paid
-        # five reads per non-matching ancestor on the exact covered or
-        # scrolled-away path this method exists to detect.
+        # Native identity first, wherever the backend can read one
+        # (`same_element`): UIA's runtime id survives two COM pointers to
+        # one provider, and its False is authoritative -- Windows has no
+        # second registration a control could be reached through -- so a
+        # covered same-named twin in another window of the process, whose
+        # published fields and retained rectangle match to the pixel, is
+        # refused instead of blessed. Where identity cannot answer (the
+        # backend has no reader, or AT-SPI's mismatch, which an application
+        # registered twice on the bus makes ambiguous -- two objects for
+        # each widget, and the hit can come from the other registration),
+        # the published fields decide as before. Field by field with the
+        # role first, because each read of the hit is its own bus round
+        # trip and a role mismatch settles almost every level -- an eager
+        # four-property tuple paid five reads per non-matching ancestor on
+        # the exact covered or scrolled-away path this method exists to
+        # detect.
+        backend = getattr(element, "_backend", None) or getattr(
+            element, "_session", None
+        )
+        same = getattr(backend, "same_element", None)
         role, name, description, owner = (
             element.role,
             element.name,
@@ -6027,7 +6039,10 @@ class Session:
         for _ in range(_HIT_ANCESTOR_LIMIT):
             if hit is None:
                 return False
-            if (
+            identity = same(hit, element) if same is not None else None
+            if identity:
+                return True
+            if identity is None and (
                 hit.role == role
                 and hit.name == name
                 and hit.description == description

@@ -2155,6 +2155,14 @@ KDOTOOL = {
 }
 
 
+def _echoed(command, *handles):
+    """The argv `_chained` sends: each read paired with its handle's echo."""
+    argv = ["kdotool"]
+    for handle in handles:
+        argv += [command, handle, "getwindowid", handle]
+    return tuple(argv)
+
+
 class TestKdotool(unittest.TestCase):
     def setUp(self):
         from pyguitest.backends.windows import KdotoolBackend
@@ -2264,21 +2272,17 @@ class TestKdotool(unittest.TestCase):
         # test holds.
         from pyguitest.backends.windows import KdotoolBackend
 
+        # Each field is chained with its window's own `getwindowid` echo --
+        # the framing `_chained` trusts instead of a line count.
         chained = dict(KDOTOOL)
-        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
-            "Dolphin\nKonsole\n"
+        chained[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "Dolphin\n{aaa-1}\nKonsole\n{bbb-2}\n"
         )
-        chained[
-            (
-                "kdotool",
-                "getwindowclassname",
-                "{aaa-1}",
-                "getwindowclassname",
-                "{bbb-2}",
-            )
-        ] = "org.kde.dolphin\nkonsole\n"
-        chained[("kdotool", "getwindowpid", "{aaa-1}", "getwindowpid", "{bbb-2}")] = (
-            "4021\n4022\n"
+        chained[_echoed("getwindowclassname", "{aaa-1}", "{bbb-2}")] = (
+            "org.kde.dolphin\n{aaa-1}\nkonsole\n{bbb-2}\n"
+        )
+        chained[_echoed("getwindowpid", "{aaa-1}", "{bbb-2}")] = (
+            "4021\n{aaa-1}\n4022\n{bbb-2}\n"
         )
         calls = []
 
@@ -2299,44 +2303,58 @@ class TestKdotool(unittest.TestCase):
         from pyguitest.backends.windows import KdotoolBackend
 
         chained = dict(KDOTOOL)
-        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
-            "\nKonsole\n"
+        chained[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "\n{aaa-1}\nKonsole\n{bbb-2}\n"
         )
-        chained[
-            (
-                "kdotool",
-                "getwindowclassname",
-                "{aaa-1}",
-                "getwindowclassname",
-                "{bbb-2}",
-            )
-        ] = "org.kde.dolphin\nkonsole\n"
+        chained[_echoed("getwindowclassname", "{aaa-1}", "{bbb-2}")] = (
+            "org.kde.dolphin\n{aaa-1}\nkonsole\n{bbb-2}\n"
+        )
         gui = KdotoolBackend(runner=lambda argv: chained[tuple(argv)])
         self.assertEqual([w.title for w in gui.windows()], ["", "Konsole"])
 
-    def test_a_misaligned_batch_falls_back_to_per_window_reads(self):
-        # A title carrying its own newline breaks the one-line-per-command
-        # count, and trusting the batch anyway would swap two windows'
+    def test_a_batch_without_its_echoes_falls_back_to_per_window_reads(self):
+        # An answer with no handle echoes in it -- a kdotool that dropped
+        # them, or any shape surprise at all -- cannot say which value
+        # belongs to which window, and trusting it would swap two windows'
         # fields. The fallback trades the speed back for the old,
         # known-correct per-window shape -- which is also what the setUp
         # fixture exercises, since it answers a chained argv with nothing.
         from pyguitest.backends.windows import KdotoolBackend
 
         chained = dict(KDOTOOL)
-        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
-            "Dol\nphin\nKonsole\n"
-        )
-        chained[
-            (
-                "kdotool",
-                "getwindowclassname",
-                "{aaa-1}",
-                "getwindowclassname",
-                "{bbb-2}",
-            )
-        ] = "org.kde.dolphin\nkonsole\n"
+        chained[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = "Dolphin\nKonsole\n"
         gui = KdotoolBackend(runner=lambda argv: chained.get(tuple(argv), ""))
         self.assertEqual([w.title for w in gui.windows()], ["Dolphin", "Konsole"])
+
+    def test_a_title_equal_to_the_desktop_number_cannot_shift_the_batch(self):
+        # The old framing counted lines, and the marked invocation's
+        # terminator is the desktop number printed twice -- so a kdotool
+        # old enough to lose the final answer, meeting a window titled
+        # exactly that number, made the count come out right with "Beta"
+        # silently assigned to the second window. The handle echoes make
+        # the loss visible (the second echo is missing, the batch is
+        # refused, the per-window reads answer), and with the echoes
+        # intact a title carrying its own newline now survives the batch
+        # whole instead of forcing the fallback.
+        from pyguitest.backends.windows import KdotoolBackend
+
+        answers = dict(KDOTOOL)
+        answers[("kdotool", "getwindowname", "{aaa-1}")] = "Alpha\nBeta\n"
+        answers[("kdotool", "getwindowname", "{bbb-2}")] = "1\n"
+
+        truncated = dict(answers)
+        truncated[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "Alpha\nBeta\n{aaa-1}\n1\n"
+        )
+        gui = KdotoolBackend(runner=lambda argv: truncated.get(tuple(argv), ""))
+        self.assertEqual([w.title for w in gui.windows()], ["Alpha\nBeta", "1"])
+
+        intact = dict(answers)
+        intact[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "Alpha\nBeta\n{aaa-1}\n1\n{bbb-2}\n"
+        )
+        gui = KdotoolBackend(runner=lambda argv: intact.get(tuple(argv), ""))
+        self.assertEqual([w.title for w in gui.windows()], ["Alpha\nBeta", "1"])
 
     def test_maximize_is_not_claimed(self):
         # kdotool's own README: windowstate is MISSING maximized_vert and
@@ -2559,14 +2577,32 @@ class TestRunKdotool(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
 
     def test_0_1_0_is_asked_the_question_as_given(self):
+        # An empty bare answer is now believed only when `get_desktop`
+        # prints something (see `_answers_get_desktop`); a kdotool that
+        # prints nothing there is the known liar, re-asked as before.
         search, name = ["search", "."], ["getwindowname", "{aaa-1}"]
+        probe = ("get_desktop",)
         for argv, refusals, answer in (
             (search, [self.NO_IDS, self.NO_END], "{aaa-1}\n{bbb-2}\n"),
             (name, [self.NO_END], "\n"),
         ):
             with self.subTest(argv=argv):
-                self.assertEqual(self._ask(argv, *refusals, "", answer), answer)
-                self.assertEqual(self.asked[len(refusals) :], [tuple(argv)] * 2)
+                self.assertEqual(self._ask(argv, *refusals, "", "", answer), answer)
+                self.assertEqual(
+                    self.asked[len(refusals) :],
+                    [tuple(argv), probe, tuple(argv)],
+                )
+
+    def test_a_marker_less_empty_search_is_an_empty_desktop(self):
+        # After both marked forms are refused, a bare `search .` printing
+        # nothing is a real answer wherever kdotool still answers
+        # `get_desktop`: a desktop with no windows. The lost-answer retry
+        # -- built for versions that mark -- used to re-run it until the
+        # deadline turned that valid empty listing into PyGUITestError.
+        self.assertEqual(
+            self._ask(["search", "."], self.NO_IDS, self.NO_END, "", "1\n"), ""
+        )
+        self.assertEqual(self.asked[2:], [("search", "."), ("get_desktop",)])
 
     def test_a_kdotool_that_never_answers_is_an_error(self):
         # 0.1.0 on Plasma 6.6 prints nothing for every command and exits 0,

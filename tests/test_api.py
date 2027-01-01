@@ -2511,6 +2511,45 @@ class TestPointerReaches(unittest.TestCase):
         loop.parent = loop
         self.assertIs(self._reaches(wanted, loop, [(wanted, rect)]), False)
 
+    def test_a_twin_the_backend_can_tell_apart_is_not_reached(self):
+        # Two same-process windows can hold two Save buttons identical in
+        # every published field, the covered one keeping its rectangle --
+        # UIA retains it. Where the backend reads a native identity
+        # (`same_element` answering False), the field comparison is
+        # skipped: matching fields are not proof, and the click would land
+        # on the foreground twin, a different control.
+        class _TellsApart(self._Backend):
+            def same_element(self, a, b):
+                return a is b
+
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        twin = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        rect = (10, 20, 30, 40)
+        self.backend = _TellsApart(twin, {id(button): rect, id(twin): rect})
+        button._backend = self.backend
+        twin._backend = self.backend
+        gui = pyguitest.Session(self.backend, pyguitest.detect())
+        self.assertIs(gui.pointer_reaches(button), False)
+        # Identity also affirms, without a single field read.
+        self.assertIs(gui.pointer_reaches(twin), True)
+
+    def test_an_identity_the_backend_cannot_read_keeps_the_field_match(self):
+        # AT-SPI's duplicate registration: an application registered twice
+        # has two objects for one widget, equal by nothing the backend can
+        # read -- `same_element` answers None there, and the field
+        # comparison, which exists exactly for that pair, still decides.
+        class _CannotSay(self._Backend):
+            def same_element(self, a, b):
+                return None
+
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        double = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        rect = (10, 20, 30, 40)
+        self.backend = _CannotSay(double, {id(button): rect, id(double): rect})
+        button._backend = self.backend
+        gui = pyguitest.Session(self.backend, pyguitest.detect())
+        self.assertIs(gui.pointer_reaches(button), True)
+
 
 class TestPointerReachesOnWayland(unittest.TestCase):
     """A session that answers a coordinate only for a process it is given."""

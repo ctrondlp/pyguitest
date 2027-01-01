@@ -211,6 +211,8 @@ class FakeProxy:
 
     def __init__(self, windows=None, connection=None):
         self.windows = list(windows) if windows is not None else [_EDITOR, _BROWSER]
+        self.stacking = None
+        """ListsByStacking's answer; None = an extension too old to have it."""
         self._appears_after = None
         self._list_fails = False
         self._list_calls = 0
@@ -261,6 +263,11 @@ class FakeProxy:
         if later and self._appears_after is not None:
             windows.append(self._appears_after)
         return FakeReply((windows,))
+
+    def _ListsByStacking(self):
+        if self.stacking is None:
+            raise RuntimeError("Unknown method ListsByStacking")
+        return FakeReply((self.stacking,))
 
     def _index(self, wid):
         for i, window in enumerate(self.windows):
@@ -489,6 +496,25 @@ class TestWindows(GnomeShellTestCase):
             (2, 200, "Browser", 800, 0, 400, 600, False, False),
         ]
         self.assertEqual([w.title for w in self.gui.windows()], ["Browser", "Editor"])
+
+    def test_a_stacking_answer_is_not_reordered_by_focus(self):
+        # An always-on-top window rightly lists after a focused one below
+        # it. The focused-last move exists to cover what cannot answer in
+        # stacking order -- an older extension, or a Mutter without
+        # sort_windows_by_stacking, where ListsByStacking answers False --
+        # and applied over a real stacking answer it put the focused
+        # window on top, so find_window and window_at named two different
+        # windows for one title.
+        self.proxy.stacking = True
+        self.proxy.windows = [
+            (1, 100, "Editor", 0, 0, 800, 600, False, True, "ed"),
+            (2, 200, "Editor", 800, 0, 400, 600, False, False, "ed"),
+        ]
+        self.assertEqual([w.handle for w in self.gui.windows()], [1, 2])
+        # And asked of the running instance exactly once.
+        self.gui.windows()
+        probes = [method for method, _ in self.proxy.calls]
+        self.assertEqual(probes.count("ListsByStacking"), 1)
 
     def test_geometry_for_unknown_window_raises(self):
         with self.assertRaises(WindowNotFound):

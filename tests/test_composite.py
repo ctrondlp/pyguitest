@@ -426,6 +426,18 @@ class TestInjectionRefusedWhileAnotherMemberHoldsKeys(unittest.TestCase):
             self.assertEqual(len(named), 1)
             self.assertIn(named[0], backends.available())
 
+    def test_a_release_past_a_hold_still_refuses_an_unimplemented_provider(self):
+        # The deliver-before-reporting path skipped `_check_implemented`, so
+        # a provider that declares POINTER_BUTTON but inherits the stub --
+        # refused with typed CapabilityUnsupported on every other path --
+        # leaked a bare NotImplementedError exactly when a hold was queued,
+        # past callers holding `except CapabilityUnsupported`.
+        keys = FakeBatchingKeys()
+        composite = CompositeBackend([keys, Fake("ptr", {Capability.POINTER_BUTTON})])
+        composite.press_key("Control_L")
+        with self.assertRaises(CapabilityUnsupported):
+            composite.release_button(1)
+
     def test_the_refusal_lifts_once_the_hold_is_released(self):
         composite = self._composite()
         composite.press_key("Control_L")

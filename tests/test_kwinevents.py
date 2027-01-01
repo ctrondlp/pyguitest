@@ -998,6 +998,25 @@ class TestKWinEventsBackend(unittest.TestCase):
         # returns immediately without needing any queued/incoming event.
         self.assertEqual(gui._events, [])
 
+    def test_a_one_argument_injected_runner_still_serves_the_scan(self):
+        # The injected-runner seam predates the native runner's `timeout=`:
+        # a runner taking only argv raised "unexpected keyword argument
+        # 'timeout'" out of `_existing_windows`, failing `wait_for_window`
+        # before it could return a match already on screen. Adapted at
+        # construction instead -- see `_accepting_timeout`.
+        answers = {
+            ("kdotool", "search", "."): "{uuid-1}\n",
+            ("kdotool", "getwindowname", "{uuid-1}"): "gedit",
+        }
+
+        def runner(argv):
+            return answers[tuple(argv)]
+
+        gui = self._backend(runner=runner)
+        window = gui.wait_for_window("gedit", timeout=1)
+        self.assertIsNotNone(window)
+        self.assertEqual(window.title, "gedit")
+
     def test_wait_for_window_takes_the_last_of_several_same_titled_windows(self):
         # Session.find_window is find_windows(...)[-1] over the window list,
         # and on KDE that list comes from KdotoolBackend, which reads the same

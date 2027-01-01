@@ -1869,6 +1869,40 @@ class TestInput(Win32TestCase):
         self.gui.release_key("VK_LCONTROL")
         self.assertEqual(self._key_changes(), ["-VK_LCONTROL"])
 
+    def test_a_partial_altgr_press_releases_what_it_pressed(self):
+        # SendInput can queue only the Ctrl-down of AltGr's two-event batch
+        # and report the short count. The hold is recorded only after a
+        # full send, so nothing upstream would ever let that Ctrl go -- it
+        # stayed down and modified the user's own typing until something
+        # else pressed it. A failed compound press now lets go of its own
+        # keys, in reverse order (a key-up for a key that never went down
+        # is a no-op to the OS), and re-raises the original refusal.
+        self.send_count = 1
+        with self.assertRaises(PermissionRequired):
+            self.gui.press_key("ISO_Level3_Shift")
+        self.send_count = None
+        self.assertEqual(
+            self._key_changes(),
+            ["+VK_LCONTROL", "+VK_RMENU", "-VK_RMENU", "-VK_LCONTROL"],
+        )
+
+    def test_a_partial_altgr_press_spares_a_ctrl_another_hold_owns(self):
+        # The cleanup preserves existing holds the way release_key's
+        # sharing rule does: the outer Ctrl is a recorded hold of its own,
+        # so only the right Alt is taken back.
+        self.gui.press_key("VK_LCONTROL")
+        self.sent_calls.clear()
+        self.send_count = 1
+        with self.assertRaises(PermissionRequired):
+            self.gui.press_key("VK_ALTGR")
+        self.send_count = None
+        self.assertEqual(
+            self._key_changes(), ["+VK_LCONTROL", "+VK_RMENU", "-VK_RMENU"]
+        )
+        self.sent_calls.clear()
+        self.gui.release_key("VK_LCONTROL")
+        self.assertEqual(self._key_changes(), ["-VK_LCONTROL"])
+
     def test_ctrl_inside_a_held_altgr_leaves_the_altgr_down(self):
         self.gui.press_key("ISO_Level3_Shift")
         self.gui.press_key("VK_LCONTROL")

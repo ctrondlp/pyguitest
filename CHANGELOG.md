@@ -5,6 +5,145 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.40.0] — 2026-12-31
+
+### Added
+
+- **`Session.pointer_reaches(element)`: whether a pointer click on the
+  element would land on it.** `click(via="pointer")`, `double_click()` and
+  `drag_element` aim at the centre of the element's rectangle and send the
+  event to whatever is there -- and an element keeps its rectangle while it
+  is scrolled out of view or covered by another window, so the click went
+  to the status bar, the taskbar or the other application without an
+  error. This asks first, so a suite can fall back to `via="action"` where
+  the pointer cannot land. The answer walks up from the element under the
+  point, compares by the backend's native identity where one can be read
+  (UIA's runtime id -- where two same-named twins with identical retained
+  rectangles are told apart), and by the published fields where it cannot
+  (an AT-SPI application registered twice has two objects for each widget).
+
+- **`kdotool` reports each window's process id.** KWin's `getwindowpid` is
+  read -- batched with the title and class reads, one spawn for the whole
+  listing -- so `WINDOW_PID` is no longer withheld on KDE. The recorder's
+  first click in each KDE window used to search every application on the
+  desktop for it and fell about five seconds behind.
+
+- **Qt's `push button menu` reads back as `Role.PUSH_BUTTON`.** The Qt that
+  Fedora and FreeBSD package gives a button that opens a menu a role of its
+  own; `canonical_role` now folds it into the push button every other build
+  publishes, the same way the `button`/`push button` rename is hidden.
+
+### Changed
+
+- **Breaking: `assert_focused` and `expect_focused` take `role` before
+  `name`.** Through 0.39.0 the pair took `name` first -- the opposite of
+  every other locator in the API -- so a positional call written for it
+  now filters on the wrong thing. A swapped call is caught where the role
+  set can tell: the hint names the argument that is not a role this
+  package knows.
+
+- **The `expect_*` family looks the element up again on every poll.** A
+  widget destroyed and rebuilt under the expectation -- a list refilled, a
+  label replaced -- left the old wrapper answering stale defaults forever,
+  so the expectation timed out on a condition that was already true of the
+  new widget. Correctness over the extra lookups, deliberately.
+
+- **`click()` on a disabled control raises `CapabilityUnsupported`.** The
+  AT-SPI action route reported success while the toolkit dropped the
+  event; a disabled control cannot take the action, and silence said it
+  had.
+
+- **`send_keys`'s `&` (AltGr) presses Ctrl with the right Alt on
+  Windows.** The right Alt alone is plain Alt on a layout without a third
+  level, so a recorded AltGr chord replayed as a menu accelerator there;
+  Windows itself synthesizes Ctrl+right-Alt for AltGr, and now the
+  injection does too. A send that fails half-delivered releases the keys
+  it pressed -- SendInput can queue the Ctrl-down and refuse the rest,
+  which left Ctrl down modifying the user's own typing -- sparing any key
+  another recorded hold still owns.
+
+- **`find_window` and `expect_window` answer the focused window when
+  several share a title, on Sway, Hyprland, KDE and GNOME** as they
+  already did on X11, Windows, macOS, COSMIC and niri: the listing's
+  focused-last move now lives in one `base.focused_last` helper instead of
+  a copy per backend, KWin's through one `getactivewindow` spawn skipped
+  for listings with fewer than two windows. On GNOME the extension's own
+  `ListWindows` now answers in stacking order (bottom-to-top), and a
+  running instance that confirms it (the new `ListsByStacking` probe) is
+  not reordered at all -- an always-on-top window rightly lists after the
+  focused one below it; the focused-last move stays as the cover for an
+  older deployed extension and for a Mutter without
+  `sort_windows_by_stacking`.
+
+### Fixed
+
+- **A second hold of one key on Windows survives the first release.**
+  `win32`'s holds were a set, so holding a key twice collapsed to once and
+  the first release took it down while a caller still counted on it; now a
+  counter, like every other backend's.
+
+- **The macOS pointer wait takes ±1 pixel or a 50 ms settle.** Exact
+  equality stalled 250 ms on a target the compositor clamps -- a screen
+  edge, a multi-display boundary -- where the pointer rests a pixel off
+  forever.
+
+- **A toplevel GTK 4.22.1 publishes as `filler` is handled whole.**
+  `Element.role` reads it back as `frame` through the same typed-error
+  path as every other read (an application dying mid-read raises
+  `ElementGone`, not a raw GLib error), and a search for fillers no longer
+  returns it -- the caller held an element whose role was not the one
+  they filtered on.
+
+- **The composite's held-keys guard answers truthfully in every shape.**
+  With no member to inject through, the typed `CapabilityUnsupported`
+  comes back rather than a hold refusal about injection that cannot
+  happen; `undelivered_held_keys` is the union over members; and the
+  deliver-before-reporting release of a button past a queued hold checks
+  the provider implements the release first, so an inherited stub raises
+  the typed refusal rather than bare `NotImplementedError`.
+
+- **`choose()` on a Windows combo box acts only on its own list.** The
+  open list is found on the desktop by process, and process membership is
+  not ownership: another combo box's popup still up, same process, same
+  item name, was chosen first -- changing the other control while the one
+  asked kept its value. A popup now has to sit anchored against its box's
+  rectangle (with slack for a drop shadow and WPF's slide animation), an
+  unverifiable one is skipped, and a desktop that cannot even be
+  enumerated no longer fails the call outright while the box's own
+  subtree still holds the answer. A stale item that answers for a list
+  filled anew is named in the error (`_twin_in`).
+
+- **`element_at` keeps its answer when a stale hit's ancestors died.**
+  Rejecting a hit walks its parents, and an application exiting
+  mid-walk raised an ordinary error that threw away the whole frame --
+  where the descent's fallback still had the valid window to give.
+
+- **An XWayland origin refusal is re-asked instead of latched.** With no
+  compositor listing, a frame whose two rectangles are identical at
+  (0, 0) is refused -- the signature of a toolkit that was never told
+  where its window is -- but an honest undecorated X11 window at the
+  screen's corner carries the same signature and sheds it the moment it
+  moves, so the per-process verdict is no longer cached for the session.
+
+- **kdotool's batched listing cannot mis-assign titles, and a legacy
+  empty listing is believed.** Each batched read is now framed by its own
+  window's `getwindowid` echo, so a kdotool old enough to lose an answer
+  -- whose lost final marker, met by a window titled exactly the desktop
+  number, made the line count come out right with every later title
+  shifted up one window -- is caught and the per-window reads answer
+  instead; a title carrying its own newline now survives the batch whole.
+  And a kdotool too old for the marked forms that prints nothing for a
+  bare `search .` is believed -- an empty desktop is an answer -- exactly
+  when `get_desktop` still prints, which the 0.1.0 that prints nothing
+  for every command does not, so the known liar keeps its retry and
+  error.
+
+- **A `KWinEventsBackend` runner injected with the one-argument shape
+  still works.** The native runner gained `timeout=` so a scan can be
+  bounded, and an injected runner written before it raised `TypeError`
+  out of `wait_for_window` before an existing match could be returned;
+  adapted at construction instead.
+
 ## [0.39.0] — 2026-12-22
 
 ### Added
@@ -9848,6 +9987,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.40.0]: https://github.com/ctrondlp/pyguitest/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/ctrondlp/pyguitest/compare/v0.38.1...v0.39.0
 [0.38.1]: https://github.com/ctrondlp/pyguitest/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/ctrondlp/pyguitest/compare/v0.37.0...v0.38.0

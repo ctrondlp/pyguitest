@@ -2003,6 +2003,19 @@ def _build_predicate(role, name, enabled, visible, description, predicate):
                 and not _is_window_reported_as_filler(node, wanted, role_name)
             ):
                 return False
+            # The same bridge run the other way: a toplevel GTK 4.22.1
+            # publishes as `filler` reads back as `frame` from
+            # `Element.role`, so a search FOR fillers must not return it --
+            # the caller would hold an element whose role is not the one
+            # they filtered on. Only the filler-wanted-without-frame case
+            # pays the parent read; a window search took the node above,
+            # and a frame-and-filler search keeps it either way.
+            if (
+                role_name == Role.FILLER
+                and Role.FRAME not in wanted
+                and _is_window_reported_as_filler(node, (Role.FRAME,), role_name)
+            ):
+                return False
         if name is not None and not _matches_text(node.name, name):
             return False
         if enabled is not None and bool(getattr(node, "sensitive", True)) != enabled:
@@ -3584,6 +3597,22 @@ class AtspiBackend(GUIBackend):
         self.require(Capability.ELEMENT_GEOMETRY, _WAYLAND_COORDS)
         return self._extents(element.node)
 
+    def same_element(self, a, b):
+        """True where the two wrappers name one accessible; None otherwise.
+
+        None rather than False for a mismatch, deliberately: an application
+        registered twice on the accessibility bus has two objects for each
+        of its widgets, equal by nothing this can read, and
+        `Session.pointer_reaches`'s field-by-field comparison exists exactly
+        for that pair -- a False from here would forbid it. So this only
+        ever short-circuits the match it is sure of; the mismatch judgement
+        stays the caller's.
+        """
+        try:
+            return True if a.node == b.node else None
+        except Exception:  # noqa: BLE001 - an unreadable identity is no answer
+            return None
+
     def element_at(self, x, y, *, pid=None):
         """The most specific element at a screen point, or None.
 
@@ -4011,7 +4040,18 @@ class AtspiBackend(GUIBackend):
         """
         found = None
         for _ in range(_MAX_DEPTH):
-            hit = _run_bounded(self._call_timeout, lambda n=hit: n.parent)
+            try:
+                hit = _run_bounded(self._call_timeout, lambda n=hit: n.parent)
+            except BackendCallTimeout:
+                raise
+            except Exception:  # noqa: BLE001 - a dead ancestor is no ancestor
+                # A stale hit whose application died between the hit test
+                # and this walk raises an ordinary GError here. That is the
+                # same no-answer the docstring's last line already covers --
+                # but raised, it escaped to `_hits_in`, which threw away the
+                # whole frame, where `_descend`'s fallback still had a valid
+                # answer to give.
+                return None
             if hit is None:
                 return None
             if hit == node:
@@ -4401,6 +4441,18 @@ class AtspiBackend(GUIBackend):
             verdict = self._verify_app_coords(frame)
             if verdict is None:
                 return True
+            if verdict is False and self._window_geometry_source is None:
+                # An XWayland session with no compositor listing decides
+                # False from the frame's two rectangles alone, and the one
+                # signature it has -- SCREEN and WINDOW identical -- is
+                # position-dependent: an honest undecorated X11 window AT
+                # the origin carries it too, and sheds it the moment it
+                # moves. A verdict a move can overturn is an answer about
+                # now, not about the process, so it is re-asked per call
+                # rather than latched for the session. True still latches
+                # (differing rectangles are proof no move takes back), and
+                # so does any verdict a geometry source stands behind.
+                return verdict
             self._app_coords_verified[pid] = verdict
         return verdict
 

@@ -1199,6 +1199,13 @@ def _delegate(attr, capability):
                         # Delivered before it is reported: refusing it left
                         # the button down on the real desktop, with a
                         # caller's own `finally` unable to let go of it.
+                        # Checked like the ordinary dispatch below does
+                        # before calling: a provider that declares the
+                        # capability but inherits the stub would otherwise
+                        # leak NotImplementedError past callers holding
+                        # `except CapabilityUnsupported` -- and only when a
+                        # hold was queued, the one path that skipped it.
+                        self._check_implemented(provider, attr, capability)
                         getattr(provider, attr)(*args, **kwargs)
                         raise PyGUITestError(
                             f"the button was released, but {member.name} is "

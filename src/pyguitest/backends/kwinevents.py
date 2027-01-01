@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import time
 from importlib import resources
 
@@ -201,6 +202,31 @@ def available():
     return _portalrequest.available()
 
 
+def _accepting_timeout(runner):
+    """`runner`, callable with the `timeout=` keyword the native runner takes.
+
+    The injected-runner seam predates `timeout=`: a runner written for the
+    one-argument shape is still a valid injection, so it is adapted here
+    (dropping the keyword, since a test's canned answers have no deadline to
+    bound) rather than required to grow a parameter it never reads. One that
+    already accepts it -- positionally, by keyword, or via `**kwargs` --
+    passes through untouched, native runner included. An uninspectable
+    callable is passed through too: builtins and C callables mostly take
+    ``**`` shapes, and a wrong guess there surfaces as the same TypeError
+    the seam raised for everyone before, not a new failure.
+    """
+    try:
+        parameters = inspect.signature(runner).parameters
+    except (TypeError, ValueError):
+        return runner
+    if "timeout" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    ):
+        return runner
+    return lambda argv, timeout=None: runner(argv)
+
+
 class KWinEventsBackend(GUIBackend):
     """Window create/close/title-change events, via an ad hoc KWin script."""
 
@@ -227,7 +253,15 @@ class KWinEventsBackend(GUIBackend):
                 "pulls in the same dependency this needs"
             )
         self._Gio, self._GLib = modules
-        self._runner = runner or self._run_kdotool
+        # An injected runner wrote for the pre-0.40.0 shape takes only
+        # `argv`; the native runner gained `timeout=` so `_handles` can
+        # bound a scan. Adapted here, once, rather than at each call site:
+        # an unadapted one-argument runner raised TypeError out of
+        # `_existing_windows`, which failed `wait_for_window` before it
+        # could return a match that was already on screen.
+        self._runner = (
+            self._run_kdotool if runner is None else _accepting_timeout(runner)
+        )
         self._events: list[tuple[str, str, str]] = []
         self._connection = None
         self._registration_id = None

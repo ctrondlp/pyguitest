@@ -1917,6 +1917,11 @@ class FakeComboBox:
             CurrentProcessId=7,
         )
         self.node = self.child(self.window, 50003, "Colour")
+        # Anchored geometry, because `_popup_lists` verifies ownership by
+        # it: the box sits at (10, 10)-(110, 30) and every desktop popup
+        # this builder makes opens flush under it (see `child`), the way a
+        # real drop-down opens against its box.
+        self.node.CurrentBoundingRectangle = FakeRect(10, 10, 110, 30)
         self.lists = self.node.add_pattern(
             "expand collapse",
             FakePattern(expand_collapse_state=uia.ExpandCollapseState_Collapsed),
@@ -1940,13 +1945,18 @@ class FakeComboBox:
 
     def child(self, parent, control_type, name, pid=7):
         """One element of this toolkit's, under `parent`."""
-        return self.case.add(
+        node = self.case.add(
             parent,
             control_type=control_type,
             name=name,
             CurrentFrameworkId=self.framework,
             CurrentProcessId=pid,
         )
+        if parent is self.case.automation.root and control_type != 50032:
+            # A desktop popup list, opened against its box -- the anchored
+            # rectangle `_popup_lists` demands before trusting it as ours.
+            node.CurrentBoundingRectangle = FakeRect(10, 30, 110, 130)
+        return node
 
     def item(self, parent, name="Blue", pid=7, select=True):
         """An item of the list, under `parent`; the calls made on it."""
@@ -2008,6 +2018,38 @@ class TestDropDownLists(QuickWaits):
         outside, _ = box.item(popup, select=False)
         _, calls = box.item(box.node)
         return box, outside, calls
+
+    def test_anothers_open_list_in_the_process_is_not_this_boxs(self):
+        # Process membership is not ownership: an unrelated list window of
+        # the same process -- another combo box's popup still up --
+        # carried a same-named item, and the desktop-first search listed
+        # it ahead of this box's own. Choosing it changed the OTHER
+        # control while this one kept its value and the caller got an
+        # error on top. A popup must now sit anchored against this box's
+        # rectangle before its items count (see `_popup_lists`).
+        box = FakeComboBox(self, "WinForm", ("Select",), reverts=True)
+        stray = box.child(self.automation.root, 50008, "Colour")
+        stray.CurrentBoundingRectangle = FakeRect(10, 300, 110, 400)
+        _, stray_calls = box.item(stray)
+        holder = box.child(self.automation.root, 50008, "Colour")
+        box.item(holder)
+        box.element.choose("Blue")
+        self.assertEqual((box.value, box.is_open), ("Blue", False))
+        self.assertEqual(stray_calls, [])
+
+    def test_a_failed_desktop_enumeration_still_searches_the_box(self):
+        # The desktop walk that finds a WinForms popup is supplemental:
+        # when it cannot even be enumerated, the box's own subtree is
+        # still a usable search path, and failing choose() outright threw
+        # away an answer it could reach. A box whose item really is
+        # nowhere still refuses, through the search paths that remain.
+        box, _, _calls = self.native()
+        refusal = CapabilityUnsupported(
+            Capability.ELEMENT_TREE, "uia", "the desktop would not answer"
+        )
+        with mock.patch.object(self.backend, "root_element", side_effect=refusal):
+            box.element.choose("Blue")
+        self.assertEqual(box.value, "Blue")
 
     def test_win32_takes_invoke_and_is_not_sent_a_select(self):
         # A Select changes what it shows and never tells the application.

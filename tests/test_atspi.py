@@ -2546,8 +2546,12 @@ class TestWaylandElementGeometry(AtspiTestCase):
             [(e.name, e.role) for e in gui.find_elements(role=Role.FRAME)],
             [("Document - Editor", Role.FRAME)],
         )
+        # The whole answer, not one looked-up entry: the mislabeled toplevel
+        # reads back as `frame`, so a search FOR fillers must not return it
+        # -- it did, handing the caller an element whose role is not the one
+        # they filtered on.
         fillers = {e.name: e.role for e in gui.find_elements(role=Role.FILLER)}
-        self.assertEqual(fillers["Box"], Role.FILLER)
+        self.assertEqual(fillers, {"Box": Role.FILLER})
 
     def test_element_child_matches_whichever_name_atspi_gives_it(self):
         # child() is find()'s first result, and the spelling the recorder
@@ -3869,7 +3873,18 @@ class TestAppCoordsTrustworthy(AtspiTestCase):
                 gui.extents(button)
             self.assertIsNone(gui.element_at(15, 25))
         self.assertIn("no backend that could say", str(caught.exception))
-        self.assertEqual(gui._app_coords_verified, {4242: False})
+        # Refused, but not latched: identical rectangles are the one
+        # signature an honest undecorated X11 window AT the origin shares
+        # with a native client, and it sheds it the moment it moves -- so
+        # the verdict is re-asked per call rather than cached, and the same
+        # window away from the origin tells its two rectangles apart and
+        # geometry starts working. A cached False held it refused for the
+        # whole session.
+        self.assertEqual(gui._app_coords_verified, {})
+        self.frame.window_position = (0, -37)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.extents(button), (10, 20, 80, 30))
+        self.assertEqual(gui._app_coords_verified, {4242: True})
 
     def test_no_geometry_source_under_xwayland_believes_an_x11_client(self):
         self.frame._pid = 4242
@@ -4892,6 +4907,27 @@ class TestElementGeometry(AtspiTestCase):
         stray = FakeNode("", "table cell", position=(0, 0), size=(1, 1))
         FakeNode("Elsewhere", "table", [stray], (0, 0), (1024, 768))
         gui = self._gui_naming_a_cell((24, 565), named=stray)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(314, 675).name, "Torture")
+
+    def test_a_hit_whose_ancestors_died_does_not_discard_the_window(self):
+        # A stale hit can outlive its application: the ancestor walk that
+        # rejects it then reads `.parent` off a node that is gone, and the
+        # ordinary error that raises escaped to `_hits_in`, which threw
+        # away the whole frame -- where the descent's own fallback still
+        # had the valid window to answer with. A timeout still propagates;
+        # only the dead-ancestor read degrades.
+        class _Orphaned(FakeNode):
+            @property
+            def parent(self):
+                raise RuntimeError("the application is gone")
+
+            @parent.setter
+            def parent(self, value):
+                pass
+
+        dying = _Orphaned("", "table cell", position=(0, 0), size=(1, 1))
+        gui = self._gui_naming_a_cell((24, 565), named=dying)
         with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
             self.assertEqual(gui.element_at(314, 675).name, "Torture")
 
