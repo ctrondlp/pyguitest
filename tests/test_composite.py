@@ -7,12 +7,13 @@ different members.
 
 import inspect
 import os
+import re
 import tempfile
 import unittest
 import warnings
 from unittest import mock
 
-from pyguitest import tools
+from pyguitest import backends, tools
 from pyguitest.backends import capture as capture_module
 from pyguitest.backends.base import GUIBackend, Screen, Window
 from pyguitest.backends.capture import ToolCaptureBackend
@@ -313,6 +314,162 @@ class TestKeyNamingRoutesToTheKeyEventProvider(unittest.TestCase):
         self.assertEqual(composite.MODIFIER_KEYS, GUIBackend.MODIFIER_KEYS)
         self.assertEqual(composite.KEY_ALIASES, GUIBackend.KEY_ALIASES)
         self.assertEqual(composite.resolve_char_key("a"), ("a", False))
+
+
+class FakeBatchingKeys(GUIBackend):
+    """A KEY_EVENT member that queues holds, standing in for wtype."""
+
+    name = "input:wtype"
+    capabilities = property(
+        lambda self: CapabilitySet({Capability.KEY_EVENT, Capability.TEXT_ENTRY})
+    )
+
+    def __init__(self):
+        self.held: list = []
+
+    @property
+    def undelivered_held_keys(self):
+        return tuple(self.held)
+
+    def press_key(self, key):
+        self.held.append(key)
+
+    def release_key(self, key):
+        self.held.remove(key)
+
+    def type_text(self, text, delay=0.0, allow_keymap_unsafe=True):
+        pass
+
+
+class FakePointer(GUIBackend):
+    """The pointer member a typing-only transport leaves the gap for."""
+
+    name = "input:uinput"
+    capabilities = property(
+        lambda self: CapabilitySet(
+            {
+                Capability.POINTER_MOVE,
+                Capability.POINTER_BUTTON,
+                Capability.POINTER_SCROLL,
+            }
+        )
+    )
+
+    def __init__(self):
+        self.moves: list = []
+
+    def move_mouse(self, x, y, screen=0):
+        self.moves.append((x, y))
+
+    def press_button(self, button):
+        self.moves.append(("press", button))
+
+    def release_button(self, button):
+        self.moves.append(("release", button))
+
+    def scroll(self, dx=0, dy=0):
+        self.moves.append(("scroll", dx, dy))
+
+
+class TestInjectionRefusedWhileAnotherMemberHoldsKeys(unittest.TestCase):
+    """The cross-member half of wtype's undelivered-holds hazard.
+
+    The in-member half (type_text while wtype holds a key) is the member's
+    own refusal; only the composite can see the other shape: wtype serves
+    the keys, uinput or ydotool the pointer, and press_key("Control_L") ->
+    click() -> release_key -- the exact pattern Session.press_key's
+    docstring recommends press_key for -- clicked with nothing held, then
+    fired a no-op Ctrl press/release afterwards. A ctrl-click multi-select
+    recorded on X11 replayed as single-select with nothing raised.
+    """
+
+    def _composite(self):
+        self.keys = FakeBatchingKeys()
+        self.pointer = FakePointer()
+        return CompositeBackend([self.keys, self.pointer])
+
+    def test_a_pointer_action_while_a_hold_is_queued_is_refused(self):
+        composite = self._composite()
+        composite.press_key("Control_L")
+        for call in (
+            lambda: composite.move_mouse(5, 6),
+            lambda: composite.press_button(1),
+            lambda: composite.scroll(dy=1),
+        ):
+            with self.assertRaises(PyGUITestError) as caught:
+                call()
+            self.assertIn("Control_L", str(caught.exception))
+        self.assertEqual(self.pointer.moves, [])
+
+    def test_a_button_release_is_delivered_and_still_reported(self):
+        # Refusing it too left the button down, with the caller's own
+        # `finally: release_button(1)` unable to let go of it.
+        composite = self._composite()
+        composite.press_button(1)
+        composite.press_key("Control_L")
+        with self.assertRaises(PyGUITestError) as caught:
+            composite.release_button(1)
+        self.assertIn("Control_L", str(caught.exception))
+        self.assertEqual(self.pointer.moves, [("press", 1), ("release", 1)])
+
+    def test_the_way_out_it_names_is_a_backend_that_exists(self):
+        # It named "uinput", a transport's name and not a registered one.
+        composite = self._composite()
+        composite.press_key("Control_L")
+        for call in (
+            lambda: composite.press_button(1),
+            lambda: composite.release_button(1),
+        ):
+            with self.assertRaises(PyGUITestError) as caught:
+                call()
+            named = re.findall(r'connect\(backend="(\w+)"\)', str(caught.exception))
+            self.assertEqual(len(named), 1)
+            self.assertIn(named[0], backends.available())
+
+    def test_a_release_past_a_hold_still_refuses_an_unimplemented_provider(self):
+        # The deliver-before-reporting path skipped `_check_implemented`, so
+        # a provider that declares POINTER_BUTTON but inherits the stub --
+        # refused with typed CapabilityUnsupported on every other path --
+        # leaked a bare NotImplementedError exactly when a hold was queued,
+        # past callers holding `except CapabilityUnsupported`.
+        keys = FakeBatchingKeys()
+        composite = CompositeBackend([keys, Fake("ptr", {Capability.POINTER_BUTTON})])
+        composite.press_key("Control_L")
+        with self.assertRaises(CapabilityUnsupported):
+            composite.release_button(1)
+
+    def test_the_refusal_lifts_once_the_hold_is_released(self):
+        composite = self._composite()
+        composite.press_key("Control_L")
+        composite.release_key("Control_L")
+        composite.move_mouse(5, 6)
+        self.assertEqual(self.pointer.moves, [(5, 6)])
+
+    def test_press_and_release_themselves_still_route_to_the_holder(self):
+        # The chord itself must keep working: send_keys drives press/tap/
+        # release against the KEY_EVENT provider, which IS the holder.
+        composite = self._composite()
+        composite.press_key("Control_L")
+        composite.press_key("a")
+        composite.release_key("a")
+        composite.release_key("Control_L")
+        self.assertEqual(self.keys.held, [])
+
+    def test_type_text_routed_to_the_holder_uses_its_own_refusal(self):
+        # TEXT_ENTRY's provider is the holder here, so the composite's guard
+        # skips it and the member's own (fake, permissive) type_text runs --
+        # the real wtype adapter raises for itself, which test_input pins.
+        composite = self._composite()
+        composite.press_key("Control_L")
+        composite.type_text("a")  # the member's own policy, not the guard's
+
+    def test_a_backend_without_the_property_is_treated_as_delivering(self):
+        # Fake declares KEY_EVENT without undelivered_held_keys overridden:
+        # the base-class default is (), so nothing is refused.
+        composite = CompositeBackend(
+            [Fake("keys", {Capability.KEY_EVENT}), FakePointer()]
+        )
+        composite.move_mouse(1, 2)
 
 
 class FakeAsciiOnlyTyping(GUIBackend):
@@ -1100,13 +1257,12 @@ class TestWindowFamilyDefersToAnAuthoritativeWindowSource(unittest.TestCase):
         composite = CompositeBackend([self.x11])
         self.assertIn(Capability.WINDOW_PID, composite.capabilities)
 
-    def test_a_pid_less_lister_withholds_it_on_kde_too(self):
-        # Not COSMIC's alone, and not new with the authority rule: `kdotool`
-        # declines WINDOW_PID because a KWin UUID carries no pid, and an X11
-        # Plasma session composes `x11` alongside it. The union claimed it
-        # there before any of this.
-        kdotool = Fake(
-            "kdotool",
+    def test_any_pid_less_lister_withholds_it(self):
+        # Not COSMIC's alone, and not new with the authority rule: a lister
+        # that covers the whole window family wins the listing without being
+        # authoritative, and `x11` composed alongside it lends it nothing.
+        lister = Fake(
+            "pidless",
             {
                 Capability.WINDOW_LIST,
                 Capability.WINDOW_STATE,
@@ -1116,10 +1272,8 @@ class TestWindowFamilyDefersToAnAuthoritativeWindowSource(unittest.TestCase):
                 Capability.WINDOW_AT_POINT,
             },
         )
-        composite = CompositeBackend([kdotool, self.x11])
-        self.assertIs(
-            composite._window_family_provider(Capability.WINDOW_LIST), kdotool
-        )
+        composite = CompositeBackend([lister, self.x11])
+        self.assertIs(composite._window_family_provider(Capability.WINDOW_LIST), lister)
         self.assertNotIn(Capability.WINDOW_PID, composite.capabilities)
 
 

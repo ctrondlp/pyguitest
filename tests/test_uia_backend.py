@@ -100,14 +100,17 @@ class FakePattern:
     def Select(self):
         """Select a list item, tab or menu entry."""
         self.calls.append("Select")
+        self.state["selected"] = True
 
     def Expand(self):
         """Open a dropdown or tree item."""
         self.calls.append("Expand")
+        self.state["expand_collapse_state"] = uia.ExpandCollapseState_Expanded
 
     def Collapse(self):
         """Close one."""
         self.calls.append("Collapse")
+        self.state["expand_collapse_state"] = uia.ExpandCollapseState_Collapsed
 
     def ScrollIntoView(self):
         """Scroll an off-screen element into view."""
@@ -1654,7 +1657,7 @@ class TestElementActions(UiaTestCase):
         item = self.add(combo, control_type=50007, name="Second")
         select = item.add_pattern("selection item", FakePattern())
         self.element(combo).choose("Second")
-        self.assertEqual(expand.calls, ["Expand"])
+        self.assertEqual(expand.calls, ["Expand", "Collapse"])
         self.assertEqual(select.calls, ["Select"])
 
     def test_choose_clicks_an_item_that_publishes_no_selection_pattern(self):
@@ -1678,6 +1681,706 @@ class TestElementActions(UiaTestCase):
         with self.assertRaises(ElementNotFound) as caught:
             self.element(self.node(control_type=50003)).choose("Nowhere")
         self.assertIn("Nowhere", str(caught.exception))
+
+
+class QuickWaits(UiaTestCase):
+    """The waits in this backend cut to one read, for tests that sit them out."""
+
+    def setUp(self):
+        """Zero the three timeouts `_wait_until` is given."""
+        super().setUp()
+        for name in ("_LIST_OPEN_TIMEOUT", "_CHOICE_TIMEOUT", "_MENU_TIMEOUT"):
+            patcher = mock.patch.object(uia, name, 0.0)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
+class TestClickingAMenuEntryThatOpensAMenu(QuickWaits):
+    """An entry leading to a menu is opened, whatever its Invoke claims."""
+
+    def entry(self, parent_type, state=uia.ExpandCollapseState_Collapsed):
+        """A menu entry under a parent of `parent_type`; its two patterns."""
+        parent = self.add(self.automation.root, control_type=parent_type)
+        node = self.add(parent, control_type=50011, name="File")
+        invoke = node.add_pattern("invoke", FakePattern())
+        expand = node.add_pattern(
+            "expand collapse", FakePattern(expand_collapse_state=state)
+        )
+        return node, invoke, expand
+
+    def test_it_is_expanded_and_not_invoked(self):
+        node, invoke, expand = self.entry(50010)
+        self.element(node).click()
+        self.assertEqual((invoke.calls, expand.calls), ([], ["Expand"]))
+
+    def test_a_second_click_in_a_menu_bar_closes_the_menu(self):
+        node, invoke, expand = self.entry(50010, uia.ExpandCollapseState_Expanded)
+        self.element(node).click()
+        self.assertEqual((invoke.calls, expand.calls), ([], ["Collapse"]))
+
+    def test_a_second_click_inside_a_menu_leaves_the_submenu_open(self):
+        node, invoke, expand = self.entry(50009, uia.ExpandCollapseState_Expanded)
+        self.element(node).click()
+        self.assertEqual((invoke.calls, expand.calls), ([], []))
+
+    def test_the_click_waits_until_the_menu_says_it_is_open(self):
+        # A native Win32 menu says so some 45 ms after the call returned, and a
+        # second click made before then would open it again.
+        node, _, expand = self.entry(50010)
+        expand.Expand = lambda: expand.calls.append("Expand")
+        naps = []
+
+        def nap(seconds):
+            naps.append(seconds)
+            if len(naps) == 2:
+                expand.state["expand_collapse_state"] = uia.ExpandCollapseState_Expanded
+
+        with (
+            mock.patch.object(uia, "_MENU_TIMEOUT", 5.0),
+            mock.patch.object(uia.time, "sleep", nap),
+        ):
+            self.element(node).click()
+        self.assertEqual(len(naps), 2)
+
+    def test_an_entry_that_opens_nothing_is_invoked_as_before(self):
+        parent = self.add(self.automation.root, control_type=50009)
+        node = self.add(parent, control_type=50011, name="Save")
+        invoke = node.add_pattern("invoke", FakePattern())
+        expand = node.add_pattern("expand collapse", FakePattern())
+        self.element(node).click()
+        self.assertEqual((invoke.calls, expand.calls), (["Invoke"], []))
+
+
+class TestClickingAnItemSelectsIt(QuickWaits):
+    """A list, tree or table item is selected where its Invoke did nothing."""
+
+    def item(self, control_type=50007, **fields):
+        """An item in a list in a window, publishing Invoke and Select."""
+        window = self.add(self.automation.root, control_type=50032, name="App")
+        holder = self.add(window, control_type=50008, name="Fruit")
+        node = self.add(holder, control_type=control_type, name="Pear", **fields)
+        invoke = node.add_pattern("invoke", FakePattern())
+        select = node.add_pattern("selection item", FakePattern())
+        return node, invoke, select
+
+    def test_an_item_its_invoke_left_unselected_is_selected(self):
+        for control_type, role in (
+            (50007, "list item"),
+            (50024, "tree item"),
+            (50029, "table row"),
+        ):
+            with self.subTest(role=role):
+                node, invoke, select = self.item(control_type)
+                element = self.element(node)
+                self.assertEqual(element.role, role)
+                element.click()
+                self.assertEqual(invoke.calls, ["Invoke"])
+                self.assertEqual(select.calls, ["Select"])
+
+    def test_an_item_its_invoke_selected_is_left_alone(self):
+        node, invoke, select = self.item()
+        invoke.Invoke = lambda: select.state.update(selected=True)
+        self.element(node).click()
+        self.assertEqual(select.calls, [])
+
+    def test_a_selection_refused_after_invoke_is_not_an_error(self):
+        # The Invoke may have been the point, and have taken the item away.
+        node, invoke, select = self.item()
+        select.fail("Select")
+        self.element(node).click()
+        self.assertEqual(invoke.calls, ["Invoke"])
+
+    def test_a_disabled_item_is_refused_whether_or_not_it_is_selected(self):
+        for selected in (False, True):
+            with self.subTest(selected=selected):
+                node = self.node(50007, "Pear", CurrentIsEnabled=False)
+                select = node.add_pattern(
+                    "selection item", FakePattern(selected=selected)
+                )
+                select.fail("Select")
+                session = FakeSession()
+                with self.assertRaises(CapabilityUnsupported):
+                    self.element(node, session).click()
+                self.assertEqual(session.clicked, [])
+
+    def test_an_item_that_offers_no_selection_falls_back_as_before(self):
+        session = FakeSession()
+        element = self.element(self.node(control_type=50007, name="Pear"), session)
+        element.click()
+        self.assertEqual(session.clicked, [element])
+
+    def test_a_button_is_not_selected(self):
+        node = self.node(name="Save")
+        node.add_pattern("invoke", FakePattern())
+        select = node.add_pattern("selection item", FakePattern())
+        self.element(node).click()
+        self.assertEqual(select.calls, [])
+
+
+class TestSelectingAQtTreeRow(QuickWaits):
+    """Qt selects a nested tree item by its place in its parent, not the tree."""
+
+    def row(self, framework="Qt", control_type=50024):
+        """An item whose Select succeeds and selects some other one."""
+        node = self.node(control_type, "Child A", CurrentFrameworkId=framework)
+        select = node.add_pattern("selection item", FakePattern())
+        select.Select = lambda: select.calls.append("Select")
+        return node, select
+
+    def session(self, select, clicks_select=True, reaches=True):
+        """A session whose pointer click selects the row, or does not."""
+        session = FakeSession(reaches=reaches)
+
+        def click(element):
+            session.clicked.append(element)
+            select.state["selected"] = clicks_select
+
+        session.click_element = click
+        return session
+
+    def test_select_and_click_go_on_to_the_pointer(self):
+        for method in ("select", "click"):
+            with self.subTest(method=method):
+                node, select = self.row()
+                session = self.session(select)
+                element = self.element(node, session)
+                getattr(element, method)()
+                self.assertEqual(session.clicked, [element])
+                self.assertTrue(element.selected)
+
+    def test_a_row_that_was_selected_needs_no_pointer(self):
+        node, select = self.row()
+        select.Select = lambda: select.state.update(selected=True)
+        session = self.session(select)
+        self.element(node, session).select()
+        self.assertEqual(session.clicked, [])
+
+    def test_via_action_refuses_and_leaves_the_pointer_alone(self):
+        node, select = self.row()
+        session = self.session(select)
+        session.click_via = "auto"
+        session.require = mock.Mock()
+        with self.assertRaises(ElementNotActionable) as caught:
+            self.element(node, session).click(via="action")
+        self.assertIn("another row", str(caught.exception))
+        self.assertIn("forbids the pointer", str(caught.exception))
+        self.assertEqual(session.clicked, [])
+
+    def test_a_row_the_pointer_does_not_reach_is_refused(self):
+        node, select = self.row()
+        session = self.session(select, reaches=False)
+        with self.assertRaises(ElementNotActionable) as caught:
+            self.element(node, session).select()
+        self.assertIn("scrolled out of view", str(caught.exception))
+        self.assertEqual(session.clicked, [])
+
+    def test_a_pointer_click_that_selected_nothing_is_refused(self):
+        for method in ("select", "click"):
+            with self.subTest(method=method):
+                node, select = self.row()
+                session = self.session(select, clicks_select=False)
+                with self.assertRaises(ElementNotActionable) as caught:
+                    getattr(self.element(node, session), method)()
+                self.assertIn("did not select it", str(caught.exception))
+
+    def test_only_a_qt_tree_is_checked(self):
+        # An application is free to refuse a selection, and elsewhere the
+        # Select went to the item it was called on.
+        for framework, control_type in (("WPF", 50024), ("Qt", 50007)):
+            with self.subTest(framework=framework, control_type=control_type):
+                node, select = self.row(framework, control_type)
+                session = self.session(select)
+                self.element(node, session).select()
+                self.assertEqual(select.calls, ["Select"])
+                self.assertEqual(session.clicked, [])
+
+
+class FakeComboBox:
+    """A combo box that behaves the way one toolkit's does under automation.
+
+    `commits` names the calls on an item that change the value: `Invoke`,
+    `Select` or `DoDefaultAction`. Everything else an item offers returns
+    success and does nothing, which is what the real ones do.
+    """
+
+    def __init__(self, case, framework, commits, *, text=True, reverts=False):
+        """Build the box in a window of process 7, with its list closed."""
+        self.case = case
+        self.framework = framework
+        self.commits = commits
+        self.reverts = reverts
+        self.before = None
+        self.window = case.add(
+            case.automation.root,
+            control_type=50032,
+            name="App",
+            CurrentProcessId=7,
+        )
+        self.node = self.child(self.window, 50003, "Colour")
+        # Anchored geometry, because `_popup_lists` verifies ownership by
+        # it: the box sits at (10, 10)-(110, 30) and every desktop popup
+        # this builder makes opens flush under it (see `child`), the way a
+        # real drop-down opens against its box.
+        self.node.CurrentBoundingRectangle = FakeRect(10, 10, 110, 30)
+        self.lists = self.node.add_pattern(
+            "expand collapse",
+            FakePattern(expand_collapse_state=uia.ExpandCollapseState_Collapsed),
+        )
+        self.lists.Collapse = self.close
+        self.shown = FakePattern(value="Red")
+        if text:
+            self.node.add_pattern("value", self.shown)
+        self.element = case.element(self.node, FakeSession())
+
+    @property
+    def value(self):
+        """What the box shows."""
+        return self.shown.state["value"]
+
+    @property
+    def is_open(self):
+        """Whether the list is on screen."""
+        state = self.lists.state["expand_collapse_state"]
+        return state == uia.ExpandCollapseState_Expanded
+
+    def child(self, parent, control_type, name, pid=7):
+        """One element of this toolkit's, under `parent`."""
+        node = self.case.add(
+            parent,
+            control_type=control_type,
+            name=name,
+            CurrentFrameworkId=self.framework,
+            CurrentProcessId=pid,
+        )
+        if parent is self.case.automation.root and control_type != 50032:
+            # A desktop popup list, opened against its box -- the anchored
+            # rectangle `_popup_lists` demands before trusting it as ours.
+            node.CurrentBoundingRectangle = FakeRect(10, 30, 110, 130)
+        return node
+
+    def item(self, parent, name="Blue", pid=7, select=True):
+        """An item of the list, under `parent`; the calls made on it."""
+        node = self.child(parent, 50007, name, pid)
+        calls = []
+        for key, method in (
+            ("invoke", "Invoke"),
+            ("selection item", "Select"),
+            ("legacy", "DoDefaultAction"),
+        ):
+            if method == "Select" and not select:
+                continue
+            pattern = node.add_pattern(key, FakePattern())
+            setattr(
+                pattern,
+                method,
+                lambda m=method, p=pattern: self.act(m, p, name, calls),
+            )
+        return node, calls
+
+    def act(self, method, pattern, name, calls):
+        """One call on an item, with whatever this toolkit does for it."""
+        calls.append(method)
+        if method == "Select":
+            pattern.state["selected"] = True
+        if method not in self.commits:
+            return
+        self.before = self.value if self.is_open else None
+        self.shown.state["value"] = name
+        if method != "Select":
+            self.close(keep=True)
+
+    def close(self, keep=False):
+        """Take the list down, putting the old value back where this one does."""
+        self.lists.state["expand_collapse_state"] = uia.ExpandCollapseState_Collapsed
+        if self.reverts and not keep and self.before is not None:
+            self.shown.state["value"] = self.before
+
+
+class TestDropDownLists(QuickWaits):
+    """Choosing from a combo box, in the shape each toolkit gives one."""
+
+    def native(self, framework="Win32", commits=("Invoke",)):
+        """A box that keeps its list inside itself: Win32, and Qt."""
+        box = FakeComboBox(self, framework, commits)
+        holder = box.child(box.node, 50008, "Colour")
+        return box, *box.item(holder)
+
+    def winforms(self, commits=("Select",), **options):
+        """A box whose list is a window of its own, straight on the desktop."""
+        box = FakeComboBox(self, "WinForm", commits, reverts=True, **options)
+        holder = box.child(self.automation.root, 50008, "Colour")
+        return box, *box.item(holder)
+
+    def wpf(self):
+        """A box whose items are published twice, one of them a dead end."""
+        box = FakeComboBox(self, "WPF", ("Select",), text=False)
+        popup = box.child(self.automation.root, 50032, "")
+        outside, _ = box.item(popup, select=False)
+        _, calls = box.item(box.node)
+        return box, outside, calls
+
+    def test_anothers_open_list_in_the_process_is_not_this_boxs(self):
+        # Process membership is not ownership: an unrelated list window of
+        # the same process -- another combo box's popup still up --
+        # carried a same-named item, and the desktop-first search listed
+        # it ahead of this box's own. Choosing it changed the OTHER
+        # control while this one kept its value and the caller got an
+        # error on top. A popup must now sit anchored against this box's
+        # rectangle before its items count (see `_popup_lists`).
+        box = FakeComboBox(self, "WinForm", ("Select",), reverts=True)
+        stray = box.child(self.automation.root, 50008, "Colour")
+        stray.CurrentBoundingRectangle = FakeRect(10, 300, 110, 400)
+        _, stray_calls = box.item(stray)
+        holder = box.child(self.automation.root, 50008, "Colour")
+        box.item(holder)
+        box.element.choose("Blue")
+        self.assertEqual((box.value, box.is_open), ("Blue", False))
+        self.assertEqual(stray_calls, [])
+
+    def test_a_failed_desktop_enumeration_still_searches_the_box(self):
+        # The desktop walk that finds a WinForms popup is supplemental:
+        # when it cannot even be enumerated, the box's own subtree is
+        # still a usable search path, and failing choose() outright threw
+        # away an answer it could reach. A box whose item really is
+        # nowhere still refuses, through the search paths that remain.
+        box, _, _calls = self.native()
+        refusal = CapabilityUnsupported(
+            Capability.ELEMENT_TREE, "uia", "the desktop would not answer"
+        )
+        with mock.patch.object(self.backend, "root_element", side_effect=refusal):
+            box.element.choose("Blue")
+        self.assertEqual(box.value, "Blue")
+
+    def test_win32_takes_invoke_and_is_not_sent_a_select(self):
+        # A Select changes what it shows and never tells the application.
+        box, _, calls = self.native()
+        box.element.choose("Blue")
+        self.assertEqual((box.value, box.is_open), ("Blue", False))
+        self.assertEqual(calls, ["Invoke"])
+
+    def test_qt_takes_the_default_action(self):
+        box, _, calls = self.native("Qt", ("DoDefaultAction",))
+        box.element.choose("Blue")
+        self.assertEqual((box.value, box.is_open), ("Blue", False))
+        self.assertEqual(calls, ["Invoke", "Select", "DoDefaultAction"])
+
+    def test_winforms_puts_the_value_back_and_is_asked_once_more(self):
+        box, _, calls = self.winforms()
+        box.element.choose("Blue")
+        self.assertEqual((box.value, box.is_open), ("Blue", False))
+        self.assertEqual(calls, ["Invoke", "Select", "Select"])
+
+    def test_a_value_put_back_for_good_is_an_error(self):
+        box, item, calls = self.winforms()
+        select, _ = item.patterns[uia._PATTERN_INTERFACES["selection item"][0]]
+
+        def only_while_open():
+            calls.append("Select")
+            if box.is_open:
+                box.before, box.shown.state["value"] = box.value, "Blue"
+
+        select.Select = only_while_open
+        with self.assertRaises(ElementNotActionable) as caught:
+            box.element.choose("Blue")
+        self.assertIn("still shows 'Red'", str(caught.exception))
+        self.assertEqual(calls, ["Invoke", "Select", "Select"])
+
+    def test_a_winforms_list_that_closed_without_a_choice_is_not_a_choice(self):
+        # What Invoke does on an editable box.
+        box, item, calls = self.winforms()
+        invoke, _ = item.patterns[uia._PATTERN_INTERFACES["invoke"][0]]
+
+        def close_only():
+            calls.append("Invoke")
+            box.close(keep=True)
+
+        invoke.Invoke = close_only
+        box.element.choose("Blue")
+        self.assertEqual((box.value, box.is_open), ("Blue", False))
+        self.assertEqual(calls, ["Invoke", "Select"])
+
+    def test_wpf_shows_no_text_and_its_item_answers_instead(self):
+        box, _, calls = self.wpf()
+        box.element.choose("Blue")
+        self.assertEqual(calls, ["Invoke", "Select"])
+        self.assertFalse(box.is_open)
+
+    def test_a_route_that_refuses_is_followed_by_the_next(self):
+        box, item, _ = self.native("Qt", ("DoDefaultAction",))
+        invoke, _ = item.patterns[uia._PATTERN_INTERFACES["invoke"][0]]
+        invoke.fail("Invoke")
+        box.element.choose("Blue")
+        self.assertEqual(box.value, "Blue")
+
+    def test_a_disabled_item_is_refused_and_no_other_route_tried(self):
+        box, item, calls = self.native("Qt", ("DoDefaultAction",))
+        item.CurrentIsEnabled = False
+        invoke, _ = item.patterns[uia._PATTERN_INTERFACES["invoke"][0]]
+        invoke.fail("Invoke")
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            box.element.choose("Blue")
+        self.assertIn("is disabled", str(caught.exception))
+        self.assertEqual((box.value, box.is_open, calls), ("Red", False, []))
+
+    def test_a_disabled_qt_item_is_known_by_what_select_leaves(self):
+        # Qt publishes it as enabled, and its default action closes the list.
+        box, item, calls = self.native("Qt", ("DoDefaultAction",))
+        select, _ = item.patterns[uia._PATTERN_INTERFACES["selection item"][0]]
+        select.Select = lambda: calls.append("Select")
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            box.element.choose("Blue")
+        self.assertIn("is disabled", str(caught.exception))
+        self.assertEqual((box.value, box.is_open), ("Red", False))
+        self.assertEqual(calls, ["Invoke", "Select"])
+
+    def test_the_same_item_of_another_process_is_not_taken(self):
+        # The second place is where an open WinForms list puts everyone's: its
+        # box claims the whole desktop as its descendants.
+        for build, place in (
+            (self.winforms, lambda box: self.automation.root),
+            (self.native, lambda box: box.node),
+        ):
+            with self.subTest(build=build.__name__):
+                self.automation.root.children.clear()
+                box, _, _ = build()
+                parent = place(box)
+                stranger = box.child(parent, 50008, "Theirs", pid=8)
+                parent.children.reverse()
+                _, taken = box.item(stranger, pid=8)
+                box.element.choose("Blue")
+                self.assertEqual(taken, [])
+                self.assertEqual(box.value, "Blue")
+
+    def test_a_missing_option_closes_the_list_and_says_so(self):
+        box, _, calls = self.native()
+        with self.assertRaises(ElementNotFound) as caught:
+            box.element.choose("Mauve")
+        self.assertIn("Mauve", str(caught.exception))
+        self.assertEqual((box.value, box.is_open, calls), ("Red", False, []))
+
+    def test_a_missing_option_closes_a_list_with_no_expand_collapse(self):
+        # The older WinForms accessibility support: no ExpandCollapse.
+        box = FakeComboBox(self, "WinForm", ("Invoke",))
+        del box.node.patterns[uia._PATTERN_INTERFACES["expand collapse"][0]]
+        root = self.automation.root
+        holder = box.child(root, 50008, "Colour")
+        root.children.remove(holder)
+        button = box.child(box.node, 50000, "Open")
+        box.node.GetCurrentPropertyValue = {
+            uia.UIA_NativeWindowHandlePropertyId: 0x50
+        }.get
+
+        def drop():
+            # The button leaves the tree for as long as the list is up.
+            box.node.children.remove(button)
+            root.children.append(holder)
+
+        button.add_pattern("invoke", FakePattern()).Invoke = drop
+        sent = []
+
+        def send(hwnd, message, wparam, *_):
+            sent.append((hwnd, message, wparam))
+            root.children.remove(holder)
+
+        lib = mock.Mock(SendMessageTimeoutW=send)
+        with (
+            mock.patch.object(uia._winapi, "user32", lambda: lib),
+            self.assertRaises(ElementNotFound),
+        ):
+            box.element.choose("Mauve")
+        self.assertEqual(sent, [(0x50, uia._winapi.CB_SHOWDROPDOWN, 0)])
+        self.assertNotIn(holder, root.children)
+
+    def test_an_option_nothing_took_is_an_error_and_not_a_silent_miss(self):
+        box, _, calls = self.native(commits=())
+        with self.assertRaises(ElementNotActionable) as caught:
+            box.element.choose("Blue")
+        self.assertIn("still shows 'Red'", str(caught.exception))
+        self.assertEqual(calls, ["Invoke", "Select", "DoDefaultAction"])
+        self.assertFalse(box.is_open)
+
+    def test_a_list_that_closed_counts_where_the_text_is_put_back(self):
+        # A box an application uses as a menu: it acts, and shows "Red" again.
+        box, item, calls = self.native()
+        invoke, _ = item.patterns[uia._PATTERN_INTERFACES["invoke"][0]]
+
+        def act_and_reset():
+            calls.append("Invoke")
+            box.close()
+
+        invoke.Invoke = act_and_reset
+        box.element.choose("Blue")
+        self.assertEqual(calls, ["Invoke"])
+
+    def test_select_and_click_on_an_open_lists_item_choose_it(self):
+        for name, build in (
+            ("win32", self.native),
+            ("qt", lambda: self.native("Qt", ("DoDefaultAction",))),
+            ("winforms", self.winforms),
+        ):
+            for method in ("select", "click"):
+                with self.subTest(toolkit=name, method=method):
+                    self.automation.root.children.clear()
+                    box, item, _ = build()
+                    box.element.expand()
+                    getattr(self.element(item), method)()
+                    self.assertEqual((box.value, box.is_open), ("Blue", False))
+
+    def test_a_wpf_item_from_the_popup_window_is_looked_up_in_the_box(self):
+        box, outside, calls = self.wpf()
+        box.element.expand()
+        self.element(outside).select()
+        self.assertEqual(calls, ["Invoke", "Select"])
+        self.assertFalse(box.is_open)
+
+    def test_a_wpf_item_is_the_one_in_its_place_among_its_namesakes(self):
+        for picked in range(3):
+            with self.subTest(picked=picked):
+                self.automation.root.children.clear()
+                box, outside, calls = self.wpf()
+                popup = self.automation.root.children[1]
+                twins, taken = [outside], [calls]
+                for _ in range(2):
+                    twins.append(box.item(popup, select=False)[0])
+                    taken.append(box.item(box.node)[1])
+                box.element.expand()
+                self.element(twins[picked]).select()
+                self.assertEqual(
+                    [bool(calls) for calls in taken],
+                    [index == picked for index in range(3)],
+                )
+
+    def test_a_wpf_item_that_cannot_be_told_from_its_namesakes_is_refused(self):
+        box, outside, calls = self.wpf()
+        _, others = box.item(box.node)
+        box.element.expand()
+        with self.assertRaises(ElementNotActionable) as caught:
+            self.element(outside).select()
+        self.assertIn("2 items of that name", str(caught.exception))
+        self.assertEqual((calls, others), ([], []))
+
+    def test_an_item_of_another_control_is_not_a_choice_in_this_box(self):
+        # The whole application is searched too, for a popup beside the window.
+        for control_type, inside in ((50008, 50007), (50003, 50007), (50010, 50011)):
+            with self.subTest(holder=control_type):
+                self.automation.root.children.clear()
+                box, _, _ = self.native()
+                holder = box.child(box.window, control_type, "Other")
+                node, taken = box.item(holder, name="Mauve")
+                node.CurrentControlType = inside
+                with self.assertRaises(ElementNotFound):
+                    box.element.choose("Mauve")
+                self.assertEqual((taken, box.is_open), ([], False))
+
+    def test_a_popup_beside_the_window_is_not_mistaken_for_a_refilled_list(self):
+        # Its item was never in the box, so its absence there proves nothing.
+        box, _, _ = self.native("Qt", ("DoDefaultAction",))
+        popup = box.child(self.automation.root, 50032, "")
+        _, calls = box.item(popup, name="Mauve")
+        box.element.choose("Mauve")
+        self.assertEqual((box.value, box.is_open), ("Mauve", False))
+        self.assertEqual(calls, ["Invoke", "Select", "DoDefaultAction"])
+
+    def test_an_item_that_comes_late_is_waited_for_and_not_replaced(self):
+        box, item, calls = self.native()
+        late = box.node.children[0].children
+        late.remove(item)
+        _, taken = box.item(box.child(box.window, 50007, "Loose"))
+
+        def publish(_seconds):
+            if item not in late:
+                late.append(item)
+
+        with (
+            mock.patch.object(uia, "_LIST_OPEN_TIMEOUT", 5.0),
+            mock.patch.object(uia.time, "sleep", publish),
+        ):
+            box.element.choose("Blue")
+        self.assertEqual((calls, taken), (["Invoke"], []))
+
+    def test_a_choice_that_ends_the_box_or_its_item_was_taken(self):
+        # An application that closes the window on it, or fills the list anew.
+        for tag, raises, doomed in (
+            ("window closed", False, "box"),
+            ("window closed before the call answered", True, "box"),
+            ("list filled anew", False, "item"),
+        ):
+            with self.subTest(tag):
+                self.automation.root.children.clear()
+                box, item, calls = self.native()
+                invoke, _ = item.patterns[uia._PATTERN_INTERFACES["invoke"][0]]
+                dead = box.node if doomed == "box" else item
+
+                def end(node=dead, raises=raises, calls=calls):
+                    calls.append("Invoke")
+                    node.failure = ComFailure("0x80040201: not available")
+                    del node.CurrentControlType
+                    if raises:
+                        raise RuntimeError("the element is gone")
+
+                invoke.Invoke = end
+                box.element.choose("Blue")
+                self.assertEqual(calls, ["Invoke"])
+
+    def test_a_list_filled_anew_took_the_choice_though_the_old_item_answers(self):
+        # WPF and WinForms both keep answering for an item that was taken out,
+        # and the box shows what it did before.
+        for build in (self.winforms, self.wpf):
+            for named in ("Blue", "Mauve"):
+                with self.subTest(build=build.__name__, named=named):
+                    self.automation.root.children.clear()
+                    box, item, _ = build()
+                    holder = self.automation.root.children[1]
+                    if build == self.wpf:
+                        holder = box.node
+                        item = holder.children[-1]
+                    pattern, _ = item.patterns[
+                        uia._PATTERN_INTERFACES["selection item"][0]
+                    ]
+
+                    def refill(box=box, holder=holder, item=item, named=named):
+                        holder.children.remove(item)
+                        box.item(holder, name=named)
+
+                    pattern.Select = refill
+                    box.element.choose("Blue")
+                    self.assertNotIn(item, holder.children)
+                    self.assertFalse(box.is_open)
+
+    def test_an_old_winforms_list_is_matched_to_the_box_it_is_named_after(self):
+        # That accessibility support publishes no ExpandCollapse to ask.
+        # Two of that name and there is no telling which, unless the other one
+        # does publish it and says that it is closed.
+        closed = FakePattern(expand_collapse_state=uia.ExpandCollapseState_Collapsed)
+        for others, chosen in (([], True), ([None], False), ([closed], True)):
+            with self.subTest(others=others):
+                self.automation.root.children.clear()
+                box, item, _ = self.winforms(("Invoke",))
+                del box.node.patterns[uia._PATTERN_INTERFACES["expand collapse"][0]]
+                for pattern in others:
+                    other = box.child(box.window, 50003, "Colour")
+                    if pattern is not None:
+                        other.add_pattern("expand collapse", pattern)
+                element = self.element(item)
+                self.assertEqual(element._chosen_from_a_dropdown(), chosen)
+                self.assertEqual(box.value, "Blue" if chosen else "Red")
+
+    def test_an_ordinary_list_is_not_taken_for_a_drop_down(self):
+        box, _, _ = self.winforms()
+        box.element.expand()
+        holder = box.child(box.window, 50008, "Fruit")
+        item, calls = box.item(holder, name="Pear")
+        self.element(item).select()
+        self.assertEqual(calls, ["Select"])
+        self.assertTrue(box.is_open)
+
+    def test_a_click_on_a_box_without_expand_collapse_presses_its_button(self):
+        node = self.node(control_type=50003, name="Colour")
+        legacy = node.add_pattern("legacy", FakePattern())
+        button = self.add(node, control_type=50000, name="Open")
+        invoke = button.add_pattern("invoke", FakePattern())
+        self.element(node).click()
+        self.assertEqual((invoke.calls, legacy.calls), (["Invoke"], []))
 
 
 class FakeRect:
@@ -1737,6 +2440,44 @@ class TestGeometry(UiaTestCase):
         self.automation.point_answer = node
         self.assertIsNone(self.backend.element_at(500, 500))
 
+    def tab_bar(self):
+        """A tab bar with a scroll button drawn over the end of its last tab."""
+        bar = self.rect(
+            self.add(self.automation.root, name="", CurrentControlType=50018),
+            0,
+            60,
+            1024,
+            90,
+        )
+        tab = self.add(bar, name="Image Search", CurrentControlType=50019)
+        self.rect(tab, 900, 60, 1020, 90)
+        button = self.add(bar, name="Scroll Right", CurrentControlType=50000)
+        self.rect(button, 940, 60, 980, 90)
+        self.automation.point_answer = bar
+        return bar, tab, button
+
+    def test_element_at_names_the_scroll_button_drawn_over_a_tab(self):
+        self.tab_bar()
+        self.assertEqual(self.backend.element_at(960, 75).name, "Scroll Right")
+        # Beside the button, the tab still answers.
+        self.assertEqual(self.backend.element_at(910, 75).name, "Image Search")
+
+    def test_element_at_keeps_the_tab_under_anything_but_a_button(self):
+        _bar, _tab, button = self.tab_bar()
+        button.CurrentControlType = 50020
+        self.assertEqual(self.backend.element_at(960, 75).name, "Image Search")
+
+    def test_element_at_keeps_a_control_that_is_not_a_tab(self):
+        # Two overlapping controls of any other kind stay in the provider's order.
+        _bar, tab, _button = self.tab_bar()
+        tab.CurrentControlType = 50002
+        self.assertEqual(self.backend.element_at(960, 75).name, "Image Search")
+
+    def test_element_at_keeps_a_tab_whose_bar_will_not_answer(self):
+        _bar, tab, _button = self.tab_bar()
+        del self.automation.walker.parents[tab]
+        self.assertEqual(self.backend.element_at(960, 75).name, "Image Search")
+
     def test_element_at_is_none_where_nothing_claims_the_point(self):
         self.automation.point_answer = None
         self.assertIsNone(self.backend.element_at(1, 1))
@@ -1765,11 +2506,16 @@ class TestGeometry(UiaTestCase):
 class FakeSession:
     """A Session, as far as an element needs one: somewhere to delegate to."""
 
-    def __init__(self, extents=(10, 20, 30, 40)):
+    def __init__(self, extents=(10, 20, 30, 40), reaches=True):
         """Start with nothing double-clicked and one rectangle to hand out."""
         self.double_clicked = []
         self.clicked = []
         self._extents = extents
+        self._reaches = reaches
+
+    def pointer_reaches(self, element):
+        """Whether a click on `element` would land on it, as a test decided."""
+        return self._reaches
 
     def double_click_element(self, element):
         """Record the element a caller asked to double-click."""

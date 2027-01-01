@@ -11,8 +11,10 @@ class TestSpellings(unittest.TestCase):
         self.assertEqual(spellings("check box"), frozenset({"check box"}))
 
     def test_a_single_role_with_an_alias_includes_both_spellings(self):
-        self.assertEqual(spellings("push button"), frozenset({"push button", "button"}))
-        self.assertEqual(spellings("button"), frozenset({"push button", "button"}))
+        every = frozenset({"push button", "button", "push button menu"})
+        self.assertEqual(spellings("push button"), every)
+        self.assertEqual(spellings("button"), every)
+        self.assertEqual(spellings("push button menu"), every)
 
     def test_a_sequence_of_roles_is_the_union_of_each_ones_spellings(self):
         # role=(...) is what find_elements(role=...) passes through when a
@@ -20,7 +22,7 @@ class TestSpellings(unittest.TestCase):
         # find_elements's own docstring for why that is one walk, not N.
         self.assertEqual(
             spellings((Role.CHECK_BOX, Role.PUSH_BUTTON)),
-            frozenset({"check box", "push button", "button"}),
+            frozenset({"check box", "push button", "button", "push button menu"}),
         )
 
     def test_a_sequence_with_one_role_matches_the_plain_string_form(self):
@@ -38,11 +40,37 @@ class TestCanonicalRole(unittest.TestCase):
         # version is running.
         self.assertEqual(canonical_role("button"), Role.PUSH_BUTTON)
 
+    def test_a_button_with_a_menu_is_a_push_button(self):
+        # Fedora's and FreeBSD's own Qt report it as a role of its own; PyPI's
+        # Qt, Windows and macOS report the same control as a push button.
+        self.assertEqual(canonical_role("push button menu"), Role.PUSH_BUTTON)
+
     def test_the_already_canonical_spelling_passes_through(self):
         self.assertEqual(canonical_role("push button"), "push button")
 
     def test_a_role_with_no_alias_passes_through_unchanged(self):
         self.assertEqual(canonical_role("check box"), "check box")
+
+    def test_every_alias_group_reaches_the_atspi_collection_widening(self):
+        # roles.py invites future alias groups ("Add a group here if that
+        # ever stops being true"), and atspi's Collection fast path widens a
+        # query from its own _ALSO_REPORTED_AS table. A group added in one
+        # table without the other would make find_elements(role=...) miss on
+        # the Collection path what the tree walk matches -- only on desktops
+        # where Collection works, which is how it would stay invisible.
+        from pyguitest.backends.atspi import _ALSO_REPORTED_AS
+        from pyguitest.roles import _ALIASES
+
+        for group in _ALIASES:
+            canonical = canonical_role(next(iter(group)))
+            members = {name.upper().replace(" ", "_") for name in group}
+            with self.subTest(group=sorted(group)):
+                # The widening entry is the group's second published enum
+                # member. (A pure *rename* sharing the enum integer -- the
+                # way "button" shares 43 with "push button" -- needs no
+                # entry of its own, which is why the assertion is "in",
+                # not set equality.)
+                self.assertIn(_ALSO_REPORTED_AS.get(canonical), members)
 
 
 class TestGtk4Roles(unittest.TestCase):

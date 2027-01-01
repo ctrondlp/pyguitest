@@ -1224,8 +1224,14 @@ class Element(SharedElement):
         several selections reports them through `kAXSelectedRowsAttribute`
         instead, and reading *that* off a row is unmeasured -- see
         docs/validation.md.
+
+        A tab publishes no such attribute, and says whether it is the open one
+        as a 0/1 in `kAXValueAttribute`. Measured on macOS 15 in TextEdit's
+        Settings window. A Qt tab publishes neither, so it answers None.
         """
         value = self._state(self._ax.kAXSelectedAttribute, None)
+        if value is None and self.role == Role.PAGE_TAB:
+            return self.checked
         return None if value is None else bool(value)
 
     @property
@@ -3324,7 +3330,7 @@ class MacosBackend(GUIBackend):
                     application, int(x), int(y), None
                 )
                 if not err and element is not None:
-                    return Element(element, self)
+                    return self._hit(element, x, y)
                 if self._window_like(entry):
                     # The window at the point, and its own application says
                     # nothing of its is there. See the docstring: anything
@@ -3345,7 +3351,35 @@ class MacosBackend(GUIBackend):
         )
         if err or element is None:
             return None
-        return Element(element, self)
+        return self._hit(element, x, y)
+
+    def _hit(self, node, x, y):
+        """The element a hit test answered with, or the button drawn over it.
+
+        A Qt tab bar too narrow for its tabs draws its two scroll buttons on
+        top of them and publishes the buttons as the tabs' siblings, and AX
+        names the tab underneath. A click there scrolls the bar. Measured on
+        macOS 15: the middle of "Scroll Right" answered `page tab 'Kitchen
+        Sink'`. A bar whose tabs all fit publishes neither button.
+
+        One of three hand-synchronized copies of this quirk's rule --
+        `UiaBackend._button_over_a_tab` and `AtspiBackend._button_over_a_tab`
+        (which also requires SHOWING, for the Qt builds that publish both
+        buttons always) are the others. A refinement here almost certainly
+        belongs in them too.
+        """
+        hit = Element(node, self)
+        if hit.role != Role.PAGE_TAB:
+            return hit
+        bar = self._parent(node)
+        for sibling in () if bar is None else self._ax_children(bar):
+            button = Element(sibling, self)
+            if (
+                _contains(self._frame(sibling), x, y)
+                and button.role == Role.PUSH_BUTTON
+            ):
+                return button
+        return hit
 
     def _covering(self, x, y):
         """The on-screen entries containing a point, front-most first.

@@ -23,6 +23,7 @@ from pyguitest import (
     Capability,
     CapabilityUnsupported,
     ClipboardMismatch,
+    ElementGone,
     ElementNotActionable,
     ElementNotFound,
     FocusMismatch,
@@ -1232,6 +1233,160 @@ class TestExpectText(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "expected 'Name' to read 'hello'"):
             gui.expect_text(name="Name", equals="hello", timeout=0.05)
 
+    def test_the_failure_reports_what_the_last_poll_saw(self):
+        # Reading once more after the deadline can find the very text that
+        # was wanted, and say "expected 'hello' ... but it reads 'hello'".
+        gui = session()
+        texts = iter(["stale", "hello"])
+        element = mock.Mock()
+        type(element).text = mock.PropertyMock(side_effect=lambda: next(texts))
+        with mock.patch.object(type(gui), "expect_element", return_value=element):
+            with self.assertRaisesRegex(AssertionError, "but it reads 'stale'"):
+                gui.expect_text(name="Name", equals="hello", timeout=0)
+
+
+class TestExpectationsFollowARebuiltWidget(unittest.TestCase):
+    """The state read is that of the element there now, not of the first found.
+
+    A wrapper whose widget was destroyed keeps answering -- `checked` and
+    `enabled` False, `text` None -- which passed for "unchecked" and
+    "disabled" on GTK 3, GTK 4 and Qt 6 (measured 2026-12-27).
+    """
+
+    def _rebuilding(self, replacement):
+        """A session whose "Autosave" box is swapped out after the first read."""
+        gui = session()
+        original = FakeElement(Role.CHECK_BOX, "Autosave")
+        original.checked = True
+        gui.backend.elements.append(original)
+
+        def destroy_and_replace():
+            original.checked = original.enabled = False
+            gui.backend.elements.remove(original)
+            if replacement is not None:
+                gui.backend.elements.append(replacement)
+
+        return gui, destroy_and_replace
+
+    def _after_the_first_poll(self, act):
+        """Patch the poll's sleep so `act` runs once, between two polls."""
+        pending = [act]
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            if pending:
+                pending.pop()()
+            real_sleep(min(seconds, 0.005))
+
+        return mock.patch.object(pyguitest.time, "sleep", side_effect=sleep)
+
+    def test_the_replacement_is_what_gets_judged(self):
+        replacement = FakeElement(Role.CHECK_BOX, "Autosave")
+        replacement.checked = True
+        gui, rebuild = self._rebuilding(replacement)
+        with self._after_the_first_poll(rebuild):
+            with self.assertRaisesRegex(AssertionError, "but it is checked"):
+                gui.expect_checked(name="Autosave", checked=False, timeout=0.1)
+
+    def test_waiting_for_disabled_does_not_pass_on_a_destroyed_control(self):
+        replacement = FakeElement(Role.CHECK_BOX, "Autosave")
+        gui, rebuild = self._rebuilding(replacement)
+        with self._after_the_first_poll(rebuild):
+            with self.assertRaisesRegex(AssertionError, "but it is enabled"):
+                gui.expect_disabled(name="Autosave", timeout=0.1)
+
+    def test_the_replacement_reaching_the_state_passes(self):
+        replacement = FakeElement(Role.CHECK_BOX, "Autosave")
+        replacement.checked = False
+        gui, rebuild = self._rebuilding(replacement)
+        with self._after_the_first_poll(rebuild):
+            gui.expect_checked(name="Autosave", checked=False, timeout=1)
+
+    def test_a_control_that_never_comes_back_is_not_found(self):
+        gui, rebuild = self._rebuilding(None)
+        with self._after_the_first_poll(rebuild):
+            with self.assertRaisesRegex(ElementNotFound, "'Autosave'.* left the tree"):
+                gui.expect_checked(name="Autosave", checked=False, timeout=0.1)
+
+    def _renaming(self, change):
+        """A session whose "Play" button is altered after the first read."""
+        gui = session()
+        button = FakeElement(Role.PUSH_BUTTON, "Play")
+        gui.backend.elements.append(button)
+        return gui, lambda: change(button)
+
+    def test_a_control_that_renames_itself_is_still_followed(self):
+        # A Play button that reads Pause once it is checked, a label named
+        # after its own text.
+        def pressed(button):
+            button.name, button.checked = "Pause", True
+
+        gui, press = self._renaming(pressed)
+        with self._after_the_first_poll(press):
+            gui.expect_checked(name="Play", checked=True, timeout=1)
+
+    def test_a_renamed_control_in_the_wrong_state_is_a_failed_expectation(self):
+        gui, rename = self._renaming(lambda b: setattr(b, "name", "Pause"))
+        with self._after_the_first_poll(rename):
+            with self.assertRaisesRegex(AssertionError, "but it is unchecked"):
+                gui.expect_checked(name="Play", checked=True, timeout=0.1)
+
+    def test_a_destroyed_control_is_not_taken_for_a_renamed_one(self):
+        # What a destroyed widget's wrapper answers: no name (Qt), or a name
+        # with nothing on screen, or an error (GTK).
+        class Raising(FakeElement):
+            gone = False
+
+            @property
+            def name(self):
+                if self.gone:
+                    raise RuntimeError("atspi_error: no such object")
+                return self._name
+
+            @name.setter
+            def name(self, value):
+                self._name = value
+
+        def blank(element):
+            element.name, element.enabled = "", False
+
+        def hidden(element):
+            element.name, element.visible, element.enabled = "Other", False, False
+
+        def raises(element):
+            element.gone, element.enabled = True, False
+
+        for destroy in (blank, hidden, raises):
+            with self.subTest(destroy=destroy.__name__):
+                gui = session()
+                element = Raising(Role.PUSH_BUTTON, "Play")
+                gui.backend.elements.append(element)
+
+                def leave(element=element, gui=gui, destroy=destroy):
+                    destroy(element)
+                    gui.backend.elements.remove(element)
+
+                with self._after_the_first_poll(leave):
+                    with self.assertRaises(ElementNotFound):
+                        gui.expect_disabled(name="Play", timeout=0.1)
+
+    def test_a_hung_or_vanished_application_says_so(self):
+        for error in (BackendCallTimeout("name", 5.0), ElementGone("gone")):
+            with self.subTest(error=type(error).__name__):
+                gui = session()
+                element = mock.Mock()
+                type(element).name = mock.PropertyMock(side_effect=error)
+                with self.assertRaises(type(error)):
+                    gui._was_renamed(element, "Play")
+
+    def test_a_state_already_right_costs_one_search(self):
+        gui, _ = self._rebuilding(None)
+        with mock.patch.object(
+            gui.backend, "find_elements", wraps=gui.backend.find_elements
+        ) as search:
+            gui.expect_checked(name="Autosave", checked=True, timeout=1)
+        self.assertEqual(search.call_count, 1)
+
 
 class TestExpectChecked(unittest.TestCase):
     def test_passes_when_already_in_the_wanted_state(self):
@@ -1292,35 +1447,29 @@ class TestExpectValue(unittest.TestCase):
         gui = session()
         element = FakeElement(Role.PROGRESS_BAR, "Copying")
         element.value = 100.0
-        with mock.patch.object(
-            pyguitest.Session, "expect_element", return_value=element
-        ):
-            gui.expect_value(name="Copying", equals=100.0, timeout=0.2)
+        gui.backend.elements.append(element)
+        gui.expect_value(name="Copying", equals=100.0, timeout=0.2)
 
     def test_raises_a_readable_error_on_mismatch(self):
         gui = session()
         element = FakeElement(Role.PROGRESS_BAR, "Copying")
         element.value = 40.0
-        with mock.patch.object(
-            pyguitest.Session, "expect_element", return_value=element
+        gui.backend.elements.append(element)
+        with self.assertRaisesRegex(
+            AssertionError,
+            "expected 'Copying' to have value 100.0, but it reads 40.0",
         ):
-            with self.assertRaisesRegex(
-                AssertionError,
-                "expected 'Copying' to have value 100.0, but it reads 40.0",
-            ):
-                gui.expect_value(name="Copying", equals=100.0, timeout=0.05)
+            gui.expect_value(name="Copying", equals=100.0, timeout=0.05)
 
     def test_a_valueless_control_fails_rather_than_matching(self):
         # None publishes no value and matches no `equals`, so it fails rather
         # than passing by accident.
         gui = session()
-        element = FakeElement(Role.PUSH_BUTTON, "OK")
+        element = FakeElement(Role.PUSH_BUTTON, "Plain")
         element.value = None
-        with mock.patch.object(
-            pyguitest.Session, "expect_element", return_value=element
-        ):
-            with self.assertRaises(AssertionError):
-                gui.expect_value(name="OK", equals=0.0, timeout=0.05)
+        gui.backend.elements.append(element)
+        with self.assertRaises(AssertionError):
+            gui.expect_value(name="Plain", equals=0.0, timeout=0.05)
 
 
 class TestTheTwoPhaseExpectations(unittest.TestCase):
@@ -1415,38 +1564,24 @@ class TestTheTwoPhaseExpectations(unittest.TestCase):
         tells the two apart.
         """
         gui = session()
-        stateless = FakeElement(Role.CHECK_BOX, "Remember me")
-        stateless.checked = None
-        with mock.patch.object(
-            pyguitest.Session, "expect_element", return_value=stateless
-        ):
+        gui.element(name="Remember me").checked = None
+        for wanted, word in ((True, "checked"), (False, "unchecked")):
             with self.assertRaisesRegex(
                 AssertionError,
-                "expected 'Remember me' to be checked, "
+                f"expected 'Remember me' to be {word}, "
                 "but it is in an unknown checked state",
             ):
-                gui.expect_checked(name="Remember me", checked=True, timeout=0.05)
-            with self.assertRaisesRegex(
-                AssertionError,
-                "expected 'Remember me' to be unchecked, "
-                "but it is in an unknown checked state",
-            ):
-                gui.expect_checked(name="Remember me", checked=False, timeout=0.05)
+                gui.expect_checked(name="Remember me", checked=wanted, timeout=0.05)
 
     def test_a_role_only_expectation_names_the_role_not_none(self):
         # A role-only lookup gives no name to interpolate; the failure
         # message used to read "expected None to be checked".
         gui = session()
-        unchecked = FakeElement(Role.CHECK_BOX, "Remember me")
-        unchecked.checked = False
-        with mock.patch.object(
-            pyguitest.Session, "expect_element", return_value=unchecked
+        with self.assertRaisesRegex(
+            AssertionError,
+            "expected the 'check box' element to be checked",
         ):
-            with self.assertRaisesRegex(
-                AssertionError,
-                "expected the 'check box' element to be checked",
-            ):
-                gui.expect_checked(role=Role.CHECK_BOX, checked=True, timeout=0.05)
+            gui.expect_checked(role=Role.CHECK_BOX, checked=True, timeout=0.05)
 
 
 class TestWaitUntilGone(unittest.TestCase):
@@ -2295,6 +2430,195 @@ class TestElementAt(unittest.TestCase):
         gui = pyguitest.Session(backend, pyguitest.detect())
         with self.assertRaises(TypeError):
             gui.element_at(10, 20, pid=4242)
+
+
+class TestPointerReaches(unittest.TestCase):
+    """`pointer_reaches`: would a click at the element's centre hit it.
+
+    The hit in each of these is what a real desktop answered: a cell for a
+    table, the status bar for a control scrolled below it, a taskbar button
+    carrying another name, or nothing past the edge of the screen.
+    """
+
+    class _Backend(FakeBackend):
+        name = "fake-hit-test"
+
+        def __init__(self, hit, rects):
+            super().__init__()
+            self._hit = hit
+            self._rects = rects
+            self.asked = []
+
+        def extents(self, element):
+            return self._rects.get(id(element))
+
+        def element_at(self, x, y):
+            self.asked.append((x, y))
+            return self._hit
+
+    def _reaches(self, element, hit, rects):
+        self.backend = self._Backend(hit, {id(el): rect for el, rect in rects})
+        return pyguitest.Session(self.backend, pyguitest.detect()).pointer_reaches(
+            element
+        )
+
+    def test_an_element_that_is_itself_the_hit_is_reached(self):
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        self.assertIs(self._reaches(button, button, [(button, (10, 20, 30, 40))]), True)
+        self.assertEqual(self.backend.asked, [(25, 40)], "the centre is what is asked")
+
+    def test_a_hit_inside_the_element_reaches_it(self):
+        table = FakeElement(Role.TABLE, "Data Grid", pid=7)
+        row = FakeElement(Role.TABLE_ROW, "", parent=table, pid=7)
+        cell = FakeElement(Role.TABLE_CELL, "3", parent=row, pid=7)
+        self.assertIs(self._reaches(table, cell, [(table, (0, 0, 90, 90))]), True)
+
+    def test_a_second_object_for_the_same_widget_counts(self):
+        """One application registered twice on the bus has two per widget."""
+        rect = (0, 0, 90, 90)
+        entry = FakeElement(Role.ENTRY, "Notes", pid=7)
+        twin = FakeElement(Role.ENTRY, "Notes", pid=7)
+        self.assertIs(self._reaches(entry, twin, [(entry, rect), (twin, rect)]), True)
+
+    def test_whatever_else_is_drawn_there_does_not_count(self):
+        rect = (0, 0, 90, 90)
+        wanted = FakeElement(Role.PUSH_BUTTON, "Reset", pid=7)
+        for label, hit in (
+            ("the status bar", FakeElement(Role.LABEL, "Ready", pid=7)),
+            ("the same name in another role", FakeElement(Role.LABEL, "Reset", pid=7)),
+            ("another process", FakeElement(Role.PUSH_BUTTON, "Reset", pid=8)),
+            ("nothing at all", None),
+        ):
+            with self.subTest(label):
+                pairs = [(wanted, rect)] + ([(hit, rect)] if hit else [])
+                self.assertIs(self._reaches(wanted, hit, pairs), False)
+
+    def test_a_namesake_somewhere_else_does_not_count(self):
+        wanted = FakeElement(Role.PUSH_BUTTON, "Browse", pid=7)
+        other = FakeElement(Role.PUSH_BUTTON, "Browse", pid=7)
+        rects = [(wanted, (0, 0, 90, 90)), (other, (40, 40, 90, 90))]
+        self.assertIs(self._reaches(wanted, other, rects), False)
+
+    def test_an_element_with_no_rectangle_is_not_reached(self):
+        ghost = FakeElement(Role.PUSH_BUTTON, "Ghost")
+        self.assertIs(self._reaches(ghost, ghost, []), False)
+        self.assertEqual(self.backend.asked, [], "there is no point to ask about")
+
+    def test_a_tree_with_a_cycle_ends(self):
+        rect = (0, 0, 90, 90)
+        wanted = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        loop = FakeElement(Role.PANEL, "", pid=7)
+        loop.parent = loop
+        self.assertIs(self._reaches(wanted, loop, [(wanted, rect)]), False)
+
+    def test_a_twin_the_backend_can_tell_apart_is_not_reached(self):
+        # Two same-process windows can hold two Save buttons identical in
+        # every published field, the covered one keeping its rectangle --
+        # UIA retains it. Where the backend reads a native identity
+        # (`same_element` answering False), the field comparison is
+        # skipped: matching fields are not proof, and the click would land
+        # on the foreground twin, a different control.
+        class _TellsApart(self._Backend):
+            def same_element(self, a, b):
+                return a is b
+
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        twin = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        rect = (10, 20, 30, 40)
+        self.backend = _TellsApart(twin, {id(button): rect, id(twin): rect})
+        button._backend = self.backend
+        twin._backend = self.backend
+        gui = pyguitest.Session(self.backend, pyguitest.detect())
+        self.assertIs(gui.pointer_reaches(button), False)
+        # Identity also affirms, without a single field read.
+        self.assertIs(gui.pointer_reaches(twin), True)
+
+    def test_an_identity_the_backend_cannot_read_keeps_the_field_match(self):
+        # AT-SPI's duplicate registration: an application registered twice
+        # has two objects for one widget, equal by nothing the backend can
+        # read -- `same_element` answers None there, and the field
+        # comparison, which exists exactly for that pair, still decides.
+        class _CannotSay(self._Backend):
+            def same_element(self, a, b):
+                return None
+
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        double = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        rect = (10, 20, 30, 40)
+        self.backend = _CannotSay(double, {id(button): rect, id(double): rect})
+        button._backend = self.backend
+        gui = pyguitest.Session(self.backend, pyguitest.detect())
+        self.assertIs(gui.pointer_reaches(button), True)
+
+
+class TestPointerReachesOnWayland(unittest.TestCase):
+    """A session that answers a coordinate only for a process it is given."""
+
+    class _Backend(FakeBackend):
+        name = "fake-scoped-hit-test"
+
+        def __init__(self, hit, window, *, window_at=True):
+            super().__init__()
+            self._hit = hit
+            self._window = window
+            self._window_at = window_at
+            self.asked = []
+
+        @property
+        def capabilities(self):
+            extra = {Capability.WINDOW_AT_POINT} if self._window_at else set()
+            return CapabilitySet(
+                (set(super().capabilities) - {Capability.WINDOW_AT_POINT}) | extra
+            )
+
+        def extents(self, element):
+            return (0, 0, 90, 90)
+
+        def window_at(self, x, y, screen=0):
+            return self._window
+
+        def element_at(self, x, y, *, pid=None):
+            self.asked.append(pid)
+            if pid is None:
+                raise CapabilityUnsupported(Capability.ELEMENT_GEOMETRY, self.name)
+            return self._hit if self._hit.pid == pid else None
+
+    def _session(self, *args, **kwargs):
+        self.backend = self._Backend(*args, **kwargs)
+        return pyguitest.Session(self.backend, pyguitest.detect())
+
+    def test_the_window_on_top_says_whose_elements_to_ask_about(self):
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        gui = self._session(button, Window("w", None, pid=7))
+        self.assertIs(gui.pointer_reaches(button), True)
+        self.assertEqual(self.backend.asked, [None, 7])
+
+    def test_another_applications_window_on_top_is_not_reached(self):
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        gui = self._session(button, Window("w", None, pid=8))
+        self.assertIs(gui.pointer_reaches(button), False)
+
+    def test_bare_desktop_is_not_reached(self):
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        self.assertIs(self._session(button, None).pointer_reaches(button), False)
+
+    def test_a_window_with_no_process_is_asked_about_the_elements_own(self):
+        """COSMIC's, which lists a title and an app id and no pid."""
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        gui = self._session(button, Window("w", None))
+        self.assertIs(gui.pointer_reaches(button), True)
+        self.assertEqual(self.backend.asked, [None, 7])
+
+    def test_a_desktop_that_cannot_place_it_says_so(self):
+        """Neither True nor False is known, so neither is claimed."""
+        button = FakeElement(Role.PUSH_BUTTON, "Save", pid=7)
+        unowned = FakeElement(Role.PUSH_BUTTON, "Save")
+        for element, gui in (
+            (button, self._session(button, Window("w", None, pid=7), window_at=False)),
+            (unowned, self._session(unowned, Window("w", None))),
+        ):
+            with self.assertRaises(CapabilityUnsupported):
+                gui.pointer_reaches(element)
 
 
 class TestDragElement(unittest.TestCase):
@@ -4211,6 +4535,38 @@ class TestAssertFocused(unittest.TestCase):
         self.gui.assert_focused(predicate=lambda e: e.role == Role.ENTRY)
         with self.assertRaises(FocusMismatch):
             self.gui.assert_focused(predicate=lambda e: e.role == Role.COMBO_BOX)
+
+    def test_positional_filters_are_role_first_like_the_locator_family(self):
+        self.gui.backend.elements[2].focused = True  # "Name", an ENTRY
+        self.gui.assert_focused(Role.ENTRY, "Name")
+        self.gui.expect_focused(Role.ENTRY, "Name", timeout=0)
+
+    def test_a_call_in_the_old_name_first_order_says_what_changed(self):
+        # The hint names the order and the string that is not a role. It says
+        # "not one of Role's constants" rather than "not a role name this
+        # package knows", because a backend may report a role Role does not
+        # list -- `calendar` on Windows, `application` on macOS, the whole of
+        # at-spi2's set on Linux -- and the older wording told a reader whose
+        # role was right to move it into name=, where it matches nothing.
+        self.gui.backend.elements[2].focused = True  # "Name", an ENTRY
+        for args in (("Name",), ("Name", Role.ENTRY)):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(
+                    FocusMismatch,
+                    r"\(role, name\).*'Name' is not one of Role's constants",
+                ):
+                    self.gui.assert_focused(*args)
+
+    def test_a_regex_in_the_role_position_is_refused_outright(self):
+        for method in (self.gui.assert_focused, self.gui.expect_focused):
+            with self.subTest(method=method.__name__):
+                with self.assertRaisesRegex(TypeError, "role= takes a role name"):
+                    method(re.compile("Name"))
+
+    def test_a_real_role_that_does_not_match_gets_no_ordering_advice(self):
+        with self.assertRaises(FocusMismatch) as caught:
+            self.gui.assert_focused(Role.ENTRY, "Name")
+        self.assertNotIn("not a role name", str(caught.exception))
 
     def test_an_empty_name_filter_is_reported_not_dropped(self):
         # The truthiness defect _locator_text was fixed for in 0.30.0, in

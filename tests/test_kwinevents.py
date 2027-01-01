@@ -44,10 +44,12 @@ class Recorder:
 
     def __init__(self, outputs=None):
         self.calls = []
+        self.timeouts = []
         self.outputs = dict(outputs or {})
 
-    def __call__(self, argv):
+    def __call__(self, argv, timeout=None):
         self.calls.append(argv)
+        self.timeouts.append(timeout)
         answer = self.outputs.get(tuple(argv), "")
         if isinstance(answer, list):
             return answer.pop(0) if len(answer) > 1 else answer[0]
@@ -996,12 +998,30 @@ class TestKWinEventsBackend(unittest.TestCase):
         # returns immediately without needing any queued/incoming event.
         self.assertEqual(gui._events, [])
 
+    def test_a_one_argument_injected_runner_still_serves_the_scan(self):
+        # The injected-runner seam predates the native runner's `timeout=`:
+        # a runner taking only argv raised "unexpected keyword argument
+        # 'timeout'" out of `_existing_windows`, failing `wait_for_window`
+        # before it could return a match already on screen. Adapted at
+        # construction instead -- see `_accepting_timeout`.
+        answers = {
+            ("kdotool", "search", "."): "{uuid-1}\n",
+            ("kdotool", "getwindowname", "{uuid-1}"): "gedit",
+        }
+
+        def runner(argv):
+            return answers[tuple(argv)]
+
+        gui = self._backend(runner=runner)
+        window = gui.wait_for_window("gedit", timeout=1)
+        self.assertIsNotNone(window)
+        self.assertEqual(window.title, "gedit")
+
     def test_wait_for_window_takes_the_last_of_several_same_titled_windows(self):
         # Session.find_window is find_windows(...)[-1] over the window list,
-        # and on KDE that list comes from KdotoolBackend reading the same
-        # `kdotool search .` in the same order. Taking the first match here
-        # made the two calls name different windows for one title -- the
-        # collision find_window itself was fixed for.
+        # and on KDE that list comes from KdotoolBackend, which reads the same
+        # `kdotool search .` and puts the active window last. Any other order
+        # here made the two calls name different windows for one title.
         runner = Recorder(
             outputs={
                 ("kdotool", "search", "."): "{uuid-1}\n{uuid-2}\n{uuid-3}\n",
@@ -1014,6 +1034,9 @@ class TestKWinEventsBackend(unittest.TestCase):
         window = gui.wait_for_window("Untitled Document", timeout=1)
         self.assertIsNotNone(window)
         self.assertEqual(window.handle, "{uuid-3}")
+        runner.outputs["kdotool", "getactivewindow"] = "{uuid-1}"
+        window = gui.wait_for_window("Untitled Document", timeout=1)
+        self.assertEqual(window.handle, "{uuid-1}")
 
     def test_wait_for_window_falls_through_to_a_new_event(self):
         # The scan misses it and the live check then confirms it: a match
@@ -1107,6 +1130,22 @@ class TestKWinEventsBackend(unittest.TestCase):
             len(runner.calls), spawned, "a spent budget still spawned a process"
         )
 
+    def test_the_recheck_gets_only_what_is_left_of_the_budget(self):
+        # A kdotool that loses its answer is asked again until its timeout,
+        # so a fixed five seconds held a wait that had 50 ms left.
+        from pyguitest.backends import kwinevents
+        from pyguitest.backends.base import Window
+
+        runner = Recorder(outputs={("kdotool", "search", "."): "{uuid-7}"})
+        gui = self._backend(runner=runner)
+        window = Window(handle="{uuid-7}", backend=gui, title="gedit")
+        for left, most in ((0.5, 0.5), (60, kwinevents._SUBPROCESS_TIMEOUT)):
+            with self.subTest(left=left):
+                runner.timeouts.clear()
+                gui._still_open(window, deadline=time.monotonic() + left)
+                self.assertGreater(runner.timeouts[-1], 0)
+                self.assertLessEqual(runner.timeouts[-1], most)
+
     def test_a_scan_that_did_not_run_takes_the_event_at_its_word(self):
         """From PR #91's third round: a timed-out kdotool discarded a match.
 
@@ -1145,7 +1184,7 @@ class TestKWinEventsBackend(unittest.TestCase):
         fake decides what a timeout looks like. So this one patches
         `subprocess.run` and asks `_run_kdotool` directly.
         """
-        from pyguitest.backends import kwinevents
+        from pyguitest.backends import windows
 
         gui = self._backend()
         cases = {
@@ -1154,9 +1193,7 @@ class TestKWinEventsBackend(unittest.TestCase):
         }
         for label, failure in cases.items():
             with self.subTest(label):
-                with mock.patch.object(
-                    kwinevents.subprocess, "run", side_effect=failure
-                ):
+                with mock.patch.object(windows.subprocess, "run", side_effect=failure):
                     self.assertIsNone(
                         gui._run_kdotool(["kdotool", "search", "."]),
                         f"{label} answered like a command that ran",
@@ -1167,7 +1204,7 @@ class TestKWinEventsBackend(unittest.TestCase):
             with self.subTest(stdout=stdout):
                 completed = subprocess.CompletedProcess(["kdotool"], 0, stdout, "")
                 with mock.patch.object(
-                    kwinevents.subprocess, "run", return_value=completed
+                    windows.subprocess, "run", return_value=completed
                 ):
                     self.assertEqual(gui._run_kdotool(["kdotool"]), expected)
 
@@ -1184,13 +1221,13 @@ class TestKWinEventsBackend(unittest.TestCase):
         above closed, in the shape that happens far more often than a
         five-second hang.
         """
-        from pyguitest.backends import kwinevents
+        from pyguitest.backends import windows
 
         gui = self._backend()
         failed = subprocess.CompletedProcess(
             ["kdotool", "search", "."], 1, "", "kdotool: no script registered\n"
         )
-        with mock.patch.object(kwinevents.subprocess, "run", return_value=failed):
+        with mock.patch.object(windows.subprocess, "run", return_value=failed):
             self.assertIsNone(
                 gui._run_kdotool(["kdotool", "search", "."]),
                 "a nonzero exit answered like a command that ran",
@@ -1200,20 +1237,20 @@ class TestKWinEventsBackend(unittest.TestCase):
         # a command that failed is not describing the desktop: a partial
         # listing read as a whole one is the same wrong answer, less often.
         partial = subprocess.CompletedProcess(["kdotool"], 1, "{uuid-9}\n", "")
-        with mock.patch.object(kwinevents.subprocess, "run", return_value=partial):
+        with mock.patch.object(windows.subprocess, "run", return_value=partial):
             self.assertIsNone(gui._run_kdotool(["kdotool"]))
 
     def test_a_nonzero_scan_keeps_the_event_match(self):
         # The reason the status matters, end to end: the window the event
         # reported is returned rather than waited out, which is what
         # `_still_open` promises for any scan it could not verify.
-        from pyguitest.backends import kwinevents
+        from pyguitest.backends import windows
         from pyguitest.backends.base import Window
 
         gui = self._backend()
         failed = subprocess.CompletedProcess(["kdotool"], 1, "", "boom\n")
         window = Window(handle="{uuid-9}", backend=gui, title="gedit")
-        with mock.patch.object(kwinevents.subprocess, "run", return_value=failed):
+        with mock.patch.object(windows.subprocess, "run", return_value=failed):
             self.assertTrue(
                 gui._still_open(window, deadline=time.monotonic() + 30),
                 "a window the event reported was discarded on a failed scan",

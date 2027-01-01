@@ -54,7 +54,14 @@ from ..errors import (
 )
 from ..ipc import DEFAULT_TIMEOUT
 from ..png import write_rgb
-from .base import Screen, Window, check_region, fit_region, layout_region
+from .base import (
+    Screen,
+    Window,
+    check_region,
+    fit_region,
+    focused_last,
+    layout_region,
+)
 from .windows import WindowEvent, _WindowBackend
 
 __all__ = [
@@ -1535,8 +1542,7 @@ class CosmicBackend(_WindowBackend):
             for handle, toplevel in self._conn._toplevels.items()
             if not toplevel.closed
         ]
-        live.sort(key=lambda pair: _STATE_ACTIVATED in pair[1].states)
-        return live
+        return focused_last(live, lambda pair: _STATE_ACTIVATED in pair[1].states)
 
     def active_window(self) -> Window | None:
         """The activated window, or None."""

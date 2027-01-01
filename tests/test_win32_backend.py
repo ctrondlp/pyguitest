@@ -563,7 +563,8 @@ class Win32TestCase(unittest.TestCase):
     def _get_dib_bits(self, hdc, bitmap, start, lines, buffer, header_ptr, usage):
         if hdc in self.deleted or bitmap in self.deleted:
             return 0
-        ctypes.memmove(buffer, self.pixels, len(self.pixels))
+        size = min(len(self.pixels), ctypes.sizeof(buffer))
+        ctypes.memmove(buffer, self.pixels, size)
         return lines
 
     def decode_png(self, path):
@@ -1173,6 +1174,17 @@ class TestWindowOperations(Win32TestCase):
         other = Win32Backend()
         with self.assertRaises(WindowNotFound):
             self.gui.geometry(Window(window.handle, other, title=window.title))
+
+    def test_a_minimized_window_is_not_viewable(self):
+        # A minimized window keeps WS_VISIBLE while it is nowhere on
+        # screen, so IsWindowVisible alone answered True here while every
+        # other backend answers False for a minimized window -- a
+        # cross-platform "did it leave the screen" check inverted on
+        # Windows only. IsIconic is the other half of the read.
+        window = self.only_window()
+        self.assertTrue(self.gui.is_window_viewable(window))
+        self.windows[1]["iconic"] = True
+        self.assertFalse(self.gui.is_window_viewable(window))
 
 
 class TestClassifyWindowEvent(Win32TestCase):
@@ -1808,6 +1820,118 @@ class TestInput(Win32TestCase):
                 self.gui.press_key(name)
                 self.assertEqual(self.sent_one().ki.wVk, VK[expected])
 
+    def test_altgr_presses_ctrl_and_right_alt_in_one_batch(self):
+        for name in ("VK_ALTGR", "ISO_Level3_Shift"):
+            with self.subTest(name=name):
+                self.sent_calls.clear()
+                self.gui.press_key(name)
+                (events,) = self.sent_call_events()
+                self.assertEqual(
+                    [event.ki.wVk for event in events],
+                    [VK["VK_LCONTROL"], VK["VK_RMENU"]],
+                )
+                self.assertFalse(
+                    any(e.ki.dwFlags & _winapi.KEYEVENTF_KEYUP for e in events)
+                )
+
+    def test_altgr_releases_in_reverse_order(self):
+        for name in ("VK_ALTGR", "ISO_Level3_Shift"):
+            with self.subTest(name=name):
+                self.sent_calls.clear()
+                self.gui.release_key(name)
+                (events,) = self.sent_call_events()
+                self.assertEqual(
+                    [event.ki.wVk for event in events],
+                    [VK["VK_RMENU"], VK["VK_LCONTROL"]],
+                )
+                self.assertTrue(
+                    all(e.ki.dwFlags & _winapi.KEYEVENTF_KEYUP for e in events)
+                )
+
+    def _key_changes(self):
+        """Every key event sent so far, as `+name` or `-name`."""
+        names = {VK[n]: n for n in ("VK_LCONTROL", "VK_RMENU", "VK_LSHIFT")}
+        return [
+            ("-" if event.ki.dwFlags & _winapi.KEYEVENTF_KEYUP else "+")
+            + names.get(event.ki.wVk, "?")
+            for call in self.sent_call_events()
+            for event in call
+        ]
+
+    def test_altgr_inside_a_held_ctrl_leaves_the_ctrl_down(self):
+        # `^(&(q)c)`: the inner group ends AltGr, and the c is still Ctrl+C.
+        self.gui.press_key("VK_LCONTROL")
+        self.gui.press_key("VK_ALTGR")
+        self.sent_calls.clear()
+        self.gui.release_key("VK_ALTGR")
+        self.assertEqual(self._key_changes(), ["-VK_RMENU"])
+        self.sent_calls.clear()
+        self.gui.release_key("VK_LCONTROL")
+        self.assertEqual(self._key_changes(), ["-VK_LCONTROL"])
+
+    def test_a_partial_altgr_press_releases_what_it_pressed(self):
+        # SendInput can queue only the Ctrl-down of AltGr's two-event batch
+        # and report the short count. The hold is recorded only after a
+        # full send, so nothing upstream would ever let that Ctrl go -- it
+        # stayed down and modified the user's own typing until something
+        # else pressed it. A failed compound press now lets go of its own
+        # keys, in reverse order (a key-up for a key that never went down
+        # is a no-op to the OS), and re-raises the original refusal.
+        self.send_count = 1
+        with self.assertRaises(PermissionRequired):
+            self.gui.press_key("ISO_Level3_Shift")
+        self.send_count = None
+        self.assertEqual(
+            self._key_changes(),
+            ["+VK_LCONTROL", "+VK_RMENU", "-VK_RMENU", "-VK_LCONTROL"],
+        )
+
+    def test_a_partial_altgr_press_spares_a_ctrl_another_hold_owns(self):
+        # The cleanup preserves existing holds the way release_key's
+        # sharing rule does: the outer Ctrl is a recorded hold of its own,
+        # so only the right Alt is taken back.
+        self.gui.press_key("VK_LCONTROL")
+        self.sent_calls.clear()
+        self.send_count = 1
+        with self.assertRaises(PermissionRequired):
+            self.gui.press_key("VK_ALTGR")
+        self.send_count = None
+        self.assertEqual(
+            self._key_changes(), ["+VK_LCONTROL", "+VK_RMENU", "-VK_RMENU"]
+        )
+        self.sent_calls.clear()
+        self.gui.release_key("VK_LCONTROL")
+        self.assertEqual(self._key_changes(), ["-VK_LCONTROL"])
+
+    def test_ctrl_inside_a_held_altgr_leaves_the_altgr_down(self):
+        self.gui.press_key("ISO_Level3_Shift")
+        self.gui.press_key("VK_LCONTROL")
+        self.sent_calls.clear()
+        self.gui.release_key("VK_LCONTROL")
+        self.assertEqual(self._key_changes(), [])
+        # Either spelling names the same hold.
+        self.gui.release_key("VK_ALTGR")
+        self.assertEqual(self._key_changes(), ["-VK_RMENU", "-VK_LCONTROL"])
+
+    def test_a_key_held_twice_stays_down_until_its_second_release(self):
+        # press_key("Control_L") around send_keys("^(c)") holds the same key
+        # twice at once -- the composition press_key's own docstring
+        # recommends -- and the inner release must not take the outer hold
+        # with it: that made the caller's next ctrl-click a plain one, and
+        # their own release_key a stray second Ctrl-up. The earlier premise
+        # here, that one release ends a twice-pressed key, was the bug.
+        self.gui.press_key("VK_LCONTROL")
+        self.gui.press_key("VK_LCONTROL")
+        self.sent_calls.clear()
+        self.gui.release_key("VK_LCONTROL")
+        self.assertEqual(self._key_changes(), [])
+        self.gui.release_key("VK_LCONTROL")
+        self.assertEqual(self._key_changes(), ["-VK_LCONTROL"])
+
+    def test_the_right_alt_key_alone_stays_one_key(self):
+        self.gui.press_key("Alt_R")
+        self.assertEqual(self.sent_one().ki.wVk, VK["VK_RMENU"])
+
     def test_a_release_says_so_in_the_flags(self):
         self.gui.release_key("Return")
         event = self.sent_one()
@@ -1949,6 +2073,15 @@ class TestStateQueries(Win32TestCase):
         # asked about it would say False while Shift is plainly down.
         self.keys_down = {VK["VK_LSHIFT"]}
         self.assertFalse(self.gui.is_key_pressed("Shift_L"))
+
+    def test_altgr_is_held_while_both_of_its_keys_are(self):
+        # send_keys's own name for it has to be one this can be asked about.
+        for name in (self.gui.MODIFIER_KEYS["&"], "ISO_Level3_Shift"):
+            with self.subTest(name=name):
+                self.keys_down = {_winapi.VK_CONTROL, _winapi.VK_MENU}
+                self.assertTrue(self.gui.is_key_pressed(name))
+                self.keys_down = {_winapi.VK_MENU}
+                self.assertFalse(self.gui.is_key_pressed(name))
 
     def test_a_key_pressed_by_name_is_the_key_that_is_read_back(self):
         self.keys_down = {VK["VK_RETURN"]}

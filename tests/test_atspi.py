@@ -306,6 +306,26 @@ class _WindowCoordsComponent(FakeComponent):
         return self.node.children[0] if self.node.children else None
 
 
+class _DeepHitNode(FakeNode):
+    """A window whose toolkit names the deepest control, gaps included.
+
+    Qt answers `getAccessibleAtPoint` with the deepest node rather than the
+    next one down, and gives the pixel between two cells of a grid to the cell
+    before it, whose own rectangle stops short of that pixel. `answers` is what
+    the window names for every point.
+    """
+
+    answers = None
+
+    def queryComponent(self):
+        return _DeepHitComponent(self)
+
+
+class _DeepHitComponent(FakeComponent):
+    def getAccessibleAtPoint(self, x, y, coord_type):
+        return self.node.answers
+
+
 class _ReapedStates(FakeNode):
     """A node gone from the bus: reading its state set raises."""
 
@@ -1335,6 +1355,13 @@ class TestWindows(AtspiTestCase):
             ["Document - Editor", "Unsaved changes", "Save"],
         )
 
+    def test_a_toplevel_published_as_filler_is_a_window(self):
+        # GTK 4.22.1 (Fedora 44) gives Gtk.Window the role of a layout box, so
+        # windows() left every GTK 4 application there out of the list.
+        self.frame.roleName = "filler"
+        gui = self.backend()
+        self.assertEqual([w.title for w in gui.windows()], ["Document - Editor"])
+
     def test_a_window_carries_its_process_id(self):
         # Confirmed live (Debian 13, GNOME Wayland, no gnomeshell extension
         # installed): windows() built every Window with pid=None, the
@@ -1684,6 +1711,52 @@ class TestADeadApplicationRaisesTyped(AtspiTestCase):
     def test_element_gone_is_a_pyguitest_error(self):
         # A harness already catching PyGUITestError keeps catching this.
         self.assertTrue(issubclass(ElementGone, PyGUITestError))
+
+    def test_a_hung_application_types_the_read_without_the_abort_signal(self):
+        # Not BackendCallTimeout: the walks abort on that one, and libatspi
+        # gives up soon enough that a busy application can cause this.
+        for text in (
+            "atspi_error: timeout from dbind (1)",
+            "atspi_error: The process appears to be hung. (1)",
+        ):
+            with self.subTest(text=text):
+                node = FakeNode(name="Go", role="push button")
+                with (
+                    mock.patch.object(
+                        self.atspi, "_run_bounded", side_effect=Exception(text)
+                    ),
+                    self.assertRaises(PyGUITestError) as ctx,
+                ):
+                    self.atspi.Element(node).role
+                self.assertNotIsInstance(
+                    ctx.exception, (ElementGone, pyguitest.BackendCallTimeout)
+                )
+                self.assertIn(text, str(ctx.exception))
+
+    def test_a_hung_application_types_the_other_element_calls(self):
+        for method, call in (
+            ("set_text_contents", lambda element: element.set_text("x")),
+            ("select", lambda element: element.select()),
+        ):
+            with self.subTest(method=method):
+                node = FakeNode(name="Go", role="text")
+                setattr(
+                    node,
+                    method,
+                    mock.Mock(side_effect=Exception("timeout from dbind (1)")),
+                )
+                with self.assertRaises(PyGUITestError) as ctx:
+                    call(self.atspi.Element(node))
+                self.assertIn("did not answer", str(ctx.exception))
+
+    def test_a_hung_application_types_the_action_route(self):
+        node = FakeNode(name="Go", role="push button", actions={"Press": {}})
+        node.doActionNamed = mock.Mock(
+            side_effect=Exception("atspi_error: timeout from dbind (1)")
+        )
+        with self.assertRaises(PyGUITestError) as ctx:
+            self.atspi.Element(node).click()
+        self.assertIn("DoAction", str(ctx.exception))
 
     def test_an_unrelated_read_failure_still_passes_through_raw(self):
         # Only the dead-peer shapes are translated; anything else out of a
@@ -2449,6 +2522,37 @@ class TestWaylandElementGeometry(AtspiTestCase):
             [e.name for e in frame.find(role=Role.PUSH_BUTTON)], ["OK", "Cancel"]
         )
 
+    def test_a_button_that_opens_a_menu_is_found_as_a_button(self):
+        # Fedora's Qt gives KWrite's "Open…" the role `push button menu`, and
+        # gui.button("Open…") raised ElementNotFound with it on screen.
+        self.button.roleName = "push button menu"
+        gui = self.backend()
+        found = gui.find_element(role=Role.PUSH_BUTTON, name="OK")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.role, Role.PUSH_BUTTON)
+        # A script written against the raw role keeps working.
+        raw = gui.find_elements(role="push button menu", name="OK")
+        self.assertEqual([e.name for e in raw], ["OK"])
+
+    def test_a_toplevel_published_as_filler_is_a_frame(self):
+        # GTK 4.22.1 (Fedora 44). Only an application's direct child is one:
+        # a layout box, which is what `filler` is for, stays a filler.
+        self.frame.roleName = "filler"
+        box = FakeNode("Box", "filler", [FakeNode("Inner", "label")])
+        box.parent = self.frame
+        self.frame.children.append(box)
+        gui = self.backend()
+        self.assertEqual(
+            [(e.name, e.role) for e in gui.find_elements(role=Role.FRAME)],
+            [("Document - Editor", Role.FRAME)],
+        )
+        # The whole answer, not one looked-up entry: the mislabeled toplevel
+        # reads back as `frame`, so a search FOR fillers must not return it
+        # -- it did, handing the caller an element whose role is not the one
+        # they filtered on.
+        fillers = {e.name: e.role for e in gui.find_elements(role=Role.FILLER)}
+        self.assertEqual(fillers, {"Box": Role.FILLER})
+
     def test_element_child_matches_whichever_name_atspi_gives_it(self):
         # child() is find()'s first result, and the spelling the recorder
         # emits into generated scripts -- root_element().child(role=...).
@@ -2464,7 +2568,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         # tree, whichever spelling the bus happens to use. Element.find and
         # find_elements had drifted onto two different matchers, and only one
         # of them knew about the rename.
-        for spelling in ("push button", "button"):
+        for spelling in ("push button", "button", "push button menu"):
             with self.subTest(spelling=spelling):
                 self.button.roleName = spelling
                 gui = self.backend()
@@ -2554,6 +2658,50 @@ class TestWaylandElementGeometry(AtspiTestCase):
         self.assertEqual(node.actions_performed, ["Show Menu"])
         self.assertFalse(node.clicked)
 
+    def test_click_opens_a_menu_however_qt_spells_the_action(self):
+        # `ShowMenu` up to Qt 6.11, `Show Menu` from 6.12 (measured on 6.4.2,
+        # 6.5.3, 6.8.3, 6.11.0 and 6.12.0).
+        for spelling in ("ShowMenu", "Show Menu"):
+            with self.subTest(spelling=spelling):
+                node = FakeNode(
+                    name="File",
+                    role="menu item",
+                    actions={spelling: {}},
+                    click_raises=Exception("coordinates were used"),
+                )
+                self.atspi.Element(node).click()
+                self.assertEqual(node.actions_performed, [spelling])
+
+    def test_click_points_at_a_tool_button_whose_show_menu_does_nothing(self):
+        # A QToolButton in InstantPopup mode: Qt publishes show-menu alone and
+        # ignores it, without an error (measured on 6.5.3, 6.8.3 and 6.12.0).
+        for spelling in ("ShowMenu", "Show Menu"):
+            for role in ("push button", "push button menu"):
+                with self.subTest(spelling=spelling, role=role):
+                    node = FakeNode(name="Tool", role=role, actions={spelling: {}})
+                    self.atspi.Element(node).click()
+                    self.assertEqual(node.actions_performed, [])
+                    self.assertTrue(node.clicked)
+
+    def test_a_tool_button_with_only_show_menu_refuses_the_action_route(self):
+        node = FakeNode(name="Tool", role="push button", actions={"Show Menu": {}})
+        with self.assertRaises(ElementNotActionable) as caught:
+            self.atspi.Element(node).click(via="action")
+        self.assertIn("show-menu", str(caught.exception))
+        self.assertEqual(node.actions_performed, [])
+        self.assertFalse(node.clicked)
+
+    def test_click_opens_a_push_button_menu_through_its_action(self):
+        # A QPushButton with a menu publishes both, and its show-menu works.
+        node = FakeNode(
+            name="Push",
+            role="push button",
+            actions={"Set Focus": {}, "Show Menu": {}},
+            click_raises=Exception("coordinates were used"),
+        )
+        self.atspi.Element(node).click()
+        self.assertEqual(node.actions_performed, ["Show Menu"])
+
     def test_an_activate_only_element_still_clicks_by_coordinate(self):
         # `activate` on a text entry means focus it, not click it: only the
         # three click-like verbs are acted through.
@@ -2641,7 +2789,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         return FakeNode(
             name="Open",
             role="menu item",
-            actions={"ShowMenu": {}},
+            actions={"SetFocus": {}},
             click_raises=RuntimeError(
                 "Error in ponytail initiation might be caused by several reasons"
             ),
@@ -2705,7 +2853,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         can drive a pointer at a rectangle must not depend on dogtail
         failing loudly first.
         """
-        node = FakeNode(name="Open", role="menu item", actions={"ShowMenu": {}})
+        node = FakeNode(name="Open", role="menu item", actions={"SetFocus": {}})
         session = self._pointer_session()
         element = self.atspi.Element(node, session)
         element.click(via="pointer")
@@ -2716,7 +2864,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         # A session built with the accessibility half alone, or a compositor
         # with no ELEMENT_GEOMETRY: dogtail's own click is then the only
         # coordinate route there is, and it is still taken.
-        node = FakeNode(name="Open", role="menu item", actions={"ShowMenu": {}})
+        node = FakeNode(name="Open", role="menu item", actions={"SetFocus": {}})
         session = self._pointer_session()
         session.supports.return_value = False
         self.atspi.Element(node, session).click(via="pointer")
@@ -2729,7 +2877,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         # Hyprland, measured, which publishes no ELEMENT_GEOMETRY -- has
         # dogtail as its route rather than a CapabilityUnsupported from the
         # extents read.
-        node = FakeNode(name="Open", role="menu item", actions={"ShowMenu": {}})
+        node = FakeNode(name="Open", role="menu item", actions={"SetFocus": {}})
         session = self._pointer_session()
         session.supports.side_effect = lambda capability: (
             capability != (pyguitest.Capability.ELEMENT_GEOMETRY)
@@ -2759,7 +2907,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         node = FakeNode(
             name="Gamma",
             role="menu item",
-            actions={"ShowMenu": {}},
+            actions={"SetFocus": {}},
             click_raises=ValueError(
                 "Attempting to generate a mouse event at negative coordinates: "
                 "(-2147483647,-2147483647)"
@@ -2775,7 +2923,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         node = FakeNode(
             name="Gamma",
             role="menu item",
-            actions={"ShowMenu": {}},
+            actions={"SetFocus": {}},
             click_raises=ValueError("something else entirely"),
         )
         with self.assertRaises(ValueError):
@@ -2789,7 +2937,7 @@ class TestWaylandElementGeometry(AtspiTestCase):
         node = FakeNode(
             name="Gamma",
             role="menu item",
-            actions={"ShowMenu": {}},
+            actions={"SetFocus": {}},
             click_raises=ValueError("coordinates must be integers"),
         )
         with self.assertRaises(ValueError):
@@ -3056,12 +3204,17 @@ class TestWaylandElementGeometry(AtspiTestCase):
         # Chained, so dogtail's own traceback is still reachable.
         self.assertIsInstance(caught.exception.__cause__, _DogtailSearchError)
 
-    def test_an_option_that_is_there_keeps_the_failure_that_was_raised(self):
+    def test_an_option_that_is_there_and_refused_is_not_actionable(self):
         # dogtail's combovalue setter finds the item and *then* clicks it, so
         # a failure from it is not necessarily a missing option. Reporting
         # "no option named Beta" for an option plainly listed beside it sent
         # the reader to check their own string instead of the widget that
-        # refused the click.
+        # refused the click -- so the diagnosis is kept, as the reason of
+        # this package's own error rather than as a leaked dogtail class.
+        # Live case: a non-editable Qt combo publishes its items with the
+        # popup shut, so the item is found and has no `click` action, and
+        # dogtail's `ActionNotSupported` used to come out of a public method
+        # where no `except PyGUITestError` could hold it.
         class _Refusing(FakeNode):
             @property
             def combovalue(self):
@@ -3078,8 +3231,16 @@ class TestWaylandElementGeometry(AtspiTestCase):
                 FakeNode(name="Beta", role="menu item"),
             ],
         )
-        with self.assertRaises(_DogtailSearchError):
+        with self.assertRaises(ElementNotActionable) as caught:
             self.atspi.Element(combo).choose("Beta")
+        # The option is named as offered-and-refused, not as missing, and
+        # the toolkit's own sentence survives into the message.
+        self.assertIn("Beta", str(caught.exception))
+        self.assertIn("refused its click action", str(caught.exception))
+        self.assertNotIn("no option named", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, _DogtailSearchError)
+        # Catchable as this package's own error, which is the whole point.
+        self.assertIsInstance(caught.exception, PyGUITestError)
 
     def test_the_refusal_names_what_the_control_does_offer(self):
         # The method's documented advice is "when the text does not match,
@@ -3185,6 +3346,71 @@ class TestWaylandPlacement(AtspiTestCase):
         self._menu_tree("GTK")
         source = _FakeWindowGeometrySource(4242, (100, 100))
         self.assertEqual(self.placed(source, name="Actions"), (108, 130, 66, 26))
+
+    def hit(self, x, y):
+        """`element_at` on Wayland, scoped to the one window at (100, 100)."""
+        gui = self.backend(SessionType.WAYLAND)
+        gui.set_window_geometry_source(_FakeWindowGeometrySource(4242, (100, 100)))
+        self.atspi_tree_root.children[0]._pid = 4242
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            return gui.element_at(x, y, pid=4242)
+
+    def test_an_open_gtk_menu_does_not_answer_for_its_opener(self):
+        # The item's rectangle is the popup's own, so it "covers" the opener
+        # by coincidence: a recorded click on File was named after an item.
+        item = self._menu_tree("GTK")
+        item.size = (120, 60)
+        self.assertEqual(self.hit(120, 140).name, "Actions")
+
+    def test_an_application_that_hangs_on_the_way_out_of_a_menu_times_out(self):
+        item = self._menu_tree("GTK")
+        item.size = (120, 60)
+
+        class Wedged(FakeNode):
+            wedged = False
+
+            @property
+            def roleName(self):
+                if Wedged.wedged:
+                    time.sleep(999)  # pragma: no cover - abandoned by the bound
+                return "menu"
+
+            @roleName.setter
+            def roleName(self, value):
+                pass
+
+        item.parent.__class__ = Wedged
+        gui = self.backend(SessionType.WAYLAND, call_timeout=0.05)
+        gui.set_window_geometry_source(_FakeWindowGeometrySource(4242, (100, 100)))
+        self.atspi_tree_root.children[0]._pid = 4242
+        ascent = gui._ascent
+
+        def then_hang(node):
+            answer = ascent(node)
+            Wedged.wedged = True
+            return answer
+
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            with mock.patch.object(gui, "_ascent", then_hang):
+                with self.assertRaises(pyguitest.BackendCallTimeout):
+                    gui.element_at(120, 140, pid=4242)
+
+    def test_a_gtk_context_menu_does_not_answer_for_what_it_hangs_under(self):
+        item = FakeNode("Paste", "menu item", position=(4, 4), size=(90, 40))
+        context = FakeNode("Edit Menu", "menu", [item], (0, 0), (98, 60))
+        body = FakeNode("Body", "text", [context], (8, 30), (400, 150))
+        frame = FakeNode("census", "frame", [body], (0, 0), _FIXTURE_FRAME_SIZE)
+        self.install(frame)
+        app = self.atspi_tree_root.children[0]
+        app.get_toolkit_name = lambda: "GTK"
+        for node in (item, context, body, frame):
+            node.get_application = lambda app=app: app
+        self.assertEqual(self.hit(120, 140).name, "Body")
+
+    def test_a_qt_menu_item_is_still_hit(self):
+        item = self._menu_tree("Qt")
+        item.size = (120, 60)
+        self.assertEqual(self.hit(120, 140).name, "Do Thing")
 
     def test_a_widget_beside_the_menubar_still_composes(self):
         # A plain sibling of the menu bar never crosses an overlay at all.
@@ -3630,6 +3856,40 @@ class TestAppCoordsTrustworthy(AtspiTestCase):
         # completely unaffected by this feature's existence.
         self.frame._pid = 4242
         gui = self.backend(SessionType.X11)
+        button = gui.find_element(name="OK")
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.extents(button), (10, 20, 80, 30))
+
+    def test_no_geometry_source_under_xwayland_refuses_a_native_client(self):
+        # `backend="atspi"` alone, on a desktop with both displays: a native
+        # client's (0, 0) frame condemns it without any listing, and with
+        # nothing to place it by its window-relative numbers must not go out
+        # as screen ones.
+        self.frame._pid = 4242
+        gui = self.backend(SessionType.XWAYLAND)
+        button = gui.find_element(name="OK")
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            with self.assertRaises(CapabilityUnsupported) as caught:
+                gui.extents(button)
+            self.assertIsNone(gui.element_at(15, 25))
+        self.assertIn("no backend that could say", str(caught.exception))
+        # Refused, but not latched: identical rectangles are the one
+        # signature an honest undecorated X11 window AT the origin shares
+        # with a native client, and it sheds it the moment it moves -- so
+        # the verdict is re-asked per call rather than cached, and the same
+        # window away from the origin tells its two rectangles apart and
+        # geometry starts working. A cached False held it refused for the
+        # whole session.
+        self.assertEqual(gui._app_coords_verified, {})
+        self.frame.window_position = (0, -37)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.extents(button), (10, 20, 80, 30))
+        self.assertEqual(gui._app_coords_verified, {4242: True})
+
+    def test_no_geometry_source_under_xwayland_believes_an_x11_client(self):
+        self.frame._pid = 4242
+        self.frame.window_position = (0, -37)
+        gui = self.backend(SessionType.XWAYLAND)
         button = gui.find_element(name="OK")
         with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
             self.assertEqual(gui.extents(button), (10, 20, 80, 30))
@@ -4612,6 +4872,107 @@ class TestElementGeometry(AtspiTestCase):
             # answer has to be the node that really covers it.
             self.assertEqual(gui.element_at(150, 150).name, "Holder")
 
+    def _gui_naming_a_cell(self, table_position, named=None):
+        """A window where every level names one table cell, Qt's way."""
+        cell = FakeNode("", "table cell", position=(215, 648), size=(99, 29))
+        table = _DeepHitNode("Data Grid", "table", [cell], table_position, (580, 220))
+        page = _DeepHitNode("Page", "filler", [table], (0, 60), (1024, 680))
+        window = _DeepHitNode("Torture", "frame", [page], (0, 0), (1024, 768))
+        for node in (table, page, window):
+            node.answers = named or cell
+        gui = self.gui()
+        app = FakeNode("app", "application", [window])
+        gui._tree.root = FakeNode("desktop", "desktop frame", [app])
+        return gui
+
+    def test_element_at_names_the_table_for_a_point_on_its_grid_line(self):
+        # The point is one pixel past the cell Qt names for it. Refusing the
+        # cell is right; answering the window in its place was not.
+        gui = self._gui_naming_a_cell((24, 565))
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(314, 675).name, "Data Grid")
+            # Inside the cell, the cell still answers.
+            self.assertEqual(gui.element_at(300, 660).role, "table cell")
+
+    def test_element_at_passes_over_an_ancestor_that_misses_the_point(self):
+        # The table is somewhere else, so only the page around it covers the
+        # point: an ancestor is held to the same rule the cell was.
+        gui = self._gui_naming_a_cell((24, 65))
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(314, 675).name, "Page")
+
+    def test_element_at_ignores_a_hit_from_another_part_of_the_tree(self):
+        # An answer whose ancestors never reach the window asked says nothing
+        # about that window, however well one of them covers the point.
+        stray = FakeNode("", "table cell", position=(0, 0), size=(1, 1))
+        FakeNode("Elsewhere", "table", [stray], (0, 0), (1024, 768))
+        gui = self._gui_naming_a_cell((24, 565), named=stray)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(314, 675).name, "Torture")
+
+    def test_a_hit_whose_ancestors_died_does_not_discard_the_window(self):
+        # A stale hit can outlive its application: the ancestor walk that
+        # rejects it then reads `.parent` off a node that is gone, and the
+        # ordinary error that raises escaped to `_hits_in`, which threw
+        # away the whole frame -- where the descent's own fallback still
+        # had the valid window to answer with. A timeout still propagates;
+        # only the dead-ancestor read degrades.
+        class _Orphaned(FakeNode):
+            @property
+            def parent(self):
+                raise RuntimeError("the application is gone")
+
+            @parent.setter
+            def parent(self, value):
+                pass
+
+        dying = _Orphaned("", "table cell", position=(0, 0), size=(1, 1))
+        gui = self._gui_naming_a_cell((24, 565), named=dying)
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(314, 675).name, "Torture")
+
+    def _gui_with_a_scrolling_tab_bar(self, button_states=("SHOWING",)):
+        """A tab bar with a scroll button drawn over the end of its last tab.
+
+        The bar names the tab for every point, as Qt does.
+        """
+        tab = FakeNode("Image Search", "page tab", (), (900, 60), (120, 30))
+        button = FakeNode(
+            "Scroll Right",
+            "button",
+            position=(940, 60),
+            size=(40, 30),
+            state_set=button_states,
+        )
+        bar = _DeepHitNode("", "page tab list", [tab, button], (0, 60), (1024, 30))
+        window = _DeepHitNode("Torture", "frame", [bar], (0, 0), (1024, 768))
+        bar.answers = window.answers = tab
+        gui = self.gui()
+        app = FakeNode("app", "application", [window])
+        gui._tree.root = FakeNode("desktop", "desktop frame", [app])
+        return gui
+
+    def test_element_at_names_the_scroll_button_drawn_over_a_tab(self):
+        gui = self._gui_with_a_scrolling_tab_bar()
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(960, 75).name, "Scroll Right")
+            # Beside the button, the tab still answers.
+            self.assertEqual(gui.element_at(910, 75).name, "Image Search")
+
+    def test_element_at_ignores_a_scroll_button_that_is_not_showing(self):
+        # A bar whose tabs all fit publishes both buttons, unshown.
+        gui = self._gui_with_a_scrolling_tab_bar(button_states=())
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(960, 75).name, "Image Search")
+
+    def test_element_at_keeps_the_tab_when_its_bar_will_not_answer(self):
+        gui = self._gui_with_a_scrolling_tab_bar()
+        button = gui._tree.root.children[0].children[0].children[0].children[1]
+        button.state_set = None
+        button.roleName = None
+        with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
+            self.assertEqual(gui.element_at(960, 75).name, "Image Search")
+
     def test_element_at_is_none_where_nothing_covers_the_point(self):
         gui = self.gui()
         with mock.patch.dict(sys.modules, {"pyatspi": fake_pyatspi()}):
@@ -4798,6 +5159,23 @@ class TestCollectionFastPath(AtspiTestCase):
         self.assertFalse(root.walked, "fast path must not fall back to the walk")
 
     @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_a_frame_query_asks_for_the_filler_a_toplevel_may_be(self):
+        # The rule goes by role number, so a toplevel GTK 4.22.1 publishes as
+        # `filler` has to be named in it; the predicate then drops the boxes.
+        from gi.repository import Atspi
+
+        from pyguitest.backends.atspi import _atspi_role_ids
+
+        self.assertIn(Atspi.Role.FILLER, _atspi_role_ids(Role.FRAME))
+        box = FakeNode("Box", "filler")
+        window = FakeNode("Window", "filler", [box])
+        root = _CollectionRoot(matches=[window, box], children=[window])
+        gui = self._gui_with_root(root)
+        self.assertEqual(
+            [e.name for e in gui.find_elements(role=Role.FRAME)], ["Window"]
+        )
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
     def test_the_predicate_still_filters_collection_candidates(self):
         # Collection applies the role filter server-side; name/visible/etc.
         # are still applied to the candidates, identically to the walk.
@@ -4822,6 +5200,103 @@ class TestCollectionFastPath(AtspiTestCase):
         ids = _atspi_role_ids("entry")
         self.assertIn(_RealAtspi.Role.ENTRY, ids)
         self.assertIn(_RealAtspi.Role.TEXT, ids)
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_a_push_button_query_asks_for_the_one_with_a_menu_too(self):
+        # A separate integer, so the predicate's string match never sees the
+        # button unless the query asked for it.
+        from pyguitest.backends.atspi import _atspi_role_ids
+
+        for role in ("push button", "button", "push button menu"):
+            with self.subTest(role=role):
+                ids = _atspi_role_ids(role)
+                self.assertIn(_RealAtspi.Role.PUSH_BUTTON, ids)
+                with_menu = getattr(_RealAtspi.Role, "PUSH_BUTTON_MENU", None)
+                if with_menu is not None:
+                    self.assertIn(with_menu, ids)
+
+    def _rules(self):
+        """Record each match rule as (role numbers, match type)."""
+        rules = []
+        real = _RealAtspi.MatchRule.new
+
+        def new(*args):
+            rules.append(([int(r) for r in args[4]], args[5]))
+            return real(*args)
+
+        patcher = mock.patch.object(_RealAtspi.MatchRule, "new", new)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return rules
+
+    @unittest.skipUnless(
+        _HAVE_ATSPI and hasattr(_RealAtspi.Role, "PUSH_BUTTON_MENU"),
+        "needs an Atspi typelib with the role",
+    )
+    def test_a_role_too_high_for_a_rule_is_reached_by_excluding_the_rest(self):
+        # libatspi's rule has room for roles 0-127 and silently drops the
+        # rest, so naming `push button menu` (129) in one matches nothing.
+        ok = FakeNode("OK", "push button")
+        view = FakeNode("View", "push button menu")
+        switch = FakeNode("Wi-Fi", "switch")
+        root = _CollectionRoot(matches=[ok, view, switch])
+        gui = self._gui_with_root(root)
+        rules = self._rules()
+        found = gui.find_elements(role="push button")
+        self.assertEqual([e.name for e in found], ["OK", "View"])
+        self.assertFalse(root.walked)
+        button = int(_RealAtspi.Role.PUSH_BUTTON)
+        none = _RealAtspi.CollectionMatchType.NONE
+        self.assertEqual([how for _, how in rules], [none, none])
+        self.assertIn(button, rules[0][0])
+        self.assertEqual(set(rules[0][0]) - set(rules[1][0]), {button})
+        self.assertLess(max(max(roles) for roles, _ in rules), 128)
+
+    @unittest.skipUnless(
+        _HAVE_ATSPI and hasattr(_RealAtspi.Role, "PUSH_BUTTON_MENU"),
+        "needs an Atspi typelib with the role",
+    )
+    def test_an_ordinary_query_follows_when_no_role_is_that_high(self):
+        ok = FakeNode("OK", "push button")
+        root = _CollectionRoot()
+        root.get_matches = mock.Mock(side_effect=[[], [ok]])
+        gui = self._gui_with_root(root)
+        rules = self._rules()
+        self.assertEqual([e.name for e in gui.find_elements(role="button")], ["OK"])
+        self.assertFalse(root.walked)
+        self.assertEqual(
+            rules[1],
+            (
+                [int(_RealAtspi.Role.PUSH_BUTTON)],
+                _RealAtspi.CollectionMatchType.ANY,
+            ),
+        )
+
+    @unittest.skipUnless(
+        _HAVE_ATSPI and hasattr(_RealAtspi.Role, "SWITCH"),
+        "needs an Atspi typelib with the role",
+    )
+    def test_the_walk_decides_when_only_a_high_role_is_wanted_and_none_found(self):
+        root = _CollectionRoot(children=[FakeNode("Wi-Fi", "switch")])
+        gui = self._gui_with_root(root)
+        self.assertEqual([e.name for e in gui.find_elements(role="switch")], ["Wi-Fi"])
+        self.assertTrue(root.walked)
+
+    @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
+    def test_a_role_a_rule_can_name_takes_one_query(self):
+        root = _CollectionRoot(matches=[FakeNode("Bold", "check box")])
+        gui = self._gui_with_root(root)
+        rules = self._rules()
+        self.assertEqual(len(gui.find_elements(role="check box")), 1)
+        self.assertEqual(
+            rules,
+            [
+                (
+                    [int(_RealAtspi.Role.CHECK_BOX)],
+                    _RealAtspi.CollectionMatchType.ANY,
+                )
+            ],
+        )
 
     @unittest.skipUnless(_HAVE_ATSPI, "needs the real Atspi typelib")
     def test_unmappable_role_declines_the_fast_path(self):
@@ -5020,14 +5495,14 @@ class TestClickingAModalDialogOpener(AtspiTestCase):
             RuntimeError(_NO_REPLY),
             name_error=RuntimeError("the application is gone"),
         )
-        with self.assertRaises(RuntimeError) as caught:
+        with self.assertRaises(PyGUITestError) as caught:
             self.atspi.Element(node).click()
         self.assertIn("Did not receive a reply", str(caught.exception))
 
     def test_a_no_reply_from_an_application_that_hangs_still_raises(self):
         """A wedged application answers nothing, including this read."""
         node = _ModalActionNode(RuntimeError(_NO_REPLY), name_hangs=True)
-        with self.assertRaises(RuntimeError) as caught:
+        with self.assertRaises(PyGUITestError) as caught:
             self.atspi.Element(node).click()
         self.assertIn("Did not receive a reply", str(caught.exception))
 
@@ -5085,7 +5560,7 @@ class TestClickingAModalDialogOpener(AtspiTestCase):
             RuntimeError(_NO_REPLY),
             name_error=RuntimeError("the application is gone"),
         )
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(PyGUITestError):
             self.atspi.Element(node).do_action("click")
 
     def test_the_no_reply_signatures_are_matched_case_insensitively(self):
@@ -5193,7 +5668,7 @@ class TestTheActionIsDispatchedAsynchronously(AtspiTestCase):
             "_dispatch_action",
             side_effect=self.dispatcher(RuntimeError(_NO_REPLY)),
         ):
-            with self.assertRaises(RuntimeError) as caught:
+            with self.assertRaises(PyGUITestError) as caught:
                 self.atspi.Element(node).click()
         self.assertIn("Did not receive a reply", str(caught.exception))
 
@@ -6099,6 +6574,290 @@ class TestAWriteVerbThatWasRefused(AtspiTestCase):
         element.focus()
         element.set_text("Ada Lovelace")
         element.select()
+
+
+class _Table:
+    """The Table interface of a tree whose rows are `rows`, index by index."""
+
+    def __init__(self, rows, takes=True):
+        self.rows = rows
+        self.takes = takes
+        self.selected = []
+
+    def get_row_at_index(self, index):
+        return self.rows.get(index, -1)
+
+    def add_row_selection(self, row):
+        self.selected.append(row)
+        return self.takes
+
+
+class TestSelectingATreeRow(AtspiTestCase):
+    """A tree row is selected through its tree's Table interface.
+
+    Qt's Selection interface picks another row for a nested item and reports
+    success, so nothing after the call would show it.
+    """
+
+    def _row(self, table, tree_role="tree", index=4):
+        node = FakeNode("Child A", "table cell")
+        node.selections = []
+        node.select = lambda: node.selections.append("Selection")
+        node.get_index_in_parent = lambda: index
+        tree = FakeNode("Model Tree", tree_role, [node])
+        tree.get_table_iface = lambda: table
+        return node
+
+    def test_the_row_is_selected_by_its_number_in_the_tree(self):
+        table = _Table({4: 1})
+        node = self._row(table)
+        self.atspi.Element(node).select()
+        self.assertEqual(table.selected, [1])
+        self.assertEqual(node.selections, [])
+
+    def test_the_selection_interface_is_used_where_there_is_no_table(self):
+        node = self._row(None)
+        self.atspi.Element(node).select()
+        self.assertEqual(node.selections, ["Selection"])
+
+    def test_the_selection_interface_is_used_where_the_table_refuses(self):
+        for table in (_Table({4: 1}, takes=False), _Table({})):
+            with self.subTest(rows=table.rows):
+                node = self._row(table)
+                self.atspi.Element(node).select()
+                self.assertEqual(node.selections, ["Selection"])
+
+    def test_only_a_tree_is_asked_for_its_table(self):
+        for role in ("table", "tree table", "list"):
+            with self.subTest(role=role):
+                table = _Table({4: 1})
+                node = self._row(table, tree_role=role)
+                self.atspi.Element(node).select()
+                self.assertEqual(table.selected, [])
+                self.assertEqual(node.selections, ["Selection"])
+
+    def test_a_missing_selection_interface_is_a_refusal(self):
+        # GTK4's GtkColumnView: the cell's parent publishes no Selection, and
+        # libatspi fails the call instead of answering False.
+        node = self._row(None, tree_role="table row")
+
+        def select():
+            raise RuntimeError(
+                'atspi_error: No such interface "org.a11y.atspi.Selection"'
+            )
+
+        node.select = select
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            self.atspi.Element(node).select()
+        self.assertIn("would not select", str(caught.exception))
+
+    def test_qts_wording_for_a_missing_interface_is_a_refusal_too(self):
+        # Qt before 6.5, on every item of a view.
+        node = self._row(None, tree_role="list")
+
+        def select():
+            raise RuntimeError(
+                "atspi_error: No such object path "
+                "'/org/a11y/atspi/accessible/2147483655'"
+            )
+
+        node.select = select
+        with self.assertRaises(CapabilityUnsupported):
+            self.atspi.Element(node).select()
+
+    def test_any_other_failure_to_select_is_not_called_a_refusal(self):
+        node = self._row(None)
+
+        def select():
+            raise RuntimeError("atspi_error: something else")
+
+        node.select = select
+        with self.assertRaisesRegex(RuntimeError, "something else"):
+            self.atspi.Element(node).select()
+
+
+class TestClickingAnItemWhoseActionTogglesItsSelection(AtspiTestCase):
+    """Qt's "Toggle" on an item view's item flips whether it is selected."""
+
+    def _cell(self, role="table cell", action="Toggle", selected=False):
+        node = FakeNode(
+            "Widget",
+            role,
+            actions={action: 0},
+            state_set=["ENABLED", "SENSITIVE"],
+        )
+        node.selected = selected
+        node.selections = []
+        node.select = lambda: node.selections.append("Selection")
+        return node
+
+    def test_an_unselected_item_is_selected(self):
+        for role in ("list item", "tree item", "table row", "table cell"):
+            with self.subTest(role=role):
+                node = self._cell(role)
+                self.atspi.Element(node).click()
+                self.assertEqual(node.selections, ["Selection"])
+                self.assertEqual(node.actions_performed, [])
+
+    def test_a_selected_item_stays_selected(self):
+        node = self._cell(selected=True)
+        self.atspi.Element(node).click()
+        self.assertEqual(node.selections, [])
+        self.assertEqual(node.actions_performed, [])
+
+    def test_an_unselected_item_is_toggled_where_nothing_else_selects_it(self):
+        # Qt 6.4 publishes the toggle and no Selection interface.
+        node = self._cell("list item")
+
+        def select():
+            raise RuntimeError("atspi_error: No such object path '/a/b'")
+
+        node.select = select
+        self.atspi.Element(node).click()
+        self.assertEqual(node.actions_performed, ["Toggle"])
+
+    def test_a_selected_item_is_never_toggled(self):
+        node = self._cell("list item", selected=True)
+        node.select = mock.Mock(side_effect=RuntimeError("No such object path"))
+        self.atspi.Element(node).click()
+        self.assertEqual(node.actions_performed, [])
+
+    def test_a_gtk_check_box_cell_is_still_toggled(self):
+        # GTK3's own spelling, on the same role, ticks the box.
+        node = self._cell(action="toggle")
+        self.atspi.Element(node).click()
+        self.assertEqual(node.actions_performed, ["toggle"])
+
+    def test_a_check_box_is_still_toggled(self):
+        node = self._cell("check box")
+        self.atspi.Element(node).click()
+        self.assertEqual(node.actions_performed, ["Toggle"])
+
+
+class TestDisabledClickRefusal(AtspiTestCase):
+    """Clicking a disabled control raises, as it does on Windows and macOS.
+
+    State sets are the ones measured on GTK 3, GTK 4 and Qt 6 (2026-12-27).
+    """
+
+    DISABLED = ("SHOWING", "VISIBLE")
+
+    def _button(self, state_set, *, actions=None, role="push button"):
+        return FakeNode(
+            name="Save",
+            role=role,
+            actions={"click": {}} if actions is None else actions,
+            state_set=state_set,
+            position=(10, 10),
+            size=(20, 20),
+        )
+
+    def test_a_disabled_control_raises_without_dispatching_its_action(self):
+        node = self._button(self.DISABLED)
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            self.atspi.Element(node).click()
+        self.assertIs(caught.exception.capability, Capability.ELEMENT_ACTION)
+        self.assertIn("is disabled", str(caught.exception))
+        self.assertIn("expect_enabled()", str(caught.exception))
+        self.assertEqual(node.actions_performed, [])
+
+    def test_a_state_read_that_never_answers_does_not_hang_the_click(self):
+        node = self._button(self.DISABLED)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with (
+            mock.patch.object(self.atspi, "_DEFAULT_CALL_TIMEOUT", 0.1),
+            mock.patch.object(
+                self.atspi, "_node_state_names", lambda node: release.wait(30)
+            ),
+            self.assertRaises(BackendCallTimeout),
+        ):
+            self.atspi.Element(node).click()
+        self.assertEqual(node.actions_performed, [])
+
+    def test_a_disabled_control_with_no_actions_does_not_reach_the_pointer(self):
+        # Qt withdraws a disabled widget's actions, so without the check this
+        # fell to a coordinate press and returned as if it had clicked.
+        node = self._button(self.DISABLED, actions={})
+        with mock.patch.object(
+            self.atspi.Element, "_click_by_coordinate"
+        ) as by_coordinate:
+            with self.assertRaises(CapabilityUnsupported):
+                self.atspi.Element(node).click()
+        by_coordinate.assert_not_called()
+
+    def test_a_label_that_publishes_no_input_state_is_still_clickable(self):
+        # GNOME Shell's labels and panels look exactly like this.
+        node = self._button(self.DISABLED, actions={}, role="label")
+        with mock.patch.object(
+            self.atspi.Element, "_click_by_coordinate"
+        ) as by_coordinate:
+            self.atspi.Element(node).click()
+        by_coordinate.assert_called_once_with()
+
+    def test_the_pointer_route_stays_open_when_it_is_asked_for(self):
+        node = self._button(self.DISABLED)
+        with (
+            mock.patch.object(self.atspi, "require_click_route"),
+            mock.patch.object(
+                self.atspi.Element, "_click_by_coordinate"
+            ) as by_coordinate,
+        ):
+            self.atspi.Element(node).click(via="pointer")
+        by_coordinate.assert_called_once_with()
+
+    def test_do_action_by_name_still_dispatches_on_a_disabled_element(self):
+        node = self._button(self.DISABLED)
+        self.atspi.Element(node).do_action("click")
+        self.assertEqual(node.actions_performed, ["click"])
+
+    def test_states_that_do_not_say_disabled_do_not_block_the_click(self):
+        for label, states in (
+            ("GTK 3 and Qt", ("ENABLED", "SENSITIVE", "SHOWING")),
+            ("GTK 4 publishes no ENABLED", ("SENSITIVE", "SHOWING")),
+            ("AccessKit read-only", ("READ_ONLY", "SHOWING")),
+            ("a widget that is gone", ("DEFUNCT",)),
+            ("states that could not be read", ()),
+        ):
+            with self.subTest(label):
+                node = self._button(states)
+                self.atspi.Element(node).click()
+                self.assertEqual(node.actions_performed, ["click"])
+
+
+class TestWindowOrderPutsTheActiveFrameLast(AtspiTestCase):
+    """windows() answers with the ACTIVE frame at the tail.
+
+    `find_window` reads the last match as the topmost, and the
+    per-application harvest order says nothing about stacking -- so two
+    same-titled windows resolved arbitrarily here while X11, Windows,
+    macOS, COSMIC and niri resolved to the front one. AT-SPI publishes no
+    stacking, but it publishes ACTIVE, the signal active_window() already
+    reads; the move is stable, so everything else keeps harvest order.
+    """
+
+    def test_the_active_frame_lists_last(self):
+        app = self.frame.parent
+        second = FakeNode("Also - Editor", "frame", [], (0, 0), (400, 300))
+        second.parent = app
+        second.state_set = ["ACTIVE"]
+        app.children.insert(0, second)
+        gui = self.backend()
+        self.assertEqual(
+            [w.title for w in gui.windows()],
+            ["Document - Editor", "Also - Editor"],
+        )
+
+    def test_harvest_order_stands_with_no_active_frame(self):
+        app = self.frame.parent
+        second = FakeNode("Also - Editor", "frame", [], (0, 0), (400, 300))
+        second.parent = app
+        app.children.append(second)
+        gui = self.backend()
+        self.assertEqual(
+            [w.title for w in gui.windows()],
+            ["Document - Editor", "Also - Editor"],
+        )
 
 
 if __name__ == "__main__":

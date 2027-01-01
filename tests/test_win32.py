@@ -102,9 +102,8 @@ class TestTheKeysymTable(unittest.TestCase):
     def test_print_is_print_screen_rather_than_a_printer_key(self):
         self.assertEqual(_KEYSYM_VK["print"], "VK_SNAPSHOT")
 
-    def test_altgr_is_the_right_alt_key(self):
-        # Windows has no AltGr key: the keysym is the right Alt, which the
-        # layout combines with Ctrl.
+    def test_altgr_translates_to_the_right_alt_key(self):
+        # The one key a state query can ask about; pressing it sends Ctrl too.
         self.assertEqual(_KEYSYM_VK["iso_level3_shift"], "VK_RMENU")
 
 
@@ -246,18 +245,25 @@ class TestTheModifierKeys(unittest.TestCase):
     def test_the_characters_are_the_ones_send_keys_defines(self):
         self.assertEqual(set(_MODIFIER_KEYS), set(GUIBackend.MODIFIER_KEYS))
 
-    def test_every_modifier_is_a_virtual_key(self):
+    def test_every_modifier_is_a_virtual_key_or_a_compound_of_them(self):
+        from pyguitest.backends.win32 import _COMPOUND_VK
+
         for name in _MODIFIER_KEYS.values():
             with self.subTest(name=name):
-                self.assertIn(name, VK)
+                if name in _COMPOUND_VK:
+                    for real in _COMPOUND_VK[name]:
+                        self.assertIn(real, VK)
+                else:
+                    self.assertIn(name, VK)
 
     def test_meta_is_the_windows_key(self):
         self.assertEqual(_MODIFIER_KEYS["#"], "VK_LWIN")
 
-    def test_altgr_is_the_right_alt_key_here_too(self):
-        # Which is exactly why an `&(...)` group cannot be handled like the
-        # other four: the key alone does not mean AltGr on Windows.
-        self.assertEqual(_MODIFIER_KEYS["&"], "VK_RMENU")
+    def test_altgr_is_the_ctrl_plus_right_alt_compound(self):
+        from pyguitest.backends.win32 import _COMPOUND_VK
+
+        self.assertEqual(_MODIFIER_KEYS["&"], "VK_ALTGR")
+        self.assertEqual(_COMPOUND_VK["VK_ALTGR"], ("VK_LCONTROL", "VK_RMENU"))
 
 
 class TestTheExtendedKeySet(unittest.TestCase):

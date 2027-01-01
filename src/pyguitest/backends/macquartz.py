@@ -494,6 +494,23 @@ _CG_BUTTONS = {
 }
 
 
+_POINTER_ARRIVAL_SECONDS = 0.25
+"""The longest `move_mouse` waits for the pointer to arrive. A posted move is
+applied by the window server afterwards, never before the call returns: 0.2 ms
+later as a rule and 44 ms at worst, over 200 moves each on macOS 15 and 26."""
+
+_POINTER_SETTLE_SECONDS = 0.05
+"""How long an unmoving pointer means the move has done all it will.
+
+A target the window server clamps or adjusts -- past a display's edge, or in
+the dead zone of an uneven multi-display layout -- never equals what was
+asked, and waiting for the exact point burned the whole arrival bound on
+every such move, N times over in a glide replayed from a larger screen. A
+pointer that has not moved in 50 ms is done: the measurement above puts the
+slowest apply ever seen at 44 ms, so this clears it with margin while giving
+back four fifths of the worst-case stall."""
+
+
 _DOUBLE_CLICK_SECONDS = 0.5
 """How close two presses have to be to count as one multi-click, where the
 user's preference is unset or unreadable. macOS's own default, and what
@@ -835,6 +852,26 @@ class MacquartzBackend(GUIBackend):
                 )
             )
         )
+        # Waited for, because a button event carries the position it reads and
+        # not the one just sent: a press read too soon went out at the old
+        # position and clicked whatever was there. Arrival is *within a
+        # pixel*, not exact -- the server rounds -- and a position that has
+        # stopped changing for `_POINTER_SETTLE_SECONDS` is where a clamped
+        # move ended, target or not. Bounded regardless, for a pointer
+        # somebody is also moving by hand.
+        deadline = time.monotonic() + _POINTER_ARRIVAL_SECONDS
+        target = (int(x), int(y))
+        resting = pointer_position(self._q)
+        settled = time.monotonic() + _POINTER_SETTLE_SECONDS
+        while abs(resting[0] - target[0]) > 1 or abs(resting[1] - target[1]) > 1:
+            now = time.monotonic()
+            if now >= deadline or now >= settled:
+                break
+            time.sleep(0.0005)
+            position = pointer_position(self._q)
+            if position != resting:
+                resting = position
+                settled = time.monotonic() + _POINTER_SETTLE_SECONDS
 
     def press_button(self, button):
         """Press a mouse button, wherever the pointer already is.

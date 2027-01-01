@@ -161,6 +161,23 @@ _WINDOW_ARGUMENT = frozenset(
 # where the inherited body is NotImplementedError wearing a capability check.
 _INHERITED_DEFAULT = frozenset({"desktop_region"})
 
+# The _DISPATCH operations that inject input and may be served by a member
+# other than the KEY_EVENT provider. Each is refused while another member
+# still holds keys it has not delivered (`undelivered_held_keys` -- wtype,
+# whose holds are queued until the final release runs the chord as one
+# process). Without this, press_key("Control_L") -> click() -> release_key
+# -- the exact pattern Session.press_key's docstring recommends press_key
+# for -- performed a plain unmodified click on a wlroots session and then
+# fired a no-op Ctrl press/release afterwards, with nothing raised: a
+# ctrl-click multi-select recorded on X11 replayed as single-select. The
+# same hazard inside one member (type_text while wtype holds a key) is
+# refused by the member itself; this is the cross-member half, which only
+# the composite can see. press_key/release_key/type_text themselves route
+# to the holder and are skipped by the provider check below.
+_INJECTS_PAST_HELD_KEYS = frozenset(
+    {"move_mouse", "press_button", "release_button", "scroll", "type_text"}
+)
+
 
 class CompositeBackend(GUIBackend):
     """Several backends presented as one."""
@@ -294,6 +311,24 @@ class CompositeBackend(GUIBackend):
         provider = self.provider(Capability.TEXT_ENTRY)
         return GUIBackend.keymap_safe if provider is None else provider.keymap_safe
 
+    @property
+    def undelivered_held_keys(self):  # type: ignore[override]
+        """Every key a member has accepted but not delivered, in member order.
+
+        The union, not the base class's (): the composite is the backend a
+        caller holds, and `base.GUIBackend.undelivered_held_keys` documents
+        this property as the thing consulted before routing an injection --
+        an answer of () while a member (wtype) queues a Ctrl would be a lie
+        told through the wrapper. It also makes a composite usable *as a
+        member*: the `_delegate` guard reads each member's property, so a
+        nested composite that answered the base default would quietly carry
+        its inner member's holds past the guard.
+        """
+        held: list[str] = []
+        for member in self.members:
+            held.extend(getattr(member, "undelivered_held_keys", ()))
+        return tuple(held)
+
     def resolve_char_key(self, char):
         """The (key name, needs_shift) send_keys() uses to press one char."""
         provider = self.provider(Capability.KEY_EVENT)
@@ -399,10 +434,8 @@ class CompositeBackend(GUIBackend):
     # so a composite of `cosmic`+`x11` claimed it on x11's strength while
     # every window the caller got came from `cosmic`, which publishes no pid
     # at all -- `supports()` answered yes and the filter silently matched
-    # nothing, which is the failure a capability set exists to prevent. KDE
-    # had the same shape before any of this: `kdotool` declines WINDOW_PID
-    # (KWin UUIDs carry no pid) while an X11 Plasma session composes `x11`
-    # alongside it. See `capabilities`.
+    # nothing, which is the failure a capability set exists to prevent. See
+    # `capabilities`.
     _WINDOW_LISTER_BOUND = frozenset({Capability.WINDOW_PID})
 
     # What makes a member an *authoritative* window source for its own
@@ -1149,6 +1182,50 @@ def _delegate(attr, capability):
     def method(self, *args, **kwargs):
         """Call the member that provides this capability."""
         provider = self._window_family_provider(capability)
+        # `provider is not None` first: with no member to inject through,
+        # nothing can reach the desktop ahead of the modifier, and the
+        # typed CapabilityUnsupported below is the documented answer -- a
+        # suite's `except CapabilityUnsupported: skip` must keep working on
+        # a session that holds keys but has no pointer at all.
+        if provider is not None and attr in _INJECTS_PAST_HELD_KEYS:
+            for member in self.members:
+                if member is provider:
+                    # The holder's own call: press/release reach it by
+                    # design, and its type_text carries its own refusal.
+                    continue
+                held = getattr(member, "undelivered_held_keys", ())
+                if held:
+                    if attr == "release_button":
+                        # Delivered before it is reported: refusing it left
+                        # the button down on the real desktop, with a
+                        # caller's own `finally` unable to let go of it.
+                        # Checked like the ordinary dispatch below does
+                        # before calling: a provider that declares the
+                        # capability but inherits the stub would otherwise
+                        # leak NotImplementedError past callers holding
+                        # `except CapabilityUnsupported` -- and only when a
+                        # hold was queued, the one path that skipped it.
+                        self._check_implemented(provider, attr, capability)
+                        getattr(provider, attr)(*args, **kwargs)
+                        raise PyGUITestError(
+                            f"the button was released, but {member.name} is "
+                            f"still holding {list(held)} undelivered, so the "
+                            "release reached the desktop without the modifier. "
+                            "Connect through a transport that delivers holds "
+                            'immediately (connect(backend="pointer")) for a '
+                            "modifier held around a pointer action"
+                        )
+                    raise PyGUITestError(
+                        f"{member.name} is still holding {list(held)} "
+                        "undelivered -- a batching tool only delivers its "
+                        f"holds when the last held key is released, so this "
+                        f"{attr} would reach the desktop before the modifier "
+                        "does. Release the held key first, use send_keys() "
+                        "for a pure key combination, or connect through a "
+                        "transport that delivers holds immediately "
+                        '(connect(backend="pointer")) for a modifier held '
+                        "around a pointer action"
+                    )
         if attr in _WINDOW_ARGUMENT:
             # Every _WINDOW_ARGUMENT method spells its first parameter
             # `window` (test_composite pins the names), so the keyword

@@ -75,6 +75,9 @@ window procedure decides what that means (`DefWindowProc` destroys; an editor
 with unsaved work shows its "Save changes?" prompt instead), which is exactly
 the behaviour `close_window` promises over killing the process."""
 
+CB_SHOWDROPDOWN = 0x014F
+"""Open a combo box's list, or close it where `wParam` is 0."""
+
 SMTO_ABORTIFHUNG = 0x0002
 """`SendMessageTimeout`'s flag for "give up if the target is not pumping
 messages". The platform expects applications to hang, and this is the one

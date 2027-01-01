@@ -7,6 +7,7 @@ workspace view rather than the screen.
 """
 
 import json
+import subprocess
 import time
 import unittest
 from unittest import mock
@@ -383,11 +384,13 @@ class TestSway(unittest.TestCase):
     def test_layout_containers_are_not_windows(self):
         # Node 5 is a split container: it has a null name and no pid.
         windows = self.gui.windows()
-        self.assertEqual([w.title for w in windows], ["vim", "Firefox"])
+        # vim is the tree's focused view, so it is listed last -- the
+        # stacking-like order find_window reads off the tail.
+        self.assertEqual([w.title for w in windows], ["Firefox", "vim"])
         self.assertNotIn(5, [w.handle for w in windows])
 
     def test_windows_carry_app_id_and_pid(self):
-        vim = self.gui.windows()[0]
+        vim = self.gui.windows()[-1]  # focused, so listed last
         self.assertEqual(vim.app_id, "foot")
         self.assertEqual(vim.pid, 123)
 
@@ -395,7 +398,7 @@ class TestSway(unittest.TestCase):
         # sway's `kill` is the graceful xdg close -- the surface gets a
         # close event and the application keeps its "Save changes?" say --
         # not a process kill, despite the name.
-        self.gui.close_window(self.gui.windows()[0])
+        self.gui.close_window(self.gui.windows()[-1])
         self.assertEqual(self.transport.commands[-1], "[con_id=7] kill")
 
     def test_a_refused_command_is_not_reported_as_success(self):
@@ -425,7 +428,7 @@ class TestSway(unittest.TestCase):
         string reply must not be mistaken for a refusal here.
         """
         self.transport.reply = "nothing to report\n"
-        self.gui.close_window(self.gui.windows()[0])
+        self.gui.close_window(self.gui.windows()[-1])
         self.assertEqual(self.transport.commands[-1], "[con_id=7] kill")
 
     def test_maximize_is_not_claimed_by_a_tiler(self):
@@ -461,7 +464,8 @@ class TestSway(unittest.TestCase):
         self.assertEqual(windows[0].pid, 999)
 
     def test_geometry(self):
-        self.assertEqual(self.gui.geometry(self.gui.windows()[1]), (960, 0, 960, 1080))
+        # Firefox leads the listing now that the focused vim sorts last.
+        self.assertEqual(self.gui.geometry(self.gui.windows()[0]), (960, 0, 960, 1080))
 
     def test_geometry_for_unknown_handle(self):
         with self.assertRaises(WindowNotFound):
@@ -477,7 +481,7 @@ class TestSway(unittest.TestCase):
         hidden_node = tree["nodes"][0]["nodes"][0]["nodes"][0]
         hidden_node["visible"] = False
         gui = SwayBackend(FakeSway(tree=tree))
-        self.assertFalse(gui.is_window_viewable(gui.windows()[0]))
+        self.assertFalse(gui.is_window_viewable(gui.windows()[-1]))
 
     def test_viewable_falls_back_where_niri_reports_no_tile_positions(self):
         # Measured on live niri 26.04, the first niri session this project
@@ -641,7 +645,7 @@ class TestSway(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_placement_commands_address_the_container(self):
-        window = self.gui.windows()[0]
+        window = self.gui.windows()[-1]
         self.gui.move_window(window, 40, 50)
         self.gui.resize_window(window, 800, 600)
         self.gui.activate_window(window)
@@ -658,7 +662,7 @@ class TestSway(unittest.TestCase):
         # "resize set" alone silently no-op against the tiling layout
         # instead of taking effect. "," chains "floating enable" onto the
         # same call so it shares this one's [con_id=] criteria.
-        window = self.gui.windows()[0]
+        window = self.gui.windows()[-1]
         self.gui.move_window(window, 40, 50)
         self.gui.resize_window(window, 800, 600)
         move_command, resize_command = self.transport.commands
@@ -1433,7 +1437,7 @@ class TestParsingFailures(unittest.TestCase):
 
     def test_cli_fallback_still_wraps_a_transport(self):
         backend = for_tool("swaymsg", runner=lambda argv: json.dumps(SWAY_TREE))
-        self.assertEqual([w.title for w in backend.windows()], ["vim", "Firefox"])
+        self.assertEqual([w.title for w in backend.windows()], ["Firefox", "vim"])
 
 
 class TestWindowEventsIsLazyOnEveryBackend(unittest.TestCase):
@@ -2081,7 +2085,7 @@ class TestMinimize(unittest.TestCase):
         hidden["nodes"][0]["nodes"][0]["nodes"][0]["visible"] = False
         transport = FakeSway(trees=[SWAY_TREE, hidden])
         gui = SwayBackend(transport)
-        window = gui.windows()[0]
+        window = gui.windows()[-1]  # vim: focused, so listed last
         gui.minimize_window(window)
         self.assertIn("scratchpad", transport.commands[-1])
         gui.minimize_window(window, minimized=False)
@@ -2135,6 +2139,8 @@ KDOTOOL = {
     ("kdotool", "getwindowname", "{bbb-2}"): "Konsole\n",
     ("kdotool", "getwindowclassname", "{aaa-1}"): "org.kde.dolphin\n",
     ("kdotool", "getwindowclassname", "{bbb-2}"): "konsole\n",
+    ("kdotool", "getwindowpid", "{aaa-1}"): "4021\n",
+    ("kdotool", "getwindowpid", "{bbb-2}"): "4022\n",
     ("kdotool", "getactivewindow"): "{bbb-2}\n",
     (
         "kdotool",
@@ -2147,6 +2153,14 @@ KDOTOOL = {
         "{ccc-3}",
     ): "Window {ccc-3}\n  Position: 545,274.5403238932292\n  Geometry: 911x580\n",
 }
+
+
+def _echoed(command, *handles):
+    """The argv `_chained` sends: each read paired with its handle's echo."""
+    argv = ["kdotool"]
+    for handle in handles:
+        argv += [command, handle, "getwindowid", handle]
+    return tuple(argv)
 
 
 class TestKdotool(unittest.TestCase):
@@ -2169,6 +2183,43 @@ class TestKdotool(unittest.TestCase):
     def test_windows_carry_app_id_from_classname(self):
         windows = self.gui.windows()
         self.assertEqual([w.app_id for w in windows], ["org.kde.dolphin", "konsole"])
+
+    def test_windows_carry_the_pid_kwin_reports(self):
+        # `kdotool getwindowpid` is in every release, so leaving `Window.pid`
+        # None made `find_window(pid=app.pid)` match nothing on KDE.
+        self.assertEqual([w.pid for w in self.gui.windows()], [4021, 4022])
+        self.assertEqual(self.gui.active_window().pid, 4022)
+        self.assertIn(Capability.WINDOW_PID, self.gui.capabilities)
+
+    def test_a_window_whose_process_kwin_does_not_know_has_no_pid(self):
+        # KWin answers 0 or -1, neither of which is a process.
+        from pyguitest.backends.windows import KdotoolBackend
+
+        for answer in ("0\n", "-1\n", "undefined\n", "\n", ""):
+            with self.subTest(answer=answer):
+                answers = dict(KDOTOOL)
+                answers[("kdotool", "getwindowpid", "{bbb-2}")] = answer
+                answers[
+                    ("kdotool", "getwindowpid", "{aaa-1}", "getwindowpid", "{bbb-2}")
+                ] = "4021\n" + answer
+                gui = KdotoolBackend(runner=lambda argv: answers.get(tuple(argv), ""))  # noqa: B023
+                self.assertEqual([w.pid for w in gui.windows()], [4021, None])
+                self.assertIsNone(gui.active_window().pid)
+
+    def test_a_failed_pid_lookup_costs_the_pid_and_nothing_else(self):
+        from pyguitest.backends.windows import KdotoolBackend
+
+        def failing_runner(argv):
+            if argv[:2] == ["kdotool", "getwindowpid"]:
+                raise PyGUITestError("boom")
+            return KDOTOOL.get(tuple(argv), "")
+
+        gui = KdotoolBackend(runner=failing_runner)
+        self.assertEqual(
+            [(w.title, w.pid) for w in gui.windows()],
+            [("Dolphin", None), ("Konsole", None)],
+        )
+        self.assertIsNone(gui.active_window().pid)
 
     def test_app_id_is_empty_not_raising_when_classname_lookup_fails(self):
         from pyguitest.backends.windows import KdotoolBackend
@@ -2210,27 +2261,29 @@ class TestKdotool(unittest.TestCase):
         gui = KdotoolBackend(runner=failing_runner)
         self.assertEqual(gui.active_window().title, "")
 
-    def test_a_listing_is_three_spawns_not_one_plus_two_per_window(self):
+    def test_a_listing_is_five_spawns_not_two_plus_three_per_window(self):
         # Each kdotool invocation is a fork/exec plus KWin's D-Bus
         # scripting round trip (~50-200ms), so per-window title and class
         # reads made a 10-toplevel listing cost ~21 spawns and 1-4 seconds
         # -- overrunning find_window's own 0.5s poll interval. kdotool
         # chains commands the way xdotool does: one invocation per field.
+        # The fifth spawn is `getactivewindow`, the ordering read -- a
+        # fixed cost, not a per-window one, which is the property this
+        # test holds.
         from pyguitest.backends.windows import KdotoolBackend
 
+        # Each field is chained with its window's own `getwindowid` echo --
+        # the framing `_chained` trusts instead of a line count.
         chained = dict(KDOTOOL)
-        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
-            "Dolphin\nKonsole\n"
+        chained[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "Dolphin\n{aaa-1}\nKonsole\n{bbb-2}\n"
         )
-        chained[
-            (
-                "kdotool",
-                "getwindowclassname",
-                "{aaa-1}",
-                "getwindowclassname",
-                "{bbb-2}",
-            )
-        ] = "org.kde.dolphin\nkonsole\n"
+        chained[_echoed("getwindowclassname", "{aaa-1}", "{bbb-2}")] = (
+            "org.kde.dolphin\n{aaa-1}\nkonsole\n{bbb-2}\n"
+        )
+        chained[_echoed("getwindowpid", "{aaa-1}", "{bbb-2}")] = (
+            "4021\n{aaa-1}\n4022\n{bbb-2}\n"
+        )
         calls = []
 
         def runner(argv):
@@ -2239,52 +2292,69 @@ class TestKdotool(unittest.TestCase):
 
         gui = KdotoolBackend(runner=runner)
         windows = gui.windows()
+        # {bbb-2} is the active window (see KDOTOOL), so it lists last --
+        # which here coincides with KWin's own order.
         self.assertEqual([w.title for w in windows], ["Dolphin", "Konsole"])
         self.assertEqual([w.app_id for w in windows], ["org.kde.dolphin", "konsole"])
-        self.assertEqual(len(calls), 3)
+        self.assertEqual([w.pid for w in windows], [4021, 4022])
+        self.assertEqual(len(calls), 5)
 
     def test_an_empty_title_keeps_its_line_in_the_batch(self):
         from pyguitest.backends.windows import KdotoolBackend
 
         chained = dict(KDOTOOL)
-        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
-            "\nKonsole\n"
+        chained[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "\n{aaa-1}\nKonsole\n{bbb-2}\n"
         )
-        chained[
-            (
-                "kdotool",
-                "getwindowclassname",
-                "{aaa-1}",
-                "getwindowclassname",
-                "{bbb-2}",
-            )
-        ] = "org.kde.dolphin\nkonsole\n"
+        chained[_echoed("getwindowclassname", "{aaa-1}", "{bbb-2}")] = (
+            "org.kde.dolphin\n{aaa-1}\nkonsole\n{bbb-2}\n"
+        )
         gui = KdotoolBackend(runner=lambda argv: chained[tuple(argv)])
         self.assertEqual([w.title for w in gui.windows()], ["", "Konsole"])
 
-    def test_a_misaligned_batch_falls_back_to_per_window_reads(self):
-        # A title carrying its own newline breaks the one-line-per-command
-        # count, and trusting the batch anyway would swap two windows'
+    def test_a_batch_without_its_echoes_falls_back_to_per_window_reads(self):
+        # An answer with no handle echoes in it -- a kdotool that dropped
+        # them, or any shape surprise at all -- cannot say which value
+        # belongs to which window, and trusting it would swap two windows'
         # fields. The fallback trades the speed back for the old,
         # known-correct per-window shape -- which is also what the setUp
         # fixture exercises, since it answers a chained argv with nothing.
         from pyguitest.backends.windows import KdotoolBackend
 
         chained = dict(KDOTOOL)
-        chained[("kdotool", "getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}")] = (
-            "Dol\nphin\nKonsole\n"
-        )
-        chained[
-            (
-                "kdotool",
-                "getwindowclassname",
-                "{aaa-1}",
-                "getwindowclassname",
-                "{bbb-2}",
-            )
-        ] = "org.kde.dolphin\nkonsole\n"
+        chained[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = "Dolphin\nKonsole\n"
         gui = KdotoolBackend(runner=lambda argv: chained.get(tuple(argv), ""))
         self.assertEqual([w.title for w in gui.windows()], ["Dolphin", "Konsole"])
+
+    def test_a_title_equal_to_the_desktop_number_cannot_shift_the_batch(self):
+        # The old framing counted lines, and the marked invocation's
+        # terminator is the desktop number printed twice -- so a kdotool
+        # old enough to lose the final answer, meeting a window titled
+        # exactly that number, made the count come out right with "Beta"
+        # silently assigned to the second window. The handle echoes make
+        # the loss visible (the second echo is missing, the batch is
+        # refused, the per-window reads answer), and with the echoes
+        # intact a title carrying its own newline now survives the batch
+        # whole instead of forcing the fallback.
+        from pyguitest.backends.windows import KdotoolBackend
+
+        answers = dict(KDOTOOL)
+        answers[("kdotool", "getwindowname", "{aaa-1}")] = "Alpha\nBeta\n"
+        answers[("kdotool", "getwindowname", "{bbb-2}")] = "1\n"
+
+        truncated = dict(answers)
+        truncated[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "Alpha\nBeta\n{aaa-1}\n1\n"
+        )
+        gui = KdotoolBackend(runner=lambda argv: truncated.get(tuple(argv), ""))
+        self.assertEqual([w.title for w in gui.windows()], ["Alpha\nBeta", "1"])
+
+        intact = dict(answers)
+        intact[_echoed("getwindowname", "{aaa-1}", "{bbb-2}")] = (
+            "Alpha\nBeta\n{aaa-1}\n1\n{bbb-2}\n"
+        )
+        gui = KdotoolBackend(runner=lambda argv: intact.get(tuple(argv), ""))
+        self.assertEqual([w.title for w in gui.windows()], ["Alpha\nBeta", "1"])
 
     def test_maximize_is_not_claimed(self):
         # kdotool's own README: windowstate is MISSING maximized_vert and
@@ -2318,8 +2388,7 @@ class TestKdotool(unittest.TestCase):
         self.assertEqual(active.app_id, "konsole")
 
     def test_capabilities_exclude_what_kdotool_cannot_do(self):
-        # No pid lookup, no output enumeration, no event subscription.
-        self.assertNotIn(Capability.WINDOW_PID, self.gui.capabilities)
+        # No output enumeration, no event subscription.
         self.assertNotIn(Capability.SCREEN_INFO, self.gui.capabilities)
         self.assertNotIn(Capability.WINDOW_EVENTS, self.gui.capabilities)
         self.assertIn(Capability.WINDOW_GEOMETRY, self.gui.capabilities)
@@ -2343,6 +2412,258 @@ class TestKdotool(unittest.TestCase):
         # has to live here, not in withholding the whole capability.
         with self.assertRaises(CapabilityUnsupported):
             self.gui.is_window_viewable("{aaa-1}")
+
+
+class TestRunKdotool(unittest.TestCase):
+    """The subprocess wrapper under `KdotoolBackend` and `KWinEventBackend`.
+
+    Every other kdotool test injects a runner, which decides for itself what
+    an answer looks like. The outputs here are the ones kdotool 0.1.0 to 0.3.0
+    gave on Plasma 6.6: before 0.3.0 it could exit 0 having printed only the
+    first part of an answer, or none of it.
+    """
+
+    END = ("get_desktop", "get_desktop")
+    NO_IDS = (1, "", "Error: Unknown command: getwindowid\n")
+    NO_END = (1, "", "Error: Unknown command: get_desktop\n")
+
+    def _ask(self, argv, *answers, timeout=30.0):
+        """Run `argv` against a kdotool giving `answers` in turn.
+
+        Each is stdout, an exception, or `(returncode, stdout, stderr)`. The
+        last one repeats. `self.asked` is every command line it was sent, and
+        each one takes a second off a clock that only this moves.
+        """
+        from pyguitest.backends import windows
+
+        self.asked = []
+
+        def run(asked, **kwargs):
+            answer = answers[min(len(self.asked), len(answers) - 1)]
+            self.asked.append(tuple(asked[1:]))
+            if isinstance(answer, BaseException):
+                raise answer
+            if isinstance(answer, str):
+                answer = (0, answer, "")
+            return subprocess.CompletedProcess(asked, *answer)
+
+        with (
+            mock.patch.object(windows.subprocess, "run", side_effect=run),
+            mock.patch.object(
+                windows.time, "monotonic", side_effect=lambda: float(len(self.asked))
+            ),
+        ):
+            return windows.run_kdotool(["kdotool", *argv], timeout=timeout)
+
+    def test_a_whole_listing_is_the_ids_search_would_print(self):
+        self.assertEqual(
+            self._ask(["search", "."], "{aaa-1}\n{bbb-2}\n1\n1\n"),
+            "{aaa-1}\n{bbb-2}\n",
+        )
+        self.assertEqual(self.asked, [("search", ".", "getwindowid", "%@", *self.END)])
+
+    def test_an_empty_or_cut_short_listing_is_asked_again(self):
+        listing = "{aaa-1}\n{bbb-2}\n2\n2\n"
+        for lost in ("", "{aaa-1}\n", "{aaa-1}\n{bbb-2}\n", listing[:-2]):
+            with self.subTest(lost=lost):
+                self.assertEqual(
+                    self._ask(["search", "."], lost, listing), "{aaa-1}\n{bbb-2}\n"
+                )
+                self.assertEqual(len(self.asked), 2)
+
+    def test_a_listing_before_0_2_2_is_read_off_the_geometry(self):
+        # 0.2.0 and 0.2.1 have the marker but not `getwindowid`.
+        first = "Window {aaa-1}\n  Position: 0,0\n  Geometry: 8x6\n"
+        second = "Window {bbb-2}\n  Position: 1,1\n  Geometry: 8x6\n"
+        self.assertEqual(
+            self._ask(["search", "."], self.NO_IDS, first, f"{first}{second}1\n1\n"),
+            "{aaa-1}\n{bbb-2}\n",
+        )
+        self.assertEqual(
+            self.asked[1:],
+            [("search", ".", "getwindowgeometry", "%@", *self.END)] * 2,
+        )
+
+    def test_a_desktop_with_no_windows_is_believed_the_first_time(self):
+        self.assertEqual(self._ask(["search", "."], "1\n1\n"), "")
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_field_is_asked_again_until_it_is_whole(self):
+        batch = ["getwindowname", "{aaa-1}", "getwindowname", "{bbb-2}"]
+        for lost in ("", "Dolphin\n", "Dolphin\nKonsole\n", "Dolphin\nKonsole\n1\n"):
+            with self.subTest(lost=lost):
+                self.assertEqual(
+                    self._ask(batch, lost, "Dolphin\nKonsole\n1\n1\n"),
+                    "Dolphin\nKonsole\n",
+                )
+                self.assertEqual(self.asked, [(*batch, *self.END)] * 2)
+
+    def test_a_title_that_is_a_number_is_not_taken_for_the_end(self):
+        name = ["getwindowname", "{aaa-1}"]
+        # The title and one of the two markers: not whole yet.
+        self.assertEqual(self._ask(name, "2027\n1\n", "2027\n1\n1\n"), "2027\n")
+        self.assertEqual(len(self.asked), 2)
+        # A title ending in the desktop's number is not a marker either.
+        self.assertEqual(self._ask(name, "Tab 1\n1\n", "Tab 1\n1\n1\n"), "Tab 1\n")
+        self.assertEqual(len(self.asked), 2)
+        self.assertEqual(self._ask(name, "1\n1\n1\n"), "1\n")
+
+    def test_a_title_that_is_the_desktop_number_is_not_taken_for_the_end(self):
+        # The last marker lost: the title and the first one read as both.
+        geometry = "Window {aaa-1}\n  Position: 0,0\n  Geometry: 8x6\n1\n1\n"
+        for command in ("getwindowname", "getwindowclassname"):
+            with self.subTest(command=command):
+                name = [command, "{aaa-1}"]
+                self.assertEqual(
+                    self._ask(name, "1\n1\n", geometry, "1\n1\n1\n"), "1\n"
+                )
+                self.assertEqual(
+                    self.asked,
+                    [
+                        (*name, *self.END),
+                        ("getwindowgeometry", "{aaa-1}", *self.END),
+                        (*name, *self.END),
+                    ],
+                )
+
+    def test_an_untitled_window_is_an_answer_the_first_time(self):
+        self.assertEqual(self._ask(["getwindowname", "{aaa-1}"], "\n1\n1\n"), "\n")
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_window_that_has_gone_has_no_title_and_is_not_waited_on(self):
+        self.assertEqual(self._ask(["getwindowname", "{aaa-1}"], "1\n1\n"), "")
+        self.assertEqual(len(self.asked), 2)
+
+    def test_checking_for_a_window_that_has_gone_stays_inside_the_timeout(self):
+        with self.assertRaisesRegex(
+            PyGUITestError, "getwindowname.* no complete answer in 1s"
+        ):
+            self._ask(["getwindowname", "{aaa-1}"], "1\n1\n", timeout=1.0)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_geometry_of_a_window_that_has_gone_is_window_not_found(self):
+        from pyguitest.backends import windows
+
+        gone = subprocess.CompletedProcess(["kdotool"], 0, "1\n1\n", "")
+        with (
+            mock.patch.object(windows.subprocess, "run", return_value=gone),
+            self.assertRaises(WindowNotFound),
+        ):
+            windows.KdotoolBackend().geometry("{gone}")
+
+    def test_an_empty_active_window_is_asked_again(self):
+        self.assertEqual(
+            self._ask(["getactivewindow"], "", "", "{aaa-1}\n"), "{aaa-1}\n"
+        )
+        self.assertEqual(self.asked, [("getactivewindow",)] * 3)
+
+    def test_nothing_focused_is_none_on_every_version(self):
+        from pyguitest.backends import windows
+
+        for version, complaint in (
+            ("0.1.0 to 0.2.3", "Error: No such object path '/Scripting/Script4'"),
+            (
+                "0.3.0",
+                "Error: Script error: TypeError: Cannot read property "
+                "'internalId' of null",
+            ),
+        ):
+            with self.subTest(version):
+                failed = subprocess.CompletedProcess(["kdotool"], 1, "", complaint)
+                with mock.patch.object(
+                    windows.subprocess, "run", return_value=failed
+                ) as run:
+                    self.assertIsNone(windows.KdotoolBackend().active_window())
+                self.assertEqual(run.call_count, 1)
+
+    def test_0_1_0_is_asked_the_question_as_given(self):
+        # An empty bare answer is now believed only when `get_desktop`
+        # prints something (see `_answers_get_desktop`); a kdotool that
+        # prints nothing there is the known liar, re-asked as before.
+        search, name = ["search", "."], ["getwindowname", "{aaa-1}"]
+        probe = ("get_desktop",)
+        for argv, refusals, answer in (
+            (search, [self.NO_IDS, self.NO_END], "{aaa-1}\n{bbb-2}\n"),
+            (name, [self.NO_END], "\n"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._ask(argv, *refusals, "", "", answer), answer)
+                self.assertEqual(
+                    self.asked[len(refusals) :],
+                    [tuple(argv), probe, tuple(argv)],
+                )
+
+    def test_a_marker_less_empty_search_is_an_empty_desktop(self):
+        # After both marked forms are refused, a bare `search .` printing
+        # nothing is a real answer wherever kdotool still answers
+        # `get_desktop`: a desktop with no windows. The lost-answer retry
+        # -- built for versions that mark -- used to re-run it until the
+        # deadline turned that valid empty listing into PyGUITestError.
+        self.assertEqual(
+            self._ask(["search", "."], self.NO_IDS, self.NO_END, "", "1\n"), ""
+        )
+        self.assertEqual(self.asked[2:], [("search", "."), ("get_desktop",)])
+
+    def test_a_kdotool_that_never_answers_is_an_error(self):
+        # 0.1.0 on Plasma 6.6 prints nothing for every command and exits 0,
+        # which read as a desktop with no windows on it.
+        for argv, answers in (
+            (["search", "."], [""]),
+            (["getwindowgeometry", "{aaa-1}"], ["Window {aaa-1}\n"]),
+            (["getactivewindow"], [""]),
+            (["search", "."], [self.NO_IDS, self.NO_END, ""]),
+        ):
+            with self.subTest(argv=argv, answers=answers):
+                with self.assertRaisesRegex(PyGUITestError, "no complete answer in 5s"):
+                    self._ask(argv, *answers, timeout=5.0)
+                self.assertEqual(len(self.asked), 5)
+
+    def test_an_action_runs_once_as_given(self):
+        for argv in (
+            ["windowactivate", "{aaa-1}"],
+            ["windowmove", "{aaa-1}", "10", "20"],
+            ["windowclose", "{aaa-1}"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._ask(argv, ""), "")
+                self.assertEqual(self.asked, [tuple(argv)])
+
+    def test_any_other_failure_is_raised_at_once(self):
+        for argv in (["search", "."], ["getactivewindow"], ["windowclose", "{a}"]):
+            with self.subTest(argv=argv):
+                with self.assertRaisesRegex(PyGUITestError, "Plasma 6 required"):
+                    self._ask(argv, (1, "", "Plasma 6 required"))
+                self.assertEqual(len(self.asked), 1)
+
+    def test_the_timeout_covers_all_the_asking(self):
+        from pyguitest.backends import windows
+
+        given = []
+
+        def run(asked, timeout, **kwargs):
+            given.append(timeout)
+            if len(given) == 3:
+                raise subprocess.TimeoutExpired(asked, timeout)
+            return subprocess.CompletedProcess(asked, 0, "", "")
+
+        with (
+            mock.patch.object(windows.subprocess, "run", side_effect=run),
+            mock.patch.object(
+                windows.time, "monotonic", side_effect=[100.0, 102.0, 104.5]
+            ),
+            self.assertRaisesRegex(PyGUITestError, "no complete answer in 5s"),
+        ):
+            windows.run_kdotool(["kdotool", "search", "."], timeout=5.0)
+        self.assertEqual(given, [5.0, 3.0, 0.5])
+
+    def test_a_kdotool_that_hangs_is_said_to_have_timed_out(self):
+        with self.assertRaisesRegex(PyGUITestError, "timed out"):
+            self._ask(["search", "."], subprocess.TimeoutExpired(["kdotool"], 30.0))
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_missing_kdotool_stays_an_oserror(self):
+        with self.assertRaises(FileNotFoundError):
+            self._ask(["search", "."], FileNotFoundError("kdotool"))
 
 
 class TestHyprlandLuaDispatch(unittest.TestCase):
@@ -2718,6 +3039,83 @@ class TestNiriDesktopRegion(unittest.TestCase):
 
     def test_no_outputs_is_none(self):
         self.assertIsNone(self._outputs({}).desktop_region())
+
+
+class TestWindowOrderPutsTheFocusedWindowLast(unittest.TestCase):
+    """The ordering `find_window` reads off the tail, on every backend here.
+
+    `Session.find_window` returns the *last* match as the topmost, and none
+    of these three publishes a stacking order to answer that from.
+    """
+
+    @staticmethod
+    def _sway_tree(*views):
+        """A bare tree holding exactly `views`, no fixture windows."""
+        return {
+            "id": 1,
+            "name": "root",
+            "nodes": [
+                {
+                    "id": 2,
+                    "name": "HDMI-1",
+                    "nodes": list(views),
+                    "floating_nodes": [],
+                }
+            ],
+            "floating_nodes": [],
+        }
+
+    def test_sway_moves_the_focused_view_last(self):
+        front = {**_sway_view(71, "Editor"), "focused": True}
+        back = _sway_view(72, "Editor")
+        gui = SwayBackend(FakeSway(tree=self._sway_tree(front, back)))
+        self.assertEqual([w.handle for w in gui.windows()], [72, 71])
+
+    def test_sway_keeps_tree_order_with_nothing_focused(self):
+        gui = SwayBackend(
+            FakeSway(tree=self._sway_tree(_sway_view(71, "a"), _sway_view(72, "b")))
+        )
+        self.assertEqual([w.handle for w in gui.windows()], [71, 72])
+
+    def test_hyprland_moves_only_the_focused_client(self):
+        clients = [
+            {**HYPR_CLIENTS[0], "address": "0x1", "focusHistoryID": 0},
+            {**HYPR_CLIENTS[0], "address": "0x2", "focusHistoryID": 1},
+            {**HYPR_CLIENTS[0], "address": "0x3", "focusHistoryID": 2},
+        ]
+        gui = HyprlandBackend(FakeHyprland(clients=clients))
+        self.assertEqual([w.handle for w in gui.windows()], ["0x2", "0x3", "0x1"])
+
+    def test_hyprland_keeps_its_own_order_when_no_client_claims_focus(self):
+        # -1 is a client never focused; a missing field is an older Hyprland.
+        clients = [
+            {**HYPR_CLIENTS[0], "address": "0x1", "focusHistoryID": -1},
+            {**HYPR_CLIENTS[0], "address": "0x2"},
+        ]
+        clients[1].pop("focusHistoryID", None)
+        gui = HyprlandBackend(FakeHyprland(clients=clients))
+        self.assertEqual([w.handle for w in gui.windows()], ["0x1", "0x2"])
+
+    def test_kdotool_moves_the_active_window_last(self):
+        from pyguitest.backends.windows import KdotoolBackend
+
+        answers = dict(KDOTOOL)
+        answers[("kdotool", "getactivewindow")] = "{aaa-1}\n"
+        gui = KdotoolBackend(runner=lambda argv: answers.get(tuple(argv), ""))
+        self.assertEqual([w.handle for w in gui.windows()], ["{bbb-2}", "{aaa-1}"])
+
+    def test_kdotool_keeps_kwin_order_when_the_active_read_fails(self):
+        # Best-effort like _chained: an ordering read is not worth failing
+        # the listing over.
+        from pyguitest.backends.windows import KdotoolBackend
+
+        def runner(argv):
+            if argv == ["kdotool", "getactivewindow"]:
+                raise PyGUITestError("boom")
+            return KDOTOOL.get(tuple(argv), "")
+
+        gui = KdotoolBackend(runner=runner)
+        self.assertEqual([w.handle for w in gui.windows()], ["{aaa-1}", "{bbb-2}"])
 
 
 if __name__ == "__main__":

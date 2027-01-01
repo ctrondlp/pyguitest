@@ -22,7 +22,14 @@ from collections import namedtuple
 from ..capabilities import Capability, CapabilitySet
 from ..errors import CapabilityUnsupported, PyGUITestError, WindowNotFound
 from ..ipc import DEFAULT_TIMEOUT
-from .base import GUIBackend, Screen, Window, layout_region, rect_contains
+from .base import (
+    GUIBackend,
+    Screen,
+    Window,
+    focused_last,
+    layout_region,
+    rect_contains,
+)
 
 __all__ = [
     "SwayBackend",
@@ -177,9 +184,18 @@ class SwayBackend(_WindowBackend):
         )
 
     def windows(self):
-        """Every open window."""
+        """Every open window, the focused one last.
+
+        `Session.find_window` returns the *last* match as the topmost, and
+        the tree walk answers in layout order, which says nothing about
+        that. Sway publishes no stacking order, so the focused view goes to
+        the end and the rest keep tree order, as `NiriBackend` and
+        `CosmicBackend` do.
+        """
         self.require(Capability.WINDOW_LIST)
-        return [self._window(n) for n in self._views(self.transport.get_tree())]
+        views = self._views(self.transport.get_tree())
+        ordered = focused_last(views, lambda node: bool(node.get("focused")))
+        return [self._window(n) for n in ordered]
 
     def geometry(self, window):
         """A window's (x, y, width, height) in screen coordinates."""
@@ -719,9 +735,20 @@ class HyprlandBackend(_WindowBackend):
         )
 
     def windows(self):
-        """Every open window."""
+        """Every open window, the focused one last.
+
+        `Session.find_window` returns the *last* match as the topmost.
+        Hyprland publishes `focusHistoryID`, 0 being the client focused most
+        recently, so that one goes to the end and the rest keep the order
+        `hyprctl clients` gave them. Only that one is moved: how recently
+        the others were focused is not the order they are stacked in. A
+        Hyprland that omits the field gets its own order back.
+        """
         self.require(Capability.WINDOW_LIST)
-        return [self._window(c) for c in self.transport.clients()]
+        ordered = focused_last(
+            self.transport.clients(), lambda c: c.get("focusHistoryID") == 0
+        )
+        return [self._window(c) for c in ordered]
 
     def geometry(self, window):
         """A window's (x, y, width, height) in screen coordinates."""
@@ -1180,13 +1207,13 @@ class NiriBackend(_WindowBackend):
     def _focus_last(records):
         """`records` with the focused one moved to the end, stably.
 
-        The one copy of the ordering rule. niri's IPC publishes no stacking
-        order -- its window list comes back by id -- but it does publish
-        `is_focused`, and `windows()`' docstring explains at length why that
-        is the order this backend answers in. The sort is stable, so the
-        rest keep the order niri gave.
+        Routed through `base.focused_last`, which holds the one copy of the
+        ordering rule. niri's IPC publishes no stacking order -- its window
+        list comes back by id -- but it does publish `is_focused`, and
+        `windows()`' docstring explains at length why that is the order this
+        backend answers in.
         """
-        return sorted(records, key=lambda record: bool(record.get("is_focused")))
+        return focused_last(records, lambda record: bool(record.get("is_focused")))
 
     def _records(self):
         """The window records niri reports, or a typed refusal.
@@ -1722,6 +1749,232 @@ class NiriBackend(_WindowBackend):
         return found
 
 
+_KDOTOOL_NAMES = frozenset({"getwindowname", "getwindowclassname"})
+
+_KDOTOOL_READS = _KDOTOOL_NAMES | {"getwindowgeometry", "getwindowpid"}
+
+_KDOTOOL_END = ("get_desktop", "get_desktop")
+"""Commands chained after a question so that a complete answer says so.
+
+Results arrive in the order the script sent them, so having these means
+having everything before them. Two, because a window can be titled with a
+bare number, which on its own reads exactly like one of them. A window titled
+with the current desktop's own number still can: lose only the last marker,
+and its title is taken for the first. That leaves no title at all, which is
+also what a window that has gone looks like, so `run_kdotool` checks which.
+"""
+
+_KDOTOOL_ENDED = re.compile(r"(?<![^\n])([0-9]+)\n\1\n\Z")
+
+_KDOTOOL_NOTHING_FOCUSED = ("No such object path", "of null")
+"""What kdotool's stderr says when no window is active: to 0.2.3, then 0.3.0.
+
+Its script reads a property of the null active window and dies. 0.3.0 passes
+that error on; before it, KWin has already dropped the dead script by the
+time kdotool asks for it to be stopped.
+"""
+
+
+def _kdotool_phrasings(argv):
+    """The ways to put `argv` to kdotool, best first, ending with it as given.
+
+    All but the last end in `_KDOTOOL_END`. `search` prints nothing unless
+    it is the last command, so the ids it found have to be asked for:
+    `getwindowid` sends one result a window but arrived in 0.2.2, and
+    `getwindowgeometry` sends three, each one more that can be lost.
+    """
+    command = argv[1] if len(argv) > 1 else ""
+    if command == "search":
+        return [
+            [*argv, "getwindowid", "%@", *_KDOTOOL_END],
+            [*argv, "getwindowgeometry", "%@", *_KDOTOOL_END],
+            list(argv),
+        ]
+    if command in _KDOTOOL_READS:
+        return [[*argv, *_KDOTOOL_END], list(argv)]
+    return [list(argv)]
+
+
+def _bare_answer(result, has_answer, markers_rejected, believed, left):
+    """The bare phrasing's verdict: ``(answer_or_None, believed)``.
+
+    None keeps `run_kdotool` retrying. A bare command cannot mark
+    completeness, so its empty success is one of two things: a real answer
+    (an empty desktop's `search .`, which used to retry until the deadline
+    turned a valid empty listing into PyGUITestError), or the
+    0.1.0-on-Plasma-6.6 liar that prints nothing for every command.
+    `_answers_get_desktop` tells them apart, asked once per call rather
+    than once per retry -- `believed` is that cached verdict, threaded
+    back to the caller's loop.
+    """
+    if result.stdout or not has_answer:
+        return result.stdout, believed
+    if markers_rejected:
+        if believed is None:
+            believed = _answers_get_desktop(left)
+        if believed:
+            return result.stdout, believed
+    return None, believed
+
+
+def _answers_get_desktop(timeout):
+    """Whether this kdotool prints anything at all for `get_desktop`.
+
+    The legacy path's lie detector: 0.1.0 on Plasma 6.6 exits 0 having
+    printed nothing, for every command -- which made an empty `search .`
+    read as a desktop with no windows -- while every vintage that answers
+    anything answers `get_desktop`, windows or none. So a marker-less empty
+    success is believed exactly when this prints, and the known liar keeps
+    the retry-then-PyGUITestError it always earned.
+    """
+    try:
+        result = subprocess.run(
+            ["kdotool", "get_desktop"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=max(timeout, 0.1),
+        )
+    except Exception:  # noqa: BLE001 - an unanswerable probe proves nothing
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def run_kdotool(argv, timeout=DEFAULT_TIMEOUT):
+    """Run a kdotool command and return its whole stdout, or raise.
+
+    kdotool's script sends each result back as a separate D-Bus call, and
+    before 0.3.0 kdotool printed whichever had arrived when KWin said the
+    script had run -- so an answer could come back empty, or cut short, with
+    exit 0 and nothing on stderr. That read as a desktop with no windows, a
+    window with no title, or a window that did not exist. A question is
+    therefore chained with `_KDOTOOL_END` and asked again until the end
+    arrives or `timeout` has passed. Not a number of attempts: a busy
+    machine loses one answer in four, and loses them in runs.
+
+    `getactivewindow` can take no marker, but needs none: it prints one line
+    or exits nonzero, so an empty answer is a lost one. Nothing being
+    focused is the empty string here rather than the failure kdotool makes
+    of it.
+
+    0.1.0 has no command that works as a marker, so there the question goes
+    out as given. Printing nothing at all is still asked again -- even an
+    untitled window prints its empty line -- but an answer cut short cannot
+    be told from a whole one.
+
+    Commands that act on a window are run once, as given. They print
+    nothing, so there is no answer to lose and nothing to tell a repeat from
+    a second action.
+
+    `timeout` covers all the asking, not each attempt. A missing kdotool is
+    the `OSError` subprocess raises; every other failure is `PyGUITestError`.
+    """
+    text = " ".join(argv)
+    phrasings = _kdotool_phrasings(argv)
+    active = argv[1:2] == ["getactivewindow"]
+    has_answer = active or len(phrasings) > 1
+    markers_rejected = False
+    empty_believable = None
+    deadline = time.monotonic() + timeout
+    left = timeout
+    while left > 0:
+        try:
+            result = subprocess.run(
+                phrasings[0],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=left,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if left < timeout:
+                break
+            raise PyGUITestError(f"{text} timed out") from exc
+        left = deadline - time.monotonic()
+        if result.returncode != 0:
+            if len(phrasings) > 1 and "Unknown command" in result.stderr:
+                # The marked phrasings are what let a lost answer be told
+                # from an empty one, so once they are rejected the bare
+                # command's word has to be final -- see the single-phrasing
+                # branch below.
+                markers_rejected = True
+                del phrasings[0]
+                continue
+            if active and any(
+                sign in result.stderr for sign in _KDOTOOL_NOTHING_FOCUSED
+            ):
+                return ""
+            raise PyGUITestError(
+                f"{text} failed ({result.returncode}): "
+                f"{result.stderr.strip() or 'no output'}"
+            )
+        if len(phrasings) == 1:
+            answer, empty_believable = _bare_answer(
+                result, has_answer, markers_rejected, empty_believable, left
+            )
+            if answer is not None:
+                return answer
+            continue
+        ended = _KDOTOOL_ENDED.search(result.stdout)
+        if ended is None:
+            continue
+        answer = result.stdout[: ended.start()]
+        if not answer and argv[1] in _KDOTOOL_NAMES:
+            # Gone, or its name was taken for a marker: see `_KDOTOOL_END`.
+            # Only an open window has a geometry, and that is never a number.
+            if left <= 0:
+                break
+            if run_kdotool([argv[0], "getwindowgeometry", argv[2]], timeout=left):
+                left = deadline - time.monotonic()
+                continue
+        if argv[1] == "search":
+            ids = re.findall(r"^(?:Window )?(\{\S+\})$", answer, re.MULTILINE)
+            return "".join(f"{handle}\n" for handle in ids)
+        return answer
+    raise PyGUITestError(
+        f"{text} gave no complete answer in {timeout:g}s, though kdotool "
+        "reported success each time it was asked. Versions before 0.3.0 can "
+        "lose an answer, and 0.1.0 prints none at all on Plasma 6.6"
+    )
+
+
+def kdotool_active_last(rows, runner, handle_of):
+    """`rows` with the active window's last, through one extra kdotool spawn.
+
+    The `base.focused_last` contract, fed by `kdotool getactivewindow`
+    because `kdotool search` answers in KWin's own order, which says nothing
+    about stacking. One copy for both callers (`KdotoolBackend.windows` and
+    kwinevents' `_matching_windows`), so the two kdotool paths cannot order
+    two same-titled windows differently. Skipped outright for fewer than two
+    rows -- the spawn costs real time on `find_window`'s polling hot path
+    and a one-window listing has nothing to decide -- and best-effort like
+    `_chained`: a listing is not worth failing over an ordering read, so any
+    error leaves KWin's order standing.
+    """
+    if len(rows) < 2:
+        return rows
+    try:
+        active = (runner(["kdotool", "getactivewindow"]) or "").strip()
+    except Exception:  # noqa: BLE001 - best-effort; the order degrades
+        return rows
+    if not active:
+        return rows
+    return focused_last(rows, lambda row: handle_of(row) == active)
+
+
+def _kdotool_pid(text):
+    """Return the process id `getwindowpid` printed, or None if it had none.
+
+    KWin answers 0 or -1 for a window whose process it does not know, such as
+    an X11 one that never set `_NET_WM_PID`.
+    """
+    try:
+        pid = int(text or "")
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
 class KdotoolBackend(_WindowBackend):
     """KDE Plasma, via kdotool.
 
@@ -1738,27 +1991,12 @@ class KdotoolBackend(_WindowBackend):
 
     def _run(self, argv):
         """Run `argv` and return stdout, raising if it fails or hangs."""
-        try:
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=DEFAULT_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise PyGUITestError(f"{' '.join(argv)} timed out") from exc
-        if result.returncode != 0:
-            raise PyGUITestError(
-                f"{' '.join(argv)} failed ({result.returncode}): "
-                f"{result.stderr.strip() or 'no output'}"
-            )
-        return result.stdout
+        return run_kdotool(argv)
 
     @property
     def capabilities(self):
-        """Window control minus pid lookup, outputs, and events."""
-        return CapabilitySet(_COMMON - {Capability.WINDOW_PID, Capability.SCREEN_INFO})
+        """Window control minus outputs and events."""
+        return CapabilitySet(_COMMON - {Capability.SCREEN_INFO})
 
     def _name_of(self, handle):
         """Return the title of the window with this handle, or "".
@@ -1784,9 +2022,10 @@ class KdotoolBackend(_WindowBackend):
         return [line.strip() for line in output.splitlines() if line.strip()]
 
     def windows(self):
-        """Every open window.
+        """Every open window, the focused one last.
 
-        Three subprocess spawns for the whole listing, not 1 + 2N: each
+        Five questions for the whole listing, not 2 + 3N -- and five
+        subprocess spawns, unless `run_kdotool` has to ask one again: each
         kdotool invocation is a fork/exec plus KWin's D-Bus scripting round
         trip (~50-200ms), so reading every window's title and class with
         its own call made a 10-toplevel listing cost ~21 spawns and 1-4
@@ -1803,38 +2042,75 @@ class KdotoolBackend(_WindowBackend):
             return []
         titles = self._chained(handles, "getwindowname")
         app_ids = self._chained(handles, "getwindowclassname")
+        pids = self._chained(handles, "getwindowpid")
         if titles is None:
             titles = [self._name_of(handle) for handle in handles]
         if app_ids is None:
             app_ids = [self._app_id_of(handle) for handle in handles]
+        if pids is None:
+            pids = [self._pid_of(handle) for handle in handles]
+        else:
+            pids = [_kdotool_pid(text) for text in pids]
+        # A fifth spawn where the listing holds a choice to make, because
+        # `find_window` returns the *last* match as the topmost and
+        # `kdotool search` answers in KWin's own order -- see
+        # `kdotool_active_last` for the guard and the degradation.
+        rows = kdotool_active_last(
+            list(zip(handles, titles, app_ids, pids, strict=True)),
+            self._runner,
+            lambda row: row[0],
+        )
         return [
-            Window(handle=handle, backend=self, title=title, app_id=app_id)
-            for handle, title, app_id in zip(handles, titles, app_ids, strict=True)
+            Window(handle=handle, backend=self, title=title, app_id=app_id, pid=pid)
+            for handle, title, app_id, pid in rows
         ]
 
     def _chained(self, handles, command):
         """One field for every handle in a single invocation, or None.
 
-        `kdotool <command> <id> <command> <id> ...` -- the xdotool-style
-        chaining kdotool implements -- prints one line per command, in
-        order. The answer is trusted only when the line count matches the
-        handle count exactly: `splitlines()` unfiltered, so an empty title
-        keeps its (empty) line and its place. Anything else -- a title
-        carrying its own newline, a kdotool that answers differently, any
-        error at all -- is None, and the caller falls back to the
-        per-window reads this batch replaces, trading the speed back for
-        the old, known-correct shape rather than risking the fields of two
-        windows swapping.
+        `kdotool <command> <id> getwindowid <id> ...` -- the xdotool-style
+        chaining kdotool implements -- prints each command's lines in
+        order, and every window's field is followed by its own handle,
+        echoed back by `getwindowid`. That echo is the framing: the parse
+        walks the output taking everything up to each expected handle line
+        as that window's value, so a value carrying its own newline stays
+        whole, and a value that *looks* like another answer cannot shift
+        the fields of the windows after it. Counting lines could: the
+        marked invocation's terminator is the desktop number printed
+        twice, and a window titled exactly that number, met by a kdotool
+        old enough to lose the final answer, made the count come out right
+        with every later title moved up one window -- a silent
+        mis-assignment where this batch's whole contract is that the
+        fields cannot swap. A handle is a braced UUID minted per window,
+        so nothing a title can plausibly be; one that is anyway, or any
+        other shape surprise -- a missing echo, trailing lines, any error
+        at all -- is None, and the caller falls back to the per-window
+        reads this batch replaces, trading the speed back for the old,
+        known-correct shape.
         """
         argv = ["kdotool"]
         for handle in handles:
-            argv += [command, handle]
+            argv += [command, handle, "getwindowid", handle]
         try:
             output = self._runner(argv) or ""
         except Exception:  # noqa: BLE001 - best-effort; the fallback answers
             return None
-        values = [line.strip() for line in output.splitlines()]
-        if len(values) != len(handles):
+        lines = output.splitlines()
+        values = []
+        start = 0
+        for handle in handles:
+            # kdotool prints some window answers bare and some as
+            # "Window {id}" -- `_run_kdotool`'s search normalizer already
+            # accepts both spellings, so the echo does here too.
+            echoes = (handle, f"Window {handle}")
+            for index in range(start, len(lines)):
+                if lines[index].strip() in echoes:
+                    values.append("\n".join(lines[start:index]).strip())
+                    start = index + 1
+                    break
+            else:
+                return None
+        if any(line.strip() for line in lines[start:]):
             return None
         return values
 
@@ -1874,6 +2150,7 @@ class KdotoolBackend(_WindowBackend):
             backend=self,
             title=self._name_of(handle),
             app_id=self._app_id_of(handle),
+            pid=self._pid_of(handle),
         )
 
     def is_window_viewable(self, window):
@@ -1941,6 +2218,13 @@ class KdotoolBackend(_WindowBackend):
             ).strip()
         except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
             return ""
+
+    def _pid_of(self, handle):
+        """Return the process id of the window with this handle, or None."""
+        try:
+            return _kdotool_pid(self._runner(["kdotool", "getwindowpid", handle]))
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+            return None
 
 
 def for_compositor(compositor):

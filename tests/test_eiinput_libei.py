@@ -44,6 +44,10 @@ class LibeiIntegrationTestCase(unittest.TestCase):
             )
         if not (ei.is_available() and eis.is_available()):
             raise unittest.SkipTest("native libei/libeis are not installed")
+        # Absent before python-libei 0.8.5.
+        reason = getattr(ei, "unusable_reason", lambda: None)()
+        if reason is not None:
+            raise unittest.SkipTest(reason)
         # liboeffis is deliberately NOT required: eiinput.py negotiates the
         # portal itself over Gio and never imports oeffis at all.
 

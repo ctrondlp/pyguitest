@@ -71,6 +71,7 @@ def token_label(*subauthorities):
     label = ctypes.create_string_buffer(ctypes.sizeof(ctypes.c_void_p) + 4)
     pointer = ctypes.cast(label, ctypes.POINTER(ctypes.c_void_p))
     pointer[0] = ctypes.cast(sid, ctypes.c_void_p).value
+    label.sid = sid  # the label holds only its address, which keeps nothing alive
     return label
 
 
@@ -1009,6 +1010,7 @@ class TestTheForegroundIntegrityProbe(unittest.TestCase):
             if buffer is None or self.read_fails:
                 return 0
             ctypes.memmove(buffer, label, ctypes.sizeof(label))
+            self.label = label  # the copy points at this one's SID
             return 1
 
         def _close(self, handle):

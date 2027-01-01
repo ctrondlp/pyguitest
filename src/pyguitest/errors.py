@@ -269,6 +269,14 @@ class ElementNotActionable(PyGUITestError):
     there, only the coordinate-free path does not. On Windows it is a UIA
     element publishing none of the Invoke, Toggle or LegacyIAccessible
     patterns, which leaves no accessible action to perform either.
+
+    An element whose rectangle puts the point to click *outside the desktop*
+    raises it too (macOS reports a text area's whole document -- see
+    Session.click_element); the message says which it was.
+
+    A *disabled* control is not this: it has an action and refuses it, which
+    is `CapabilityUnsupported` for `Capability.ELEMENT_ACTION` on every
+    platform.
     """
 
     def __init__(self, role: str, name: str, reason: str | None = None) -> None:

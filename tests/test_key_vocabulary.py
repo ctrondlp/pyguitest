@@ -150,6 +150,54 @@ class TestEveryBackendKnowsTheDocumentedNames(unittest.TestCase):
                 refused.add(name)
         self.assertEqual(refused, set(KEYS_NO_STANDARD_KEYBOARD_EMITS))
 
+    def test_ydotool_translates_every_documented_name(self):
+        """The ydotool bridge, held to the same vocabulary as uinput's."""
+        from pyguitest.backends.input import _ydotool_key_code
+
+        for name in VOCABULARY:
+            if name in KEYS_NO_STANDARD_KEYBOARD_EMITS:
+                continue
+            with self.subTest(key=name):
+                try:
+                    code = _ydotool_key_code(name)
+                except ValueError as exc:
+                    self.fail(
+                        f"{name!r} is documented but ydotool cannot resolve it: {exc}"
+                    )
+                self.assertTrue(code.isdigit())
+
+    def test_the_ydotool_names_cover_every_name_uinput_translates(self):
+        """A name uinput's table translates is one ydotool's translates too."""
+        from pyguitest.backends.input import _YDOTOOL_KEYSYM_NAMES
+        from pyguitest.backends.uinput import _KEYSYM_NAMES
+
+        self.assertEqual(sorted(set(_KEYSYM_NAMES) - set(_YDOTOOL_KEYSYM_NAMES)), [])
+
+    def test_ydotool_codes_agree_with_uinput_about_which_key_each_name_is(self):
+        """The two evdev tables name the same physical key, code for code.
+
+        ydotool's table restates uinput's keysym corrections (print is SYSRQ,
+        prior is PAGEUP, menu is COMPOSE) as bare numbers, because importing
+        evdev from the tool backend would make a kernel-bindings package a
+        requirement of a subprocess wrapper. Numbers drift silently -- the
+        name tests above stay green while a wrong code presses a different
+        key -- so wherever evdev is importable, each ydotool code is checked
+        against the key uinput's rules resolve the same name to.
+        """
+        try:
+            from evdev import ecodes
+        except ImportError:
+            self.skipTest("python-evdev is not installed")
+        from pyguitest.backends.input import _YDOTOOL_KEYSYM_NAMES
+        from pyguitest.backends.uinput import _KEYSYM_NAMES
+
+        for name, code in _YDOTOOL_KEYSYM_NAMES.items():
+            with self.subTest(key=name):
+                # uinput's own resolution rule: the correction table first,
+                # then the KEY_<NAME> fallback.
+                key = "KEY_" + _KEYSYM_NAMES.get(name, name).upper()
+                self.assertEqual(int(code), ecodes.ecodes[key])
+
     def test_the_modifier_table_names_keys_each_backend_can_press(self):
         """`send_keys("#(a)")` presses whatever `MODIFIER_KEYS` names.
 
@@ -287,6 +335,25 @@ class TestOneExceptionTypePerFailureKind(unittest.TestCase):
         backend._ecodes = ecodes
         with self.assertRaises(ValueError):
             backend._keycode(self.UNKNOWN)
+
+    def test_a_key_no_ordinary_keyboard_sends_is_unsupported_not_unknown(self):
+        """`{HEL}` and `{Help}` are one key, and it is not a typo."""
+        from pyguitest.backends.input import _ydotool_key_code
+
+        resolvers = {"ydotool": _ydotool_key_code}
+        modules = uinput._evdev()  # None where the optional extra is absent
+        if modules is not None:
+            backend = object.__new__(uinput.UinputBackend)
+            backend._ecodes = modules[2]
+            resolvers["uinput"] = backend._keycode
+        for name, resolve in resolvers.items():
+            for key in (*sorted(KEYS_NO_STANDARD_KEYBOARD_EMITS), "BRE", "CAN", "HEL"):
+                with self.subTest(backend=name, key=key):
+                    with self.assertRaises(CapabilityUnsupported):
+                        resolve(key)
+            with self.subTest(backend=name, key=self.UNKNOWN):
+                with self.assertRaises(ValueError):
+                    resolve(self.UNKNOWN)
 
     def test_no_key_event_backend_raises_the_bare_base_class(self):
         """The shape eiinput had: a failure neither documented type covers.

@@ -136,6 +136,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "focused",
             "focus_tracking_works",
             "element_at",
+            "pointer_reaches",
             "extents",
             "tree_items",
             "row_values",

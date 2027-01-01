@@ -335,8 +335,10 @@ class TestDebugData(unittest.TestCase):
             "unusable_reason": "this libei segfaults on teardown",
         }
         text = _format_debug(data)
-        self.assertIn("libei 1.4.0", text)
-        self.assertIn("eiinput withheld", text)
+        self.assertRegex(
+            text,
+            r"libei +1\.4\.0 -- eiinput withheld: this libei segfaults on teardown",
+        )
 
     def test_format_debug_says_nothing_about_a_libei_that_is_absent(self):
         data = _debug_data(_FakeGui(_environment()))

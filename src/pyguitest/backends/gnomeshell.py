@@ -32,7 +32,7 @@ from ..errors import (
 )
 from . import displayconfig
 from . import portalrequest as _portalrequest
-from .base import GUIBackend, Screen, Window
+from .base import GUIBackend, Screen, Window, focused_last
 from .windows import WindowEvent
 
 __all__ = ["GnomeShellBackend", "available"]
@@ -110,6 +110,12 @@ class GnomeShellBackend(GUIBackend):
                 "pulls in the same dependency this needs (see README)"
             )
         self._Gio, self._GLib = modules
+        self._stacking_listed = None
+        """Whether the loaded extension lists windows in stacking order.
+
+        None until `_lists_by_stacking` asks the running instance, then
+        its cached answer: the loaded code cannot change mid-session (a
+        replaced extension loads at the next login), so one probe holds."""
         self._display_proxy = None
         """Mutter's DisplayConfig, built on first screens() call.
 
@@ -443,9 +449,52 @@ class GnomeShellBackend(GUIBackend):
         )
 
     def windows(self):
-        """Every open window."""
+        """Every open window, bottom-to-top where the extension can say.
+
+        The order is load-bearing: `find_window` returns the *last* match as
+        the topmost (see `find_windows`), and `list_all_windows()` inside the
+        extension answers in Mutter's internal order, which says nothing
+        about stacking -- so two same-titled windows resolved to an arbitrary
+        one here while X11, Windows, macOS, COSMIC and niri resolved to the
+        front one. The extension's own `ListWindows` now answers in stacking
+        order (bottom-to-top, the same `sort_windows_by_stacking` its
+        `WindowAtPoint` already relies on), and where the running instance
+        confirms that (`_lists_by_stacking`) the answer is kept exactly as
+        given: moving the focused window last over a real stacking order
+        *broke* it in the one corner it differed -- an always-on-top window
+        rightly lists after a focused one below it, and the move put the
+        focused one on top, so `find_window` and `window_at` named two
+        different windows for one title. The `focused` field, which every
+        extension vintage carries at the same tuple index (it sits *before*
+        the appended wm_class, see `_window`), is the cover for everything
+        that cannot confirm: an already-deployed extension predating the
+        sort, and a Mutter too old for `sort_windows_by_stacking`, where
+        the new extension itself falls back to internal order and answers
+        False. The move is stable, so nothing else reorders.
+        """
         self.require(Capability.WINDOW_LIST)
-        return [self._window(raw) for raw in self._list_windows()]
+        raws = self._list_windows()
+        if not self._lists_by_stacking():
+            raws = focused_last(raws, lambda raw: bool(raw[8]))
+        return [self._window(raw) for raw in raws]
+
+    def _lists_by_stacking(self):
+        """Whether the loaded extension's ListWindows is in stacking order.
+
+        Asked of the running instance, once, because nothing else can say:
+        the files on disk are not the loaded code (a replaced extension
+        loads at the next login), and the sort landed without a
+        version-name change. An extension without the `ListsByStacking`
+        method is one without the sort -- both arrived together -- and its
+        refusal answers the question the same way a False does.
+        """
+        if self._stacking_listed is None:
+            try:
+                (answer,) = self._call("ListsByStacking")
+            except (BackendUnavailable, ValueError):
+                answer = False
+            self._stacking_listed = bool(answer)
+        return self._stacking_listed
 
     def window_events(self, timeout=None):
         """Yield WindowEvents as the extension reports them.

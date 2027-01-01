@@ -242,6 +242,9 @@ class TestDeclaredKeyCapabilities(unittest.TestCase):
 
 class TestPointer(UinputTestCase):
     def test_absolute_motion_writes_both_axes_then_syncs(self):
+        self.gui.move_mouse(1, 1)
+        self.device.events.clear()
+        self.device.syncs = 0
         self.gui.move_mouse(100, 200)
         codes = [(c, v) for _, c, v in self.device.events]
         self.assertIn((0, 100), codes)  # ABS_X
@@ -261,15 +264,22 @@ class TestPointer(UinputTestCase):
         # click that follows to whatever was there before.
         self.gui.move_mouse(100, 200)
         self.device.events.clear()
+        self.device.syncs = 0
         self.gui.move_mouse(100, 200)
         self.assertEqual(self._motions(), [(101, 200), (100, 200)])
-        self.assertEqual(self.device.syncs, 3)
+        self.assertEqual(self.device.syncs, 2)
 
     def test_a_move_somewhere_else_is_one_motion(self):
         self.gui.move_mouse(100, 200)
         self.device.events.clear()
         self.gui.move_mouse(100, 201)
         self.assertEqual(self._motions(), [(100, 201)])
+
+    def test_the_first_move_steps_aside_wherever_it_goes(self):
+        # An earlier session's device may have left the pointer right there,
+        # and to Hyprland a move to where the pointer is counts as none.
+        self.gui.move_mouse(100, 200)
+        self.assertEqual(self._motions(), [(101, 200), (100, 200)])
 
     def test_the_first_move_to_the_origin_is_still_a_motion(self):
         # A new device's axes start at the declared value, 0 on both.

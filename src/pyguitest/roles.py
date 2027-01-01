@@ -31,9 +31,10 @@ class Role:
     RADIO_BUTTON = "radio button"
     LINK = "link"
     SWITCH = "switch"
-    """A GTK4 `GtkSwitch`, measured live (4.24.1). Qt has no equivalent --
-    a QCheckBox is `check box` there -- which is why this is new rather
-    than an existing role simply being found. Windows has no spelling for
+    """A GTK4 `GtkSwitch`, measured live from GTK 4.22; 4.20 and older
+    publish it as `check box`. Qt has no equivalent -- a QCheckBox is
+    `check box` there -- which is why this is new rather than an existing
+    role simply being found. Windows has no spelling for
     it: UIA's control-type table, which is total over the documented ids,
     maps nothing onto `switch`. A Mac has one -- an `AXCheckBox` whose
     subrole is `AXSwitch`, measured on macOS 26 with a real checkbox beside
@@ -223,20 +224,28 @@ class Role:
     that makes that worth insisting on."""
 
 
-_ALIASES = (frozenset({"push button", "button"}),)
-"""Groups of names that are the same role under different at-spi2 versions.
+_ALIASES = (frozenset({"push button", "button", "push button menu"}),)
+"""Groups of names one control answers to, depending on what is installed.
 
-at-spi2 renamed `ATSPI_ROLE_PUSH_BUTTON` to `ATSPI_ROLE_BUTTON`, keeping the
-integer (43) and the old symbol as an alias, and `atspi_role_get_name` follows
-the new nick. So the *number* never moved and the *string* did: 2.61.1 reports
-"button" and knows no role named "push button" at all, while older versions
-report "push button". Measured live on at-spi2-core 2.61.1 (Fedora 45), where
-`gui.button()` consequently matched none of gnome-calculator's thirty buttons.
+`button` is a rename: at-spi2 moved `ATSPI_ROLE_PUSH_BUTTON` to
+`ATSPI_ROLE_BUTTON`, keeping the integer (43) and the old symbol as an alias,
+and `atspi_role_get_name` follows the new nick. So the *number* never moved and
+the *string* did: 2.61.1 reports "button" and knows no role named "push button"
+at all, while older versions report "push button". Measured live on at-spi2-core
+2.61.1 (Fedora 45), where `gui.button()` consequently matched none of
+gnome-calculator's thirty buttons.
 
-This is not a toolkit or application quirk -- the role is produced by at-spi2
+That one is not a toolkit or application quirk -- the role is produced by at-spi2
 from the enum, so every application on a given version reports the same
 spelling whatever it was written in. dogtail met it first and its own
 `button()` accepts both, noting they are "represented by the same integer".
+
+`push button menu` is a role of its own (129), and is here because one widget
+reports either. A Qt button with a menu attached is `push button menu` on the
+Qt that Fedora 44 and FreeBSD package, and `push button` on the one PyPI
+ships: measured with the same application on each. So a script written against
+one missed the button on the other, and `gui.button("Open…")` never found
+KWrite's. The Windows and macOS backends call the same control a push button.
 
 Audited against every role name at-spi2 emits -- on 2.61.1 and again on
 2.62.1 (132 names) -- this is the only one of `Role`'s constants with no
@@ -248,11 +257,14 @@ see `Role.POPUP_MENU` and `MENU_ROLES`.
 
 _SPELLINGS = {name: group for group in _ALIASES for name in group}
 
-_CANONICAL = {"button": Role.PUSH_BUTTON}
+_CANONICAL = {
+    "button": Role.PUSH_BUTTON,
+    "push button menu": Role.PUSH_BUTTON,
+}
 """The one spelling `canonical_role` normalizes each alias group's other
 members to -- `Role`'s own constant, so a script written against
-`Role.PUSH_BUTTON` sees exactly that back from `Element.role`, never the
-other spelling, whichever this desktop's at-spi2 happens to report.
+`Role.PUSH_BUTTON` sees exactly that back from `Element.role`, never another
+spelling, whichever this desktop happens to report.
 """
 
 

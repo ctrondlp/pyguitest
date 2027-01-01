@@ -211,6 +211,8 @@ class FakeProxy:
 
     def __init__(self, windows=None, connection=None):
         self.windows = list(windows) if windows is not None else [_EDITOR, _BROWSER]
+        self.stacking = None
+        """ListsByStacking's answer; None = an extension too old to have it."""
         self._appears_after = None
         self._list_fails = False
         self._list_calls = 0
@@ -261,6 +263,11 @@ class FakeProxy:
         if later and self._appears_after is not None:
             windows.append(self._appears_after)
         return FakeReply((windows,))
+
+    def _ListsByStacking(self):
+        if self.stacking is None:
+            raise RuntimeError("Unknown method ListsByStacking")
+        return FakeReply((self.stacking,))
 
     def _index(self, wid):
         for i, window in enumerate(self.windows):
@@ -471,11 +478,43 @@ class TestAvailability(GnomeShellTestCase):
 class TestWindows(GnomeShellTestCase):
     def test_windows_lists_titles_and_pids(self):
         windows = self.gui.windows()
-        self.assertEqual([w.title for w in windows], ["Editor", "Browser"])
-        self.assertEqual(windows[0].pid, 100)
+        # The Editor is the focused fixture window, so it lists last -- the
+        # stacking-like order find_window reads off the tail.
+        self.assertEqual([w.title for w in windows], ["Browser", "Editor"])
+        self.assertEqual(windows[-1].pid, 100)
 
     def test_geometry(self):
-        self.assertEqual(self.gui.geometry(self.gui.windows()[1]), (800, 0, 400, 600))
+        self.assertEqual(self.gui.geometry(self.gui.windows()[0]), (800, 0, 400, 600))
+
+    def test_the_focused_window_lists_last_on_an_old_extension_too(self):
+        # The `focused` field sits at index 8 in both tuple shapes -- before
+        # the appended wm_class -- so the ordering holds against an
+        # extension that predates the stacking sort (and the wm_class
+        # field) entirely.
+        self.proxy.windows = [
+            (1, 100, "Editor", 0, 0, 800, 600, False, True),
+            (2, 200, "Browser", 800, 0, 400, 600, False, False),
+        ]
+        self.assertEqual([w.title for w in self.gui.windows()], ["Browser", "Editor"])
+
+    def test_a_stacking_answer_is_not_reordered_by_focus(self):
+        # An always-on-top window rightly lists after a focused one below
+        # it. The focused-last move exists to cover what cannot answer in
+        # stacking order -- an older extension, or a Mutter without
+        # sort_windows_by_stacking, where ListsByStacking answers False --
+        # and applied over a real stacking answer it put the focused
+        # window on top, so find_window and window_at named two different
+        # windows for one title.
+        self.proxy.stacking = True
+        self.proxy.windows = [
+            (1, 100, "Editor", 0, 0, 800, 600, False, True, "ed"),
+            (2, 200, "Editor", 800, 0, 400, 600, False, False, "ed"),
+        ]
+        self.assertEqual([w.handle for w in self.gui.windows()], [1, 2])
+        # And asked of the running instance exactly once.
+        self.gui.windows()
+        probes = [method for method, _ in self.proxy.calls]
+        self.assertEqual(probes.count("ListsByStacking"), 1)
 
     def test_geometry_for_unknown_window_raises(self):
         with self.assertRaises(WindowNotFound):
@@ -508,7 +547,7 @@ class TestWindows(GnomeShellTestCase):
 
     def test_geometry_still_works_when_the_extension_sends_wm_class(self):
         self.proxy.windows = [(*_EDITOR, "gedit"), (*_BROWSER, "firefox")]
-        window = self.gui.windows()[1]
+        window = self.gui.windows()[0]
         self.assertEqual(self.gui.geometry(window), (800, 0, 400, 600))
 
     def test_activating_a_window_does_not_drop_its_app_id(self):
@@ -527,12 +566,12 @@ class TestWindows(GnomeShellTestCase):
 
 class TestPlacement(GnomeShellTestCase):
     def test_move_window_touches_only_position(self):
-        window = self.gui.windows()[0]
+        window = next(w for w in self.gui.windows() if w.title == "Editor")
         self.gui.move_window(window, 50, 60)
         self.assertEqual(self.gui.geometry(window), (50, 60, 800, 600))
 
     def test_resize_window_touches_only_size(self):
-        window = self.gui.windows()[0]
+        window = next(w for w in self.gui.windows() if w.title == "Editor")
         self.gui.resize_window(window, 500, 400)
         self.assertEqual(self.gui.geometry(window), (0, 0, 500, 400))
 
@@ -552,7 +591,7 @@ class TestPlacement(GnomeShellTestCase):
             self.gui.move_window(9999, 0, 0)
 
     def test_activate_window(self):
-        window = self.gui.windows()[1]
+        window = next(w for w in self.gui.windows() if w.title == "Browser")
         self.gui.activate_window(window)
         self.assertEqual(self.gui.active_window().title, "Browser")
 
@@ -586,7 +625,7 @@ class TestPlacement(GnomeShellTestCase):
             self.gui.is_window_maximized(9999)
 
     def test_close_asks_the_extension_and_the_window_goes(self):
-        window = self.gui.windows()[0]
+        window = next(w for w in self.gui.windows() if w.title == "Editor")
         self.gui.close_window(window)
         self.assertNotIn("Editor", [w.title for w in self.gui.windows()])
 
@@ -600,7 +639,7 @@ class TestPlacement(GnomeShellTestCase):
         self.assertIsNone(self.gui.window_at(5000, 5000))
 
     def test_hit_test_skips_minimized_windows(self):
-        window = self.gui.windows()[0]
+        window = next(w for w in self.gui.windows() if w.title == "Editor")
         self.gui.minimize_window(window)
         self.assertIsNone(self.gui.window_at(50, 50))
 
@@ -1227,7 +1266,10 @@ class TestWindowEvents(GnomeShellTestCase):
             (3, 300, "Untitled Document", 0, 0, 800, 600, False, False),
         ]
         found = self.gui.wait_for_window("Untitled Document")
-        self.assertEqual(found.handle, 3)
+        # Window 1 is focused, so the ordering moves it last and the tail
+        # names the top window -- which is exactly the window find_window
+        # should hand back for an ambiguous title.
+        self.assertEqual(found.handle, 1)
         self.assertEqual(self.connection.subscriptions, {})
 
     def test_wait_for_window_picks_up_a_new_matching_window(self):

@@ -44,15 +44,15 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import subprocess
+import inspect
 import time
 from importlib import resources
 
 from ..capabilities import Capability, CapabilitySet
-from ..errors import BackendUnavailable
+from ..errors import BackendUnavailable, PyGUITestError
 from . import portalrequest as _portalrequest
 from .base import GUIBackend, Window
-from .windows import WindowEvent
+from .windows import WindowEvent, kdotool_active_last, run_kdotool
 
 __all__ = ["KWinEventsBackend", "available"]
 
@@ -202,6 +202,31 @@ def available():
     return _portalrequest.available()
 
 
+def _accepting_timeout(runner):
+    """`runner`, callable with the `timeout=` keyword the native runner takes.
+
+    The injected-runner seam predates `timeout=`: a runner written for the
+    one-argument shape is still a valid injection, so it is adapted here
+    (dropping the keyword, since a test's canned answers have no deadline to
+    bound) rather than required to grow a parameter it never reads. One that
+    already accepts it -- positionally, by keyword, or via `**kwargs` --
+    passes through untouched, native runner included. An uninspectable
+    callable is passed through too: builtins and C callables mostly take
+    ``**`` shapes, and a wrong guess there surfaces as the same TypeError
+    the seam raised for everyone before, not a new failure.
+    """
+    try:
+        parameters = inspect.signature(runner).parameters
+    except (TypeError, ValueError):
+        return runner
+    if "timeout" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    ):
+        return runner
+    return lambda argv, timeout=None: runner(argv)
+
+
 class KWinEventsBackend(GUIBackend):
     """Window create/close/title-change events, via an ad hoc KWin script."""
 
@@ -228,7 +253,15 @@ class KWinEventsBackend(GUIBackend):
                 "pulls in the same dependency this needs"
             )
         self._Gio, self._GLib = modules
-        self._runner = runner or self._run_kdotool
+        # An injected runner wrote for the pre-0.40.0 shape takes only
+        # `argv`; the native runner gained `timeout=` so `_handles` can
+        # bound a scan. Adapted here, once, rather than at each call site:
+        # an unadapted one-argument runner raised TypeError out of
+        # `_existing_windows`, which failed `wait_for_window` before it
+        # could return a match that was already on screen.
+        self._runner = (
+            self._run_kdotool if runner is None else _accepting_timeout(runner)
+        )
         self._events: list[tuple[str, str, str]] = []
         self._connection = None
         self._registration_id = None
@@ -734,11 +767,11 @@ class KWinEventsBackend(GUIBackend):
                 "`journalctl --user -u plasma-kwin_wayland`"
             )
 
-    def _run_kdotool(self, argv):
+    def _run_kdotool(self, argv, timeout=_SUBPROCESS_TIMEOUT):
         """Run a kdotool command, returning its stripped stdout, or None.
 
         None for a command whose output says nothing about the desktop --
-        kdotool missing, still going at `_SUBPROCESS_TIMEOUT`, or **exited
+        kdotool missing, still going at `timeout`, or **exited
         nonzero** -- and that is deliberately not the `''` a command that
         ran and printed nothing returns. The two were the same answer
         until PR #91's third round, which is how `_still_open` came to
@@ -754,20 +787,15 @@ class KWinEventsBackend(GUIBackend):
         prints its complaint on stderr and nothing on stdout. Reading
         that as an empty desktop is the same defect in a second shape,
         and the shape more likely to happen than a five-second timeout.
+
+        The third shape exits zero: a kdotool before 0.3.0 can print an
+        empty or cut-short answer and call it a success. `run_kdotool`
+        recognizes one and asks again, and raises if none was ever whole.
         """
         try:
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=_SUBPROCESS_TIMEOUT,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            return run_kdotool(argv, timeout=timeout).strip()
+        except (OSError, PyGUITestError):
             return None
-        if result.returncode != 0:
-            return None
-        return (result.stdout or "").strip()
 
     @property
     def capabilities(self):
@@ -1037,16 +1065,17 @@ class KWinEventsBackend(GUIBackend):
 
         This backend has no `windows()` of its own to scan, unlike the
         other event backends -- that list belongs to `KdotoolBackend`,
-        which reads it with the same `kdotool search .` in the same order.
-        The template takes the *last* match, and because the order is the
-        same, a title several windows share means the same window here as
-        through `Session.find_window`.
+        which reads it with the same `kdotool search .` and puts the active
+        window last. The template takes the *last* match, so the same is done
+        here, where there is more than one, and a title several windows share
+        means the same window as through `Session.find_window`.
         """
-        return [
-            Window(handle=handle, backend=self, title=found)
-            for handle, found in self._existing_windows()
-            if pattern.search(found)
+        found = [
+            Window(handle=handle, backend=self, title=title)
+            for handle, title in self._existing_windows()
+            if pattern.search(title)
         ]
+        return kdotool_active_last(found, self._runner, lambda window: window.handle)
 
     def _still_open(self, window, deadline=None):
         """Whether kdotool still lists `window`, asked by handle.
@@ -1067,11 +1096,12 @@ class KWinEventsBackend(GUIBackend):
         total.
 
         Skipped once the caller's budget is spent, as
-        `GnomeShellBackend._still_open` skips its own: a process carrying
-        `_SUBPROCESS_TIMEOUT` (five seconds) would overrun the timeout
-        this wait documents. Unverified is not "gone" -- the event said
-        the window was there -- so it is taken at its word rather than
-        discarded on the way out.
+        `GnomeShellBackend._still_open` skips its own, and capped at what is
+        left of it before that: `_SUBPROCESS_TIMEOUT` (five seconds) would
+        overrun the timeout this wait documents, all the more since a kdotool
+        that loses its answer is asked again until time runs out. Unverified
+        is not "gone" -- the event said the window was there -- so it is taken
+        at its word rather than discarded on the way out.
 
         **A scan that did not run is unverified too**, which is why
         `_handles` answers None for one rather than an empty list. The
@@ -1082,21 +1112,24 @@ class KWinEventsBackend(GUIBackend):
         rules out -- the one case where "gone" is the answer a caller
         cannot recover from, because the window really was there.
         """
-        if deadline is not None and deadline - time.monotonic() <= 0:
-            return True
-        handles = self._handles()
+        timeout = _SUBPROCESS_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                return True
+        handles = self._handles(timeout)
         if handles is None:
             return True
         return window.handle in handles
 
-    def _handles(self):
+    def _handles(self, timeout=_SUBPROCESS_TIMEOUT):
         """Every window handle kdotool sees, in its own order, or None.
 
         None for a scan that did not run -- see `_run_kdotool` -- which is
         a different answer from the empty list a desktop with no windows
         gives, and `_still_open` turns on the difference.
         """
-        listing = self._runner(["kdotool", "search", "."])
+        listing = self._runner(["kdotool", "search", "."], timeout=timeout)
         if listing is None:
             return None
         return [

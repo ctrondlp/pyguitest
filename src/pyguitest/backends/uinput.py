@@ -38,7 +38,10 @@ __all__ = ["UinputBackend", "available"]
 
 
 def _evdev():
-    """Import python-evdev, or return None when it is absent."""
+    """Import python-evdev, or None where it is absent or does not import.
+
+    FreeBSD's own 1.9.1 package raises KeyError from its import.
+    """
     try:
         from evdev import AbsInfo, UInput, ecodes
     except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
@@ -281,15 +284,15 @@ class UinputBackend(GUIBackend):
         modules = _evdev()
         if modules is None:
             raise BackendUnavailable(
-                "python-evdev is not installed; pip install 'pyguitest[uinput]'"
+                "python-evdev is not installed (pip install "
+                "'pyguitest[uinput]'), or is installed and does not import"
             )
         self._UInput, self._AbsInfo, self._ecodes = modules
         self.screen_size = screen_size
         self._device = device or self._create_device()
-        # Where this device's absolute axes stand: what the kernel compares
-        # the next ABS_X/ABS_Y against before it decides whether anything
-        # happened. A new device starts at the declared value, 0 on both.
-        self._position = (0, 0)
+        # Where this device last put the pointer, or None before its first
+        # move: `move_mouse` never writes the same point twice running.
+        self._position = None
 
     def _create_device(self):
         """Register a virtual keyboard and absolute pointer with the kernel."""
@@ -449,10 +452,17 @@ class UinputBackend(GUIBackend):
         case this covers is a pointer moved by another device in between:
         the compositor's pointer is elsewhere, this device's axes still say
         `(x, y)`, and the repeated write would leave it elsewhere.
+
+        A device's first move is stepped aside as well, because another device
+        may have left the pointer on that very point. The kernel passes the
+        event on, but Hyprland, moved to where its pointer already is, counts
+        no motion and loses the click the same way -- measured 2026-12-27: a
+        script run twice clicked the same control both times, and in the
+        second run's window the click never arrived.
         """
         self.require(Capability.POINTER_MOVE)
         x, y = int(x), int(y)
-        if (x, y) == self._position:
+        if self._position in (None, (x, y)):
             self._write_position(x + 1 if x + 1 < self.screen_size[0] else x - 1, y)
         self._write_position(x, y)
 
@@ -503,8 +513,11 @@ class UinputBackend(GUIBackend):
         split this cleanly -- a name that is not a key at all is the
         caller's ValueError below, and a real key this *mechanism* cannot
         send is `CapabilityUnsupported`, which is the same answer eiinput
-        gives for a keysym the active keymap has no key for.
+        gives for a keysym the active keymap has no key for. A brace alias
+        this backend leaves out is classified as the key it stands for.
         """
+        if key not in self.KEY_ALIASES:
+            key = GUIBackend.KEY_ALIASES.get(key, key)
         if key.startswith("KEY_"):
             name = key
         else:

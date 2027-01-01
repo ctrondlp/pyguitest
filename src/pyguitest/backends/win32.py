@@ -94,6 +94,7 @@ the short forms stay canonical, because the recorder emits those.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import queue
@@ -101,6 +102,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from typing import ClassVar
 
@@ -255,10 +257,10 @@ Three entries are worth reading twice. `return` and `kp_enter` are both
 key, and only the scan code distinguishes them, which is why `_EXTENDED_VK`
 cannot express the difference either. `print` is Print Screen -- X11's
 `Print` keysym is the screen-copy key, and `VK_SNAPSHOT` is what Windows
-calls it. `iso_level3_shift` is the keysym most layouts use for AltGr, and on
-Windows that is not a modifier of its own but the right Alt key, so a backend
-sending it has to send Ctrl alongside to mean what AltGr means -- the same
-asymmetry that makes `&` below unlike the other four send_keys modifiers.
+calls it. `iso_level3_shift` is the keysym most layouts use for AltGr, and
+Windows has no virtual key for that: this names the right Alt, the key that
+carries it, while pressing, releasing and asking about it take in the Ctrl
+half as well -- see `_COMPOUND_VK`.
 
 `break` and `cancel` both land on `VK_CANCEL`, which is Ctrl+Break: Windows
 has one virtual key for the two X11 keysyms.
@@ -306,18 +308,37 @@ _MODIFIER_KEYS = {
     "%": "VK_LMENU",
     "+": "VK_LSHIFT",
     "#": "VK_LWIN",
-    "&": "VK_RMENU",
+    "&": "VK_ALTGR",
 }
 """send_keys()'s modifier characters, as virtual keys.
 
 `#` is the Super prefix, which is this package's own addition to the X11
 lineage -- `compat.py` records that the original omitted it -- and on Windows
-that key is `VK_LWIN`. `&` (AltGr) is the one that does not fit: on Windows AltGr
-is a Ctrl-and-Alt combination the layout generates, not a key of its own, so
-a backend must either expand an `&(...)` group to both modifiers or refuse it
-with a typed error. Sending this key alone would silently do something else,
-which is the outcome worth avoiding.
+that key is `VK_LWIN`. `&` (AltGr) is the one that does not fit: Windows has no
+virtual key for it, so it names the `_COMPOUND_VK` entry that `press_key`
+expands. A bare `VK_RMENU` is not a substitute: on a layout without a third
+level that key is plain Alt, so `&(q)` would be the Alt+Q menu accelerator.
 """
+
+_COMPOUND_VK = {
+    "VK_ALTGR": ("VK_LCONTROL", "VK_RMENU"),
+    "iso_level3_shift": ("VK_LCONTROL", "VK_RMENU"),
+}
+"""Names that press several virtual keys, in the order they go down.
+
+AltGr is Ctrl plus the right Alt to Windows. Both halves are always sent, so
+the chord does not depend on whether the active layout is one that supplies
+the Ctrl itself. `VK_ALTGR` is this backend's own spelling, not a Windows
+constant.
+"""
+
+
+def _compound_keys(key):
+    """The names pressing `key` presses, in order; `(key,)` for most keys."""
+    if isinstance(key, str):
+        return _COMPOUND_VK.get(key) or _COMPOUND_VK.get(key.lower()) or (key,)
+    return (key,)
+
 
 _EXTENDED_VK = frozenset(
     {
@@ -882,7 +903,7 @@ class Win32Backend(GUIBackend):
 
     MODIFIER_KEYS = _MODIFIER_KEYS
     """send_keys()' modifiers as virtual keys -- `#` is the Windows key, and
-    `&` is the right Alt, which is half of what AltGr means here."""
+    `&` is AltGr, which `press_key` presses as Ctrl plus the right Alt."""
 
     def __init__(self, environment=None):
         """Confirm the API is present, and set this thread's DPI context.
@@ -901,6 +922,18 @@ class Win32Backend(GUIBackend):
                 "load); this backend drives a native Windows session"
             )
         self.environment = environment
+        self._holds: Counter = Counter()
+        """What `press_key` holds: a *count* per tuple of virtual keys.
+
+        Only for keys that share one. AltGr's Ctrl is also Control's own, and
+        letting go of either must leave the other as it was. Counted rather
+        than kept as a set, because the same key can be held twice at once --
+        `press_key("Control_L")` around a `send_keys("^(c)")`, the exact
+        composition press_key's docstring recommends it for -- and a set
+        collapsed the two, so the inner release sent Ctrl-up with the outer
+        hold still live: the caller's next ctrl-click arrived plain, and
+        their own release_key sent a stray second Ctrl-up.
+        """
         self._set_dpi_awareness()
 
     @property
@@ -1446,16 +1479,61 @@ class Win32Backend(GUIBackend):
                 time.sleep(_WHEEL_PIECE_GAP)
 
     def press_key(self, key):
-        """Press a key by name, without releasing it."""
+        """Press a key by name, without releasing it.
+
+        AltGr, spelled `ISO_Level3_Shift` or send_keys's `&`, is Ctrl plus
+        the right Alt here and presses both in one SendInput batch.
+        """
         self.require(Capability.KEY_EVENT)
-        self._send([self._key_event(self._virtual_key(key))], Capability.KEY_EVENT)
+        keys = tuple(self._virtual_key(name) for name in _compound_keys(key))
+        try:
+            self._send([self._key_event(vk) for vk in keys], Capability.KEY_EVENT)
+        except Exception:
+            # SendInput reports how many events it queued, and a compound
+            # press can fail half-delivered: AltGr's Ctrl-down in, the right
+            # Alt not. The hold is only recorded below, so nothing upstream
+            # would ever release that Ctrl -- it stayed down and modified
+            # the user's own typing. Which half got in is not knowable here
+            # (the count is spent composing the error), so every key of this
+            # press is released best-effort -- a key-up for a key that never
+            # went down is a no-op to the OS -- except one some *other*
+            # recorded hold still owns, which release_key's own sharing rule
+            # protects for the same reason.
+            elsewhere = {
+                vk for combo, count in self._holds.items() if count > 0 for vk in combo
+            }
+            for vk in reversed(keys):
+                if vk in elsewhere:
+                    continue
+                # The press's own error is the answer; a cleanup refusal
+                # (the same UIPI block, likely) adds nothing over it.
+                with contextlib.suppress(Exception):
+                    self._send([self._key_event(vk, up=True)], Capability.KEY_EVENT)
+            raise
+        self._holds[keys] += 1
 
     def release_key(self, key):
-        """Release a key by name."""
+        """Release a key by name; AltGr's two halves in reverse order.
+
+        A half that another held key also uses stays down until that key is
+        released: in `send_keys("^(&(q)c)")` the inner `)` ends AltGr, and
+        taking the outer Ctrl with it made the `c` a plain one.
+        """
         self.require(Capability.KEY_EVENT)
-        self._send(
-            [self._key_event(self._virtual_key(key), up=True)], Capability.KEY_EVENT
-        )
+        keys = tuple(self._virtual_key(name) for name in _compound_keys(key))
+        if self._holds[keys] > 1:
+            # The same key is still held by someone else -- release_key for
+            # a chord's inner hold while press_key's outer one stands. The
+            # count comes down and every half stays pressed.
+            self._holds[keys] -= 1
+            return
+        self._holds.pop(keys, None)
+        shared = {vk for hold in self._holds for vk in hold}
+        events = [
+            self._key_event(vk, up=True) for vk in reversed(keys) if vk not in shared
+        ]
+        if events:
+            self._send(events, Capability.KEY_EVENT)
 
     def type_text(self, text, delay=0.0, allow_keymap_unsafe=True):
         r"""Type `text`, pausing `delay` seconds between characters.
@@ -1640,11 +1718,10 @@ class Win32Backend(GUIBackend):
     def is_window_viewable(self, window):
         """Whether `window` is mapped and showing.
 
-        `IsWindowVisible`, which means "this window and every ancestor carries
-        `WS_VISIBLE`". A minimized window still answers True: it is on the
-        desktop and its rectangle is still its rectangle, which is exactly what
-        `geometry()` reports. Minimizedness is `WINDOW_STATE`'s separate
-        question, and this is not the call that answers it.
+        `IsWindowVisible` -- "this window and every ancestor carries
+        `WS_VISIBLE`" -- and not `IsIconic`, because a minimized window keeps
+        `WS_VISIBLE` while it is nowhere on screen. The contract every
+        backend answers is "currently mapped and showing".
 
         A window that has closed answers False rather than raising, because "not
         showing" is a true answer about the desktop; a `Window` this backend
@@ -1655,7 +1732,7 @@ class Win32Backend(GUIBackend):
         handle = self._own(window).handle
         if not lib.IsWindow(handle):
             return False
-        return bool(lib.IsWindowVisible(handle))
+        return bool(lib.IsWindowVisible(handle)) and not bool(lib.IsIconic(handle))
 
     def window_at(self, x, y, screen=0):
         """The topmost window covering a point, or None.
@@ -2348,10 +2425,11 @@ class Win32Backend(GUIBackend):
         (`Shift_L`/`Shift_R` and the two pairs below them) are asked about
         side-agnostically, because that is the only way Windows reports a
         modifier's state and it is what a caller writing "is Shift held" means.
+        AltGr is held while both of its halves are.
         """
         self.require(Capability.INPUT_STATE_QUERY)
-        vk = self._virtual_key(key)
-        return self._is_down(_SIDELESS_VK.get(vk, vk))
+        keys = [self._virtual_key(name) for name in _compound_keys(key)]
+        return all(self._is_down(_SIDELESS_VK.get(vk, vk)) for vk in keys)
 
     def _is_down(self, vk):
         """Whether virtual key `vk` is down right now.

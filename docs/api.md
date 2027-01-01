@@ -283,6 +283,7 @@ Not everything here refuses a miss, though, and what does not needs the check th
 | [`focused()`](#focused) | uses [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_STATE`](#cap-window_state) if present | The accessible element that currently has keyboard focus, or None. |
 | [`focus_tracking_works()`](#focus_tracking_works) | uses [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_STATE`](#cap-window_state) if present | Whether this desktop actually publishes per-widget keyboard focus. |
 | [`element_at(x: int, y: int, *, pid: int \| None = None)`](#element_at) | [`ELEMENT_GEOMETRY`](#cap-element_geometry) | The deepest accessible element at a screen coordinate, or None. |
+| [`pointer_reaches(element: Element)`](#pointer_reaches) | [`ELEMENT_GEOMETRY`](#cap-element_geometry) — uses [`WINDOW_AT_POINT`](#cap-window_at_point) if present | Whether a pointer click on `element` would land on it. |
 | [`extents(element: Element)`](#extents) | [`ELEMENT_GEOMETRY`](#cap-element_geometry) | `element`'s (x, y, width, height) in screen coordinates. |
 | [`tree_items(root: Element, *, role: str \| Sequence[str] \| None = None, max_depth: int = 24)`](#tree_items) | [`ELEMENT_ACTION`](#cap-element_action), [`ELEMENT_TREE`](#cap-element_tree) | Every descendant of `root`, opening collapsed branches to reach them. |
 | [`row_values(row: Element)`](#row_values) |  | `row`'s own column values, as plain text, one per child cell. |
@@ -302,10 +303,10 @@ button(name: str, within: Element | None = None)
 
 **Returns** `Element`
 
-Push buttons only. A toolbar item, a tab, or a menu entry that looks
-like a button to a user usually publishes a different role -- reach
-for menu_item(), or element(role=...), rather than assuming this
-covers them.
+Push buttons only, including one that opens a menu. A toolbar item, a
+tab, or a menu entry that looks like a button to a user usually
+publishes a different role -- reach for menu_item(), or
+element(role=...), rather than assuming this covers them.
 
 Raises ElementNotFound if nothing matches, the same as element():
 it never returns None, so there is nothing to test for.
@@ -512,9 +513,14 @@ elements(
 
 **Returns** `list[Element]`
 
-`name`/`description` take a plain string (exact match) or a compiled
-regex, matched with `.search()` -- the same convention find_window
-uses for titles:
+`name`/`description` take a plain string (**exact** match) or a
+compiled regex, matched with `.search()`. Only the regex half is
+shared with find_window's titles: a plain-string *title* matches as
+a substring there, where a plain-string name here must match
+exactly -- a name is an identifier, a title is prose that accretes
+suffixes; see find_windows for the other side of the same note.
+For substring semantics on a name, pass the regex
+(`name=re.compile(re.escape("Sav"))`):
 
 ```python
 gui.elements(role=Role.PUSH_BUTTON, enabled=True)
@@ -709,6 +715,47 @@ window already placed -- by `window_at`, which resolves stacking --
 is what lets this answer at all: only that process's toplevels are
 placed, through the window backend that knows their positions. Ignored
 where coordinates are trustworthy on their own (X11, Windows, macOS).
+
+### `pointer_reaches`
+
+```python
+pointer_reaches(element: Element)
+```
+
+**Parameters**
+
+| Parameter | Type | Default |
+|-----------|------|---------|
+| `element` | `Element` | **required** |
+
+**Returns** `bool`
+
+`click(via="pointer")`, `double_click()` and `drag_element` aim at the
+centre of the element's rectangle and send the event whatever is
+there. An element keeps its rectangle while it is scrolled out of
+view or has another window over it, and the click then goes to the
+status bar, the taskbar or the other application, without an error.
+This asks first::
+
+```python
+save = gui.button("Save")
+if gui.pointer_reaches(save):
+    save.click(via="pointer")
+else:
+    save.click(via="action")  # needs no position
+```
+
+True where the element under that centre is this one or something
+inside it: a combo box shows its current item there, a table a cell.
+False where the point belongs to anything else or to nothing, and
+where the element has no rectangle. It is a reading of this moment,
+so ask right before the click. On X11 a window that publishes no
+accessible tree, as xterm's does not, is not noticed over the
+element; window_at() at the same point names it.
+
+Raises CapabilityUnsupported where a position cannot be worked out at
+all, as extents() and element_at() do; that is not an answer about
+the element.
 
 ### `extents`
 
@@ -1396,9 +1443,10 @@ gesture falls back to the pointer, because that is where this
 package's real double_click lives. Needs Capability.ELEMENT_GEOMETRY.
 
 Raises PyGUITestError if extents() has no rectangle for this element
--- it is not showing, or the backend reports none -- rather than
-ElementNotActionable, which means something more specific: no click
-or press action for element.click() to fall back to.
+-- it is not showing, or the backend reports none. ElementNotActionable
+is reserved for the more specific refusals: no click or press action
+for element.click() to fall back to, or a rectangle whose aim point
+lies outside the desktop entirely.
 
 ### `drag_element`
 
@@ -1779,11 +1827,13 @@ way out, as is anything still held when a key in the middle fails.
 Key names inside `{}` are looked up case-insensitively against the
 aliases -- see **Key names** in docs/api.md for the full table, and
 for which modifier prefixes differ per platform. `&` is the one that
-does: it does not exist at all on macOS, and on Windows it presses
-the right Alt key alone, which is half of what AltGr means there --
-Windows forms AltGr from Ctrl plus right Alt -- so press the Ctrl
-alongside it, or reach for type_text() when the third-level
-character rather than the chord is what is wanted. `#` is the
+does: it does not exist at all on macOS, where it raises the typed
+CapabilityUnsupported rather than typing a literal ampersand. On
+Windows -- which forms AltGr from Ctrl plus right Alt rather than
+as a key of its own -- `&(...)` presses both halves for you, so a
+recorded AltGr chord replays as the chord it was; reach for
+type_text() when the third-level *character* rather than the chord
+is what is wanted. `#` is the
 Super/Windows key -- Command on macOS -- on every backend; for the
 literal `Meta_L`/`Meta_R` keysyms, which a default XKB keymap puts
 on level 2 of *Alt* rather than on the OS key, use `{LMA}`/`{RMA}`.
@@ -1839,13 +1889,16 @@ press_key(key: str)
 |-----------|------|---------|
 | `key` | `str` | **required** |
 
-`key` is passed to the backend as written, in that backend's own
-key vocabulary: X11 keysym names (`"Return"`, `"Escape"`,
-`"Control_L"`, `"a"`) on X11 and the xdotool/wdotool/wtype adapters,
-evdev names on uinput. The abbreviations in GUIBackend.KEY_ALIASES
-(`{BAC}`, `{PGU}`) are send_keys's `{}` grammar, not this -- nothing
-is resolved here, so a name this backend does not know surfaces as
-the backend's own error.
+`key` is the X11 keysym name (`"Return"`, `"Escape"`,
+`"Control_L"`, `"a"`) on every Linux transport: the X11 and
+xdotool/wdotool/wtype adapters take it natively, uinput and ydotool
+translate it. Each of those two also takes its own spelling: evdev
+names on uinput, and on ydotool an input-event code written with two
+or more digits (one digit is the digit key, as everywhere else). The
+abbreviations in GUIBackend.KEY_ALIASES (`{BAC}`, `{PGU}`) are
+send_keys's `{}` grammar, not this -- nothing is resolved here, so
+a name this backend does not know surfaces as the backend's own
+error.
 
 The name is a key, not a character to type: press_key("A") is the A
 *key*, not a capital A (that is Shift held plus `"a"`, or simply
@@ -1855,6 +1908,16 @@ Use this only to *hold* a key -- a modifier while something else is
 pressed. For a single keystroke use tap_key, and for a combination
 prefer send_keys("^(c)"), which releases in the right order even if
 something between the press and the release raises.
+
+One transport cannot honor an open-ended hold: wtype, which serves
+the keyboard on a wlroots session without wdotool, is a short-lived
+process whose holds die with it. A press there is queued, and the
+whole chord runs only when the last held key is released. In
+between, anything that would land "under" the hold -- type_text, a
+click, a scroll, a pointer move -- raises PyGUITestError rather than
+arriving silently unmodified. A modifier held around a *pointer*
+action needs a transport that delivers holds immediately:
+connect(backend="pointer") serves both halves.
 
 ### `release_key`
 
@@ -1978,15 +2041,16 @@ convention is what find_window() and window_at() both resolve ties
 with; a caller doing its own filtering should take `[-1]`, not
 `[0]`. On X11 the order is `_NET_CLIENT_LIST_STACKING`'s.
 
-**Two compositors can only approximate it.** COSMIC and niri publish
-no stacking order at all -- their lists arrive in creation and window-id
-order respectively -- so there the *activated* window is moved to the
-end and the rest keep the order the compositor gave. That serves the
-tie-break, which reads only the last entry, and it is as much as those
-protocols allow; with nothing activated, two same-titled windows are
-separated by neither stacking nor focus, and `app_id` or geometry is
-the filter to reach for. Each backend's own `windows()` says which it
-is.
+**Elsewhere on Linux only the last entry can be relied on.** Sway,
+Hyprland, COSMIC, niri, KDE through kdotool and the accessibility
+tree offer no stacking order here, so the *focused* window is moved
+to the end and the rest keep the order they arrived in. GNOME's list
+does come back in stacking order, given a Shell extension new enough
+to answer in it, and an older one gets the same focused-last
+treatment. That serves the tie-break, which reads only the last
+entry; with nothing focused, two same-titled windows are separated by
+neither stacking nor focus, and `app_id` or geometry is the filter to
+reach for. Each backend's own `windows()` says which it is.
 
 "Every window" is the window manager's own list, which is not the
 same as what the user can see: it includes windows parked
@@ -2069,10 +2133,14 @@ find_windows(
 
 At least one of `title`/`app_id`/`pid` is required. Given several, a
 window must satisfy each. `title` takes a plain string (matched
-literally, as a substring -- see _title_pattern) or a compiled regex
-(matched with `.search()`), the same convention `elements`/`element`
-use for `name`/`description` -- over an identifier that can drift
-after a window opens (see Window's docstring). `app_id` is an exact
+literally, as a **substring** -- see _title_pattern) or a compiled
+regex (matched with `.search()`). The regex half is the convention
+`elements`/`element` use for `name`/`description`; the plain-string
+half deliberately is not -- a name filter matches **exactly**, a
+title substring -- because a title is prose that accretes suffixes
+("README.md - Editor") where an accessible name is an identifier. A
+title can also drift after its window opens (see Window's
+docstring). `app_id` is an exact
 match against one that should not drift, and may be several ids
 where the same window is named differently by each protocol
 (`app_id=("a", "b")`) -- the one case a single id cannot cover: see
@@ -2088,8 +2156,8 @@ where a document-based app titles its window after the *document*
 nothing (measured: TextEdit). `start_app` on a `.app` bundle returns
 an Application whose `.pid` is the real application's, exactly so it
 can be used here. Like `app_id`, it matches nothing on a backend
-that cannot fill `Window.pid` (kdotool is one -- see the KDE notes),
-rather than everything.
+that cannot fill `Window.pid` (COSMIC's is one), rather than
+everything.
 
 Raises ValueError unless at least one of `title`, `app_id` or `pid`
 is given: an unfiltered call would return every window, which is
@@ -2676,8 +2744,9 @@ a window could only mean one of two different things.
 
 How a window is captured depends on what the session offers, and
 the difference is visible in the image. A backend declaring
-Capability.WINDOW_CAPTURE (X11, GNOME Shell, Windows and macOS
-today) reads the window's own pixels, so anything stacked on top of
+Capability.WINDOW_CAPTURE (X11, GNOME Shell, COSMIC, Windows and
+macOS today -- `gui.supports(Capability.WINDOW_CAPTURE)` is the
+live answer) reads the window's own pixels, so anything stacked on top of
 it is absent, and a window hanging off the edge of the desktop comes
 back whole. Everywhere else the window's rectangle is looked up
 through WINDOW_GEOMETRY and cut out of a full-screen shot, which does
@@ -2741,7 +2810,7 @@ propagating:
 
 ```python
 with gui.capture_on_failure("artifacts"):
-    gui.click_button("Save")
+    gui.button("Save").click()
     assert gui.element(name="Saved")
 ```
 
@@ -2760,7 +2829,11 @@ one artifact is recorded on the exception as `<name>_error` and
 swallowed -- the original exception is what the caller needs to see.
 
 `directory` defaults to $PYGUITEST_SCREENSHOT_DIR, then the
-system temporary directory. `window` narrows the screenshot the same
+system temporary directory. `name` is the artifact filenames' stem
+-- in its absence the exception class's own name is used, so
+bundles from two different assertions in one test land as e.g.
+`AssertionError-...` twice, indistinguishable; name the block when
+a test has more than one. `window` narrows the screenshot the same
 way it does for :meth:`screenshot`; the other artifacts are never
 window-scoped.
 
@@ -3695,6 +3768,14 @@ the element to exist, where its absence raises `ElementNotFound`,
 and again waiting for the text to match, where a mismatch raises
 `AssertionError` naming both sides.
 
+The element is looked up again on every poll, so an application that
+answers the action by destroying the widget and building a new one
+is judged by the new one. A widget that only changes its name, as a
+label does when its text changes, is still followed. If nothing
+matches when the wait ends, that is `ElementNotFound` again rather
+than a verdict on a widget that is no longer there. The same holds
+for every expect_* in this family.
+
 ```python
 gui.button("Save").click()
 gui.expect_text(name="Status", equals="Saved", timeout=10)
@@ -3914,8 +3995,8 @@ the action the element exists for actually worked.
 
 ```python
 expect_focused(
-    name: str | re.Pattern[str] | None = None,
     role: str | None = None,
+    name: str | re.Pattern[str] | None = None,
     enabled: bool | None = None,
     visible: bool | None = None,
     description: str | re.Pattern[str] | None = None,
@@ -3929,8 +4010,8 @@ expect_focused(
 
 | Parameter | Type | Default |
 |-----------|------|---------|
-| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `role` | `str \| None` | `None` |
+| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `enabled` | `bool \| None` | `None` |
 | `visible` | `bool \| None` | `None` |
 | `description` | `str \| re.Pattern[str] \| None` | `None` |
@@ -3964,8 +4045,9 @@ failure reads the same as the un-polled form's.
 
 Needs a desktop that publishes per-widget focus -- ask
 focus_tracking_works() first, for the reason assert_focused's own
-docstring gives, because where none is published this raises for
-every element.
+docstring gives: a session with no element tree refuses typed,
+while a tree that publishes no per-widget focus raises for every
+element.
 
 ```python
 gui.text_field("Name").click()
@@ -3989,8 +4071,8 @@ Raise on failure with a message naming what was actually found, for use directly
 
 ```python
 assert_focused(
-    name: str | re.Pattern[str] | None = None,
     role: str | None = None,
+    name: str | re.Pattern[str] | None = None,
     enabled: bool | None = None,
     visible: bool | None = None,
     description: str | re.Pattern[str] | None = None,
@@ -4002,8 +4084,8 @@ assert_focused(
 
 | Parameter | Type | Default |
 |-----------|------|---------|
-| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `role` | `str \| None` | `None` |
+| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `enabled` | `bool \| None` | `None` |
 | `visible` | `bool \| None` | `None` |
 | `description` | `str \| re.Pattern[str] \| None` | `None` |
@@ -4011,17 +4093,25 @@ assert_focused(
 
 **Returns** `Element`
 
-Filters mean the same as elements()'s. Returns the focused Element
+Filters mean the same as elements()'s, in the same order: `role`
+first, then `name`, like element(), elements(), wait_for_element()
+and the whole expect_* family. Through 0.39.0 this pair took `name`
+first, so a positional call written for it now filters on the wrong
+thing: a compiled regex passed first raises TypeError, and a failure
+whose `role` is not a role name says so. Returns the focused Element
 on success, so a caller can chain into it the same way element()
 does.
 
-Ask focus_tracking_works() first on an unknown desktop: where
-per-widget focus is not published at all -- a session with no
-element tree, such as KDE through kdotool and uinput -- this raises
-for every element, which reads as a test failure rather than the
-unsupported-desktop answer it actually is. GNOME is **not** an
-example of that, whatever this docstring said before 2026-12-18;
-see focus_tracking_works() for what that reading really was.
+Ask focus_tracking_works() first on an unknown desktop. A session
+with no element tree at all -- KDE through kdotool and uinput --
+refuses with a typed CapabilityUnsupported, which is the honest
+unsupported-desktop answer. The trap is a desktop *with* a tree
+that publishes no per-widget FOCUSED state: there this raises
+FocusMismatch for every element, which reads as a test failure
+rather than the unsupported-desktop answer it actually is. GNOME
+is **not** an example of that, whatever this docstring said before
+2026-12-18; see focus_tracking_works() for what that reading
+really was.
 
 ```python
 # Where the click should have put focus.
@@ -4568,8 +4658,8 @@ The spelling is at-spi's on every platform, not the native layer's:
 UIA control types and macOS AX roles are both translated on the way
 out, which is what makes one `Role.PUSH_BUTTON` locator match on all
 three. at-spi2's own disagreements are folded in too -- a push button
-reads back the same whether the bridge calls it `"button"` or `"push
-button"`.
+reads back the same whether the bridge calls it `"button"`, `"push
+button"` or, for one that opens a menu, `"push button menu"`.
 
 What an *untranslated* role reads as differs, and only one of the two
 is `unknown`: Windows reports `unknown` for a control type outside
@@ -5481,7 +5571,7 @@ provides the capability at all -- which today is nowhere.
 | <a id="cap-window_geometry"></a>`WINDOW_GEOMETRY` | T3 | AtspiBackend, CosmicBackend, GnomeShellBackend, HyprlandBackend, KdotoolBackend, MacosBackend, NiriBackend, SwayBackend, Win32Backend, X11Backend | Read position and size; no foreign-toplevel protocol carries this |
 | <a id="cap-window_placement"></a>`WINDOW_PLACEMENT` | T3 | GnomeShellBackend, HyprlandBackend, KdotoolBackend, MacosBackend, SwayBackend, Win32Backend, X11Backend | Move to a position; placement is the compositor's prerogative |
 | <a id="cap-window_resize"></a>`WINDOW_RESIZE` | T3 | GnomeShellBackend, HyprlandBackend, KdotoolBackend, MacosBackend, NiriBackend, SwayBackend, Win32Backend, X11Backend | Change width and height; separate from placement because a tiling compositor can size a window without letting anyone position it |
-| <a id="cap-window_pid"></a>`WINDOW_PID` | T3 | GnomeShellBackend, HyprlandBackend, MacosBackend, NiriBackend, SwayBackend, Win32Backend, X11Backend | Map a window to a process id; prefer app_id |
+| <a id="cap-window_pid"></a>`WINDOW_PID` | T3 | GnomeShellBackend, HyprlandBackend, KdotoolBackend, MacosBackend, NiriBackend, SwayBackend, Win32Backend, X11Backend | Map a window to a process id; prefer app_id |
 | <a id="cap-window_at_point"></a>`WINDOW_AT_POINT` | T3 | CosmicBackend, GnomeShellBackend, HyprlandBackend, KdotoolBackend, MacosBackend, NiriBackend, SwayBackend, Win32Backend, X11Backend | Hit-test a coordinate; needs geometry and stacking order |
 | <a id="cap-screen_capture"></a>`SCREEN_CAPTURE` | T3 | CosmicBackend, PortalCaptureBackend, ToolCaptureBackend, Win32Backend, X11Backend | Pixels; a new feature, X11::GUITest never had it |
 | <a id="cap-window_capture"></a>`WINDOW_CAPTURE` | T3 | CosmicBackend, GnomeShellBackend, MacosBackend, Win32Backend, X11Backend | Pixels of one window, captured natively rather than cropped out of a screen shot -- so an occluded or offscreen window still comes back whole |
@@ -5697,6 +5787,14 @@ expose no Action interface at all; coordinate-based clicking still works
 there, only the coordinate-free path does not. On Windows it is a UIA
 element publishing none of the Invoke, Toggle or LegacyIAccessible
 patterns, which leaves no accessible action to perform either.
+
+An element whose rectangle puts the point to click *outside the desktop*
+raises it too (macOS reports a text area's whole document -- see
+Session.click_element); the message says which it was.
+
+A *disabled* control is not this: it has an action and refuses it, which
+is `CapabilityUnsupported` for `Capability.ELEMENT_ACTION` on every
+platform.
 
 **Parameters**
 

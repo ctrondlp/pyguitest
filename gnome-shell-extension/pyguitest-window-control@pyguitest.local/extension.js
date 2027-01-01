@@ -64,6 +64,9 @@ const IFACE_XML = `
     <method name="ListWindows">
       <arg type="a(uisiiiibbs)" direction="out" name="windows"/>
     </method>
+    <method name="ListsByStacking">
+      <arg type="b" direction="out" name="stacking"/>
+    </method>
     <method name="MoveResizeWindow">
       <arg type="u" direction="in" name="id"/>
       <arg type="i" direction="in" name="x"/>
@@ -204,9 +207,35 @@ class PyguitestService {
         return null;
     }
 
+    ListsByStacking() {
+        // Whether ListWindows answers in stacking order, asked of the
+        // RUNNING instance because nothing else can say: the files on disk
+        // are not the loaded code (a replaced extension loads at the next
+        // login), and the sort landed without a version-name change. False
+        // on a Mutter without sort_windows_by_stacking(), where ListWindows
+        // falls back to internal order; an extension too old to have this
+        // method answers the same question by not being callable. The
+        // Python side applies its focused-last cover exactly when this is
+        // not true.
+        return typeof global.display.sort_windows_by_stacking === 'function';
+    }
+
     ListWindows() {
+        // Stacking order, bottom-to-top, for the same reason WindowAtPoint
+        // sorts: the Python side's find_window reads the *last* listed match
+        // as the topmost, and list_all_windows() answers in Mutter's
+        // internal order. Same older-Mutter fallback as WindowAtPoint; the
+        // Python side covers that fallback -- and any deployed extension
+        // predating this sort -- by moving the focused window last, gated
+        // on ListsByStacking above so a genuine stacking answer is never
+        // reordered (an always-on-top window rightly lists after the
+        // focused one).
+        const all = global.display.list_all_windows();
+        const ordered = typeof global.display.sort_windows_by_stacking === 'function'
+            ? global.display.sort_windows_by_stacking(all)
+            : all;
         const result = [];
-        for (const window of global.display.list_all_windows()) {
+        for (const window of ordered) {
             // override-redirect windows (tooltips, menus, ...) have no
             // frame and are not toplevels a caller means by "a window".
             if (window.is_override_redirect())
