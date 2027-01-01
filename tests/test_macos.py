@@ -44,6 +44,9 @@ class FakeQuartz:
         self.calls = []
         self.constants = {}
         self.posted = []
+        self.location = (11.0, 22.0)
+        self.arriving = []
+        self.lag = 0
 
     def __getattr__(self, name):
         if name.startswith("kCG"):
@@ -63,7 +66,15 @@ class FakeQuartz:
         return self._record("CGEventCreate", source)
 
     def CGEventGetLocation(self, event):
-        return types.SimpleNamespace(x=11.0, y=22.0)
+        # A posted move is applied `lag` reads later, as the window server's is.
+        if self.arriving:
+            reads, point = self.arriving[0]
+            if reads:
+                self.arriving[0] = (reads - 1, point)
+            else:
+                self.location = point
+                self.arriving.pop(0)
+        return types.SimpleNamespace(x=self.location[0], y=self.location[1])
 
     def CGEventCreateMouseEvent(self, source, kind, point, button):
         return self._record("CGEventCreateMouseEvent", kind, point, button)
@@ -85,6 +96,9 @@ class FakeQuartz:
 
     def CGEventPost(self, tap, event):
         self.posted.append((tap, event))
+        name, args = self.calls[int(event.rpartition("-")[2]) - 1]
+        if name == "CGEventCreateMouseEvent":
+            self.arriving.append((self.lag, args[1]))
 
     def CGRequestPostEventAccess(self):
         return self._record("CGRequestPostEventAccess")
@@ -472,6 +486,51 @@ class TestMacquartz(unittest.TestCase):
             backend.press_button(3)
             backend.release_button(3)
         self.assertEqual(self.click_counts(), [1, 1, 1, 1, 1, 1])
+
+    def test_a_press_after_a_move_goes_out_where_the_move_went(self):
+        # The window server applies a posted move after the call that posted it
+        # returns, and a press carries the position it reads: measured live, a
+        # click straight after a move pressed at the pointer's old position.
+        backend = self.build()
+        self.quartz.lag = 3
+        backend.move_mouse(300, 400)
+        backend.press_button(1)
+        backend.release_button(1)
+        points = [
+            args[1]
+            for name, args in self.quartz.calls
+            if name == "CGEventCreateMouseEvent"
+        ]
+        self.assertEqual(points, [(300, 400)] * 3)
+
+    def test_a_pointer_that_never_arrives_does_not_hang_the_move(self):
+        backend = self.build()
+        self.quartz.lag = 10**9
+        with mock.patch.object(self.macquartz, "_POINTER_ARRIVAL_SECONDS", 0.01):
+            backend.move_mouse(300, 400)
+        self.assertEqual(len(self.quartz.posted), 1)
+
+    def test_a_clamped_move_waits_out_the_settle_window_not_the_arrival_bound(self):
+        # A target the window server pins short of what was asked never
+        # matches, and an exact-match wait burned the whole arrival bound on
+        # every such move -- N times over in a glide replayed from a larger
+        # screen. A pointer that has stopped moving is where the move ended.
+        backend = self.build()
+        self.quartz.lag = 10**9  # the posted target is never reached
+        started = time.monotonic()
+        with mock.patch.object(self.macquartz, "_POINTER_SETTLE_SECONDS", 0.01):
+            backend.move_mouse(300, 400)
+        self.assertLess(time.monotonic() - started, 0.2)
+
+    def test_arrival_within_a_pixel_is_arrival(self):
+        # The server rounds: a move to (300, 400) can land at (301, 400),
+        # which an exact comparison treated as never having arrived.
+        backend = self.build()
+        with mock.patch.object(
+            self.macquartz, "pointer_position", return_value=(301, 400)
+        ) as position:
+            backend.move_mouse(300, 400)
+        self.assertEqual(position.call_count, 1)
 
     def test_a_move_with_a_button_held_is_a_drag(self):
         # A move posted under a held button is not delivered as a drag: measured

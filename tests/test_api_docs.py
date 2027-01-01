@@ -143,7 +143,7 @@ class TestProviderTableAgreesWithRuntime(unittest.TestCase):
     derived the column by scanning each `capabilities` property for
     `Capability.X`, which reads a *subtraction* as a declaration. Both
     backends that subtract were listed as providing exactly what they remove
-    -- `KdotoolBackend` for SCREEN_INFO and WINDOW_PID, `NiriBackend` for
+    -- `KdotoolBackend` for SCREEN_INFO, `NiriBackend` for
     WINDOW_PLACEMENT and WINDOW_MINIMIZE -- and a reader on KDE who called
     `gui.screens()` on the strength of it got CapabilityUnsupported.
 

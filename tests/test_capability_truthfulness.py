@@ -97,6 +97,7 @@ REVIEWED = {
         "WINDOW_GEOMETRY",
         "WINDOW_LIST",
         "WINDOW_MINIMIZE",
+        "WINDOW_PID",
         "WINDOW_PLACEMENT",
         "WINDOW_RESIZE",
         "WINDOW_STATE",

@@ -9,6 +9,7 @@ import unittest
 import warnings
 from unittest import mock
 
+import pyguitest
 from pyguitest import tools
 from pyguitest.backends.input import KeymapWarning, ToolInputBackend
 from pyguitest.capabilities import Capability
@@ -146,8 +147,8 @@ class TestSendKeysMapping(unittest.TestCase):
         gui = self._backend("ydotool")
         self.assertEqual(gui.resolve_char_key("a"), ("30", False))
         self.assertEqual(gui.resolve_char_key("A"), ("30", True))
-        self.assertEqual(gui.resolve_char_key("1"), ("2", False))
-        self.assertEqual(gui.resolve_char_key("!"), ("2", True))
+        self.assertEqual(gui.resolve_char_key("1"), ("02", False))
+        self.assertEqual(gui.resolve_char_key("!"), ("02", True))
 
     def test_ydotool_sends_enter_for_both_newline_spellings(self):
         # \n and \r both send Enter -- the contract base.py, x11 and uinput
@@ -192,6 +193,11 @@ class TestWtypeModifierBatching(unittest.TestCase):
     uinput device for ydotool), so only wtype needs this.
     """
 
+    LAST = ("-p", "VoidSymbol")
+    """GTK3 cannot see the last key of the keymap wtype uploads, so every
+    invocation ends with one nobody needs. Without it Return, the arrows and
+    Ctrl+C did nothing in a GTK3 application on Hyprland."""
+
     def _backend(self):
         self.runner = Recorder()
         return ToolInputBackend(BY_NAME["wtype"], runner=self.runner)
@@ -204,7 +210,7 @@ class TestWtypeModifierBatching(unittest.TestCase):
         gui.release_key("Control_L")
         self.assertEqual(
             self.runner.calls,
-            [["wtype", "-M", "ctrl", "-P", "a", "-p", "a", "-m", "ctrl"]],
+            [["wtype", "-M", "ctrl", "-P", "a", "-p", "a", "-m", "ctrl", *self.LAST]],
         )
 
     def test_a_recognized_modifier_uses_dash_m_not_dash_capital_p(self):
@@ -223,14 +229,17 @@ class TestWtypeModifierBatching(unittest.TestCase):
                 gui.press_key(name)
                 gui.release_key(name)
                 self.assertEqual(
-                    self.runner.calls[-1], ["wtype", "-M", short, "-m", short]
+                    self.runner.calls[-1],
+                    ["wtype", "-M", short, "-m", short, *self.LAST],
                 )
 
     def test_a_plain_tap_still_becomes_one_invocation(self):
         gui = self._backend()
         gui.press_key("a")
         gui.release_key("a")
-        self.assertEqual(self.runner.calls, [["wtype", "-P", "a", "-p", "a"]])
+        self.assertEqual(
+            self.runner.calls, [["wtype", "-P", "a", "-p", "a", *self.LAST]]
+        )
 
     def test_nothing_runs_until_every_held_key_is_released(self):
         gui = self._backend()
@@ -254,7 +263,7 @@ class TestWtypeModifierBatching(unittest.TestCase):
                 [
                     "wtype",
                     "-M", "ctrl", "-M", "shift", "-P", "l",
-                    "-p", "l", "-m", "shift", "-m", "ctrl",
+                    "-p", "l", "-m", "shift", "-m", "ctrl", *self.LAST,
                 ]
             ],
         )  # fmt: skip
@@ -287,6 +296,127 @@ class TestWtypeModifierBatching(unittest.TestCase):
         self.assertEqual(self.runner.calls[-1], ["wtype", "--", "hello"])
         gui.type_text("hello", delay=0.005)
         self.assertEqual(self.runner.calls[-1], ["wtype", "-d", "5", "--", "hello"])
+
+    def test_typed_enter_tab_and_escape_are_not_the_last_key_either(self):
+        # An option after `--` is text, so this shape goes without it, and a
+        # leading dash has to be the key it is.
+        gui = self._backend()
+        for text, delay, argv in [
+            ("Ada\n", 0, ["Ada\n"]),
+            ("a\tb", 0.005, ["-d", "5", "a\tb"]),
+            ("\x1b", 0, ["\x1b"]),
+            ("--x\n", 0, ["-k", "minus", "-k", "minus", "x\n"]),
+            # `-k` waits out the `-d` before it, so the dash needs no `-s`.
+            ("-\n", 0.005, ["-d", "5", "-k", "minus", "\n"]),
+        ]:
+            with self.subTest(text=text):
+                gui.type_text(text, delay=delay)
+                self.assertEqual(self.runner.calls[-1], ["wtype", *argv, *self.LAST])
+
+
+class TestWtypeReportsItsUndeliveredHolds(unittest.TestCase):
+    """The surface CompositeBackend's cross-member guard reads.
+
+    A wtype press is queued, not delivered (see the batching class above),
+    so between press_key and the final release_key the desktop has seen
+    nothing -- and an injection routed to any *other* member in that window
+    lands unmodified. The composite refuses that interleaving, and
+    `undelivered_held_keys` is how it can see the queue from outside.
+    """
+
+    def _backend(self, name):
+        self.runner = Recorder()
+        return ToolInputBackend(BY_NAME[name], runner=self.runner)
+
+    def test_wtype_names_its_queued_holds(self):
+        gui = self._backend("wtype")
+        self.assertEqual(gui.undelivered_held_keys, ())
+        gui.press_key("Control_L")
+        gui.press_key("Shift_L")
+        self.assertEqual(gui.undelivered_held_keys, ("Control_L", "Shift_L"))
+        gui.release_key("Shift_L")
+        self.assertEqual(gui.undelivered_held_keys, ("Control_L",))
+        gui.release_key("Control_L")
+        self.assertEqual(gui.undelivered_held_keys, ())
+
+    def test_a_non_batching_tool_never_reports_a_hold(self):
+        # xdotool's press reaches the X server before press_key returns, so
+        # there is nothing undelivered to report, held or not.
+        gui = self._backend("xdotool")
+        gui.press_key("Control_L")
+        self.assertEqual(gui.undelivered_held_keys, ())
+
+
+class TestYdotoolKeyNames(unittest.TestCase):
+    """press_key/tap_key take the documented key names on ydotool too.
+
+    The tool itself speaks only numeric codes, and answers `Return:1` by
+    pressing nothing and exiting 0.
+    """
+
+    def _backend(self):
+        self.runner = Recorder()
+        return ToolInputBackend(BY_NAME["ydotool"], runner=self.runner)
+
+    def test_keysym_names_resolve_to_codes(self):
+        gui = self._backend()
+        gui.press_key("Return")
+        gui.release_key("Return")
+        self.assertEqual(
+            self.runner.calls,
+            [["ydotool", "key", "28:1"], ["ydotool", "key", "28:0"]],
+        )
+
+    def test_the_two_keys_that_press_the_wrong_thing_elsewhere(self):
+        # X11's Next/Prior are Page Down/Up; the naive evdev reading
+        # (KEY_NEXT/KEY_PREVIOUS) is a media track control -- the exact trap
+        # uinput's table documents. Print likewise must be SYSRQ, not the
+        # printer key.
+        gui = self._backend()
+        gui.press_key("Next")
+        gui.press_key("Prior")
+        gui.press_key("Print")
+        self.assertEqual(
+            [call[-1] for call in self.runner.calls],
+            ["109:1", "104:1", "99:1"],
+        )
+
+    def test_single_characters_resolve_through_the_char_tables(self):
+        gui = self._backend()
+        gui.press_key("a")
+        gui.press_key("-")
+        self.assertEqual([call[-1] for call in self.runner.calls], ["30:1", "12:1"])
+
+    def test_one_digit_is_the_digit_key_as_on_every_other_backend(self):
+        gui = self._backend()
+        for digit in "0123456789":
+            gui.press_key(digit)
+        self.assertEqual(
+            [call[-1] for call in self.runner.calls],
+            [f"{code}:1" for code in (11, 2, 3, 4, 5, 6, 7, 8, 9, 10)],
+        )
+
+    def test_two_or_more_digits_are_a_raw_code(self):
+        gui = self._backend()
+        gui.press_key("125")
+        gui.press_key("01")
+        self.assertEqual([call[-1] for call in self.runner.calls], ["125:1", "1:1"])
+
+    def test_send_keys_still_reaches_the_keys_whose_codes_are_one_digit(self):
+        # The grammar resolves to a code and hands that code to press_key,
+        # which is where a lone digit now means the digit key.
+        gui = pyguitest.Session(self._backend(), pyguitest.detect())
+        gui.send_keys("{ESC}18!")
+        pressed = [c[-1] for c in self.runner.calls if c[-1].endswith(":1")]
+        self.assertEqual(pressed, ["1:1", "2:1", "9:1", "42:1", "2:1"])
+
+    def test_an_unknown_name_is_a_value_error_naming_the_vocabulary(self):
+        gui = self._backend()
+        with self.assertRaises(ValueError) as caught:
+            gui.press_key("NoSuchKey")
+        self.assertIn("NoSuchKey", str(caught.exception))
+        self.assertIn("keysym", str(caught.exception))
+        self.assertEqual(self.runner.calls, [])
 
 
 class TestYdotoolConstructionGate(unittest.TestCase):

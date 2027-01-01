@@ -2667,6 +2667,35 @@ class TestElementReading(BackendTestCase):
         self.assertIsNone(button.selected)
         self.assertFalse(button.selectable)
 
+    def test_a_native_tab_says_whether_it_is_the_open_one(self):
+        # Cocoa publishes no AXSelected for a tab and puts 0/1 in AXValue; Qt
+        # publishes neither.
+        opened, other, qt = (
+            FakeElement(role="AXRadioButton", attrs=attrs)
+            for attrs in ({"kAXValueAttribute": 1}, {"kAXValueAttribute": 0}, {})
+        )
+        FakeElement(role="AXTabGroup", children=[opened, other, qt])
+        backend = self.make()
+        for tab, expected in ((opened, True), (other, False), (qt, None)):
+            with self.subTest(expected=expected):
+                self.assertIs(macos.Element(tab, backend).selected, expected)
+
+    def test_a_tab_that_publishes_its_selection_is_taken_at_its_word(self):
+        tab = FakeElement(
+            role="AXRadioButton",
+            attrs={"kAXSelectedAttribute": True, "kAXValueAttribute": 0},
+        )
+        FakeElement(role="AXTabGroup", children=[tab])
+        self.assertIs(macos.Element(tab, self.make()).selected, True)
+
+    def test_a_radio_button_outside_a_tab_row_is_checked_not_selected(self):
+        radio = macos.Element(
+            FakeElement(role="AXRadioButton", attrs={"kAXValueAttribute": 1}),
+            self.make(),
+        )
+        self.assertIs(radio.checked, True)
+        self.assertIsNone(radio.selected)
+
     def test_disclosure_state_answers_none_where_nothing_publishes_it(self):
         # Measured, and the reason the interface asks a caller to read `expandable`
         # first: an outline row answers the attribute where the application propagates
@@ -3733,6 +3762,58 @@ class TestGeometryAndHitTesting(BackendTestCase):
         }
         element = backend.element_at(640, 400)
         self.assertEqual((element.role, element.pid), (Role.PUSH_BUTTON, 690))
+
+    def _tab_bar(self, backend):
+        """A tab bar with a scroll button drawn over the end of its last tab."""
+
+        def placed(role, title, x, width):
+            return FakeElement(
+                role=role,
+                pid=690,
+                attrs={
+                    "kAXTitleAttribute": title,
+                    "kAXPositionAttribute": point(x, 60),
+                    "kAXSizeAttribute": size(width, 30),
+                },
+            )
+
+        tab = placed("AXRadioButton", "Kitchen Sink", 900, 120)
+        button = placed("AXButton", "Scroll Right", 940, 40)
+        FakeElement(role="AXTabGroup", children=[tab, button])
+        # AX names the tab for every point over it, button or not.
+        backend._ax.at_position = tab
+        return tab, button
+
+    def test_a_hit_test_names_the_scroll_button_drawn_over_a_tab(self):
+        backend = self.make()
+        self._tab_bar(backend)
+        self.assertEqual(backend.element_at(960, 75).name, "Scroll Right")
+        # Beside the button, the tab still answers.
+        self.assertEqual(backend.element_at(910, 75).name, "Kitchen Sink")
+
+    def test_an_application_scoped_hit_test_names_that_button_too(self):
+        backend = self.make(
+            onscreen=self.onscreen_windows(),
+            applications=BackendTestCase.applications(),
+        )
+        tab, button = self._tab_bar(backend)
+        backend._ax.at_position = None
+        for node in (tab, button):
+            node.attrs["kAXPositionAttribute"] = point(620, 390)
+        backend._ax.position_by_element = {backend._ax.applications[690]: (0, tab)}
+        self.assertEqual(backend.element_at(640, 400).name, "Scroll Right")
+
+    def test_a_hit_test_keeps_the_tab_under_anything_but_a_button(self):
+        backend = self.make()
+        _tab, button = self._tab_bar(backend)
+        button.attrs["kAXRoleAttribute"] = "AXStaticText"
+        self.assertEqual(backend.element_at(960, 75).name, "Kitchen Sink")
+
+    def test_a_hit_test_keeps_a_control_that_is_not_a_tab(self):
+        backend = self.make()
+        tab, _button = self._tab_bar(backend)
+        tab.attrs["kAXRoleAttribute"] = "AXCheckBox"
+        self.assertEqual(backend.element_at(960, 75).name, "Kitchen Sink")
 
     def test_a_hit_test_where_ax_declines_answers_none(self):
         backend = self.make()

@@ -103,6 +103,30 @@ class TestInspectCommand(unittest.TestCase):
         self.assertIn("Preferences", text)
         self.assertNotIn("Untitled", text)
 
+    def test_an_invalid_window_regex_is_refused_before_connecting(self):
+        # `--window "New Document (Draft"` -- the unterminated group a
+        # literal title with a parenthesis produces -- used to die with an
+        # uncaught re.error traceback, after opening a session, for a
+        # mistake knowable up front. The refusal names the flag, the
+        # input, and the remedy, and never connects.
+        stderr = io.StringIO()
+        with mock.patch("pyguitest.__main__.connect") as connect:
+            with contextlib.redirect_stderr(stderr):
+                code = main(["inspect", "--window", "New Document (Draft"])
+        self.assertEqual(code, 2)
+        connect.assert_not_called()
+        self.assertIn("New Document (Draft", stderr.getvalue())
+        self.assertIn("regular expression", stderr.getvalue())
+
+    def test_tree_data_raises_a_named_value_error_for_a_bad_regex(self):
+        # The library half of the same refusal, for callers that import
+        # tree_data directly.
+        from pyguitest.inspect import tree_data
+
+        with self.assertRaises(ValueError) as caught:
+            tree_data(self._gui_with_one_window(), window="New Document (Draft")
+        self.assertIn("New Document (Draft", str(caught.exception))
+
     def test_missing_capability_prints_advice_and_fails(self):
         gui = _FakeGui(supports_element_tree=False)
 
