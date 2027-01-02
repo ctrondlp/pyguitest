@@ -452,6 +452,19 @@ gui = connect(
 save_it_yourself(gui.backend.member("eiinput").restore_token)
 ```
 
+If `connect()` fails *after* the dialog was approved, the exception carries the
+new token, so the next run need not ask again. That needs python-libei 0.10.0
+where the failure was the portal's own last step:
+
+```python
+try:
+    gui = connect(backend="eiinput", backend_options=options)
+except PyGUITestError as exc:
+    if exc.restore_token:
+        save_it_yourself(exc.restore_token)
+    raise
+```
+
 pyguitest deliberately never writes the token anywhere itself — see the
 caution below for why that is your decision rather than the library's.
 

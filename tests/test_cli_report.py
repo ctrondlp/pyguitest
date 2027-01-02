@@ -47,7 +47,12 @@ class _FakeGui:
 
 class TestReportAdviceGating(unittest.TestCase):
     def _run(self, gui):
-        with mock.patch("pyguitest.__main__.connect", return_value=gui):
+        # The bus is the machine's, not the fake desktop's: unpatched, these
+        # pass where one is running and fail on a CI runner, which has none.
+        with (
+            mock.patch("pyguitest.__main__.connect", return_value=gui),
+            mock.patch("pyguitest.__main__.a11y_bus_probe", return_value=True),
+        ):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 _report()

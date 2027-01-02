@@ -17,6 +17,14 @@ if TYPE_CHECKING:
 class PyGUITestError(Exception):
     """Base for every error raised by this package."""
 
+    restore_token: str | None = None
+    """A token the portal issued before the failure, or None.
+
+    Set where the user had already approved input and `connect()` failed after
+    that. Save it as you would the backend's own `restore_token`: a portal may
+    accept a token only once, so the one passed in may no longer work.
+    """
+
 
 class BackendUnavailable(PyGUITestError):
     """No backend could drive the current session."""

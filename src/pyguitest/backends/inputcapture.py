@@ -133,13 +133,15 @@ class InputCaptureBackend(GUIBackend):
             ) from exc
         except portal.PortalTimeoutError as exc:
             # Nobody answered the dialog, which is not a missing portal.
-            raise PermissionRequired(
-                Capability.INPUT_CAPTURE, self.name, str(exc)
-            ) from exc
+            error = PermissionRequired(Capability.INPUT_CAPTURE, self.name, str(exc))
+            error.restore_token = getattr(exc, "restore_token", None)
+            raise error from exc
         except portal.PortalError as exc:
             # PortalVersionError, an unreachable session bus, or any other
             # portal-side failure -- none of them the user having said no.
-            raise BackendUnavailable(str(exc)) from exc
+            unavailable = BackendUnavailable(str(exc))
+            unavailable.restore_token = getattr(exc, "restore_token", None)
+            raise unavailable from exc
         self.restore_token = self._session.restore_token
         # Read once, here, rather than per `capabilities` call: the grant
         # cannot change for the life of a session, and keeping the

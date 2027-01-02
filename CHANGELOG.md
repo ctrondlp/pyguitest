@@ -26,6 +26,12 @@ All notable changes to pyguitest are recorded here. The format follows
   carry options for several platforms. A misspelled backend, or an opt-in
   one that only `backend=` can select, raises `ValueError`.
 
+- **`restore_token` on every pyguitest exception.** When the user approved
+  the portal's dialog and `connect()` then failed, the new token went with the
+  backend that was never returned, so the next run asked again. The exception
+  now carries it, or `None`. See
+  [input.md](docs/input.md#avoiding-repeat-consent-dialogs).
+
 - **`xkb.Keymap.lock_keys`**, the keys whose press toggles a lock.
 
 - **Media and browser keys, under one name everywhere.** `XF86AudioMute`,

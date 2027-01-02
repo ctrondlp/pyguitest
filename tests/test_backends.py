@@ -1122,6 +1122,33 @@ class TestConstructionFailuresPropagateWhenNamed(unittest.TestCase):
             select(detect(), ["flaky"])
         self.assertIn("a specific, real reason", str(ctx.exception))
 
+    def test_a_token_from_an_earlier_member_is_on_the_later_ones_error(self):
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.capabilities import CapabilitySet
+
+        class Approved(GUIBackend):
+            capabilities = property(lambda self: CapabilitySet())
+
+            def __init__(self, name):
+                self._name = name
+                self.restore_token = f"{name}'s"
+
+            name = property(lambda self: self._name)
+
+        for name in ("first", "second"):
+            self.backends.register(lambda env, name=name: Approved(name), name)
+        self._register_failing("flaky")
+        for names, token in (
+            (["first", "flaky"], "first's"),
+            (["flaky", "first"], None),
+            # Which backend it belongs to could not be said.
+            (["first", "second", "flaky"], None),
+        ):
+            with self.subTest(names=names):
+                with self.assertRaises(BackendUnavailable) as ctx:
+                    select(detect(), names)
+                self.assertEqual(ctx.exception.restore_token, token)
+
     def test_an_opt_in_factory_gets_the_same_treatment(self):
         # The concrete motivating case: eiinput/portal/portalcapture are all
         # opt_in=True, reachable only by name -- exactly where the old

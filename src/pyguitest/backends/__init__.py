@@ -210,7 +210,17 @@ def _build_named(environment, names, options):
             if backend is None:
                 raise BackendUnavailable(f"backend {name!r} cannot drive this session")
             built.append(backend)
-    except BaseException:
+    except BaseException as exc:
+        # A backend built before the one that failed may hold a token the user
+        # has just approved, and nobody will be handed that backend to read it
+        # from. Two of them could not be told apart, so neither is offered.
+        tokens = [t for b in built if (t := getattr(b, "restore_token", None))]
+        if (
+            isinstance(exc, PyGUITestError)
+            and exc.restore_token is None
+            and len(tokens) == 1
+        ):
+            exc.restore_token = tokens[0]
         # Cleanup only, as above -- and best-effort per member, _combine's
         # shape: one backend failing to close must neither leak the ones
         # built after it nor replace the factory's own error, which is the

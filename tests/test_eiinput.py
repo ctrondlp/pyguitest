@@ -1430,6 +1430,39 @@ class TestNegotiation(unittest.TestCase):
         self.assertTrue(session.closed)
         self.assertIsNone(gui._session)
 
+    def test_a_token_issued_before_the_failure_is_on_the_error(self):
+        from pyguitest.errors import PortalTimeout
+
+        for error, expected in (
+            (FakePortalError("ConnectToEIS failed"), BackendUnavailable),
+            (FakePortalTimeoutError("ConnectToEIS", 60), PortalTimeout),
+        ):
+            with self.subTest(expected=expected.__name__):
+                error.restore_token = "new"
+                LibeiBackend, _portal = self._backend(error=error)
+                with self.assertRaises(expected) as ctx:
+                    LibeiBackend()
+                self.assertEqual(ctx.exception.restore_token, "new")
+
+    def test_an_error_from_an_older_python_libei_has_no_token(self):
+        LibeiBackend, _portal = self._backend(error=FakePortalError("no bus"))
+        with self.assertRaises(BackendUnavailable) as ctx:
+            LibeiBackend()
+        self.assertIsNone(ctx.exception.restore_token)
+
+    def test_a_token_survives_no_device_appearing(self):
+        LibeiBackend, _portal = self._backend(
+            session=FakeSession(restore_token="new"),
+            sender=FakeSender(event_batches=[]),
+        )
+        with (
+            _always_ready(),
+            mock.patch("pyguitest.backends.eiinput._DEVICE_TIMEOUT", 0.05),
+            self.assertRaises(BackendUnavailable) as ctx,
+        ):
+            LibeiBackend()
+        self.assertEqual(ctx.exception.restore_token, "new")
+
     def test_a_failed_construction_closes_the_session_it_negotiated(self):
         # The reachable leak: negotiation succeeds, the consent has been
         # granted, and then no device resumes within _DEVICE_TIMEOUT. The

@@ -371,7 +371,11 @@ class LibeiBackend(GUIBackend):
                         ) from exc
                 self._device, self._keyboard = self._wait_for_devices()
                 self._keymap = self._compile_keymap(self._keyboard)
-            except BaseException:
+            except BaseException as exc:
+                # The token would be lost with this object otherwise, and the
+                # user asked to approve again what they just approved.
+                if isinstance(exc, PyGUITestError):
+                    exc.restore_token = self.restore_token
                 # Nothing else can close a session negotiated by a
                 # constructor that then raised: close() is never reached on
                 # an object that was never returned, and the session lives
@@ -415,6 +419,7 @@ class LibeiBackend(GUIBackend):
                 timeout=_PORTAL_TIMEOUT,
             )
         except portal.PortalTimeoutError as exc:
+            self.restore_token = getattr(exc, "restore_token", None)
             raise PortalTimeout(exc.step, exc.timeout) from exc
         except portal.PortalDeniedError as exc:
             raise PermissionRequired(
@@ -424,7 +429,9 @@ class LibeiBackend(GUIBackend):
             # PortalVersionError (RemoteDesktop too old for ConnectToEIS),
             # an unreachable session bus, and any other portal-side failure:
             # all "this backend cannot run here", none of them the user
-            # having said no.
+            # having said no. The token is python-libei 0.10.0's; an older
+            # one drops it.
+            self.restore_token = getattr(exc, "restore_token", None)
             raise BackendUnavailable(str(exc)) from exc
         self.restore_token = session.restore_token
         return session
