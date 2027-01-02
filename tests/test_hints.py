@@ -407,6 +407,42 @@ class TestToolkitAccessibilityHint(unittest.TestCase):
         self.assertTrue([h for h in hints if h.component == "AT-SPI"])
 
 
+class TestAccessibilityBusHint(unittest.TestCase):
+    """A bus that refuses connections, which installing nothing will fix."""
+
+    _USABLE = {"has_atspi": True, "has_pygobject": True, "has_dogtail": True}
+
+    def _components(self, answer, **overrides):
+        env = environment(**{**self._USABLE, **overrides})
+        return [h.component for h in hints_for(env, distro="fedora", a11y_bus=answer)]
+
+    def test_a_refused_bus_is_named(self):
+        text = advice(environment(**self._USABLE), distro="fedora", a11y_bus=False)
+        self.assertIn("the accessibility bus", text)
+        self.assertIn("Log out and back in", " ".join(text.split()))
+
+    def test_an_answering_or_unasked_bus_is_not(self):
+        for answer in (True, None):
+            with self.subTest(answer=answer):
+                self.assertNotIn("the accessibility bus", self._components(answer))
+
+    def test_it_defers_to_the_install_hint(self):
+        components = self._components(False, has_dogtail=False)
+        self.assertIn("AT-SPI", components)
+        self.assertNotIn("the accessibility bus", components)
+
+    def test_it_replaces_the_kde_bridge_hint(self):
+        env = environment(compositor=Compositor.KWIN, **self._USABLE)
+        components = [
+            h.component
+            for h in hints_for(
+                env, distro="fedora", toolkit_accessibility=False, a11y_bus=False
+            )
+        ]
+        self.assertIn("the accessibility bus", components)
+        self.assertNotIn("the GTK accessibility bridge", components)
+
+
 class TestTheProbeItself(unittest.TestCase):
     """`gsettings get`, and every way it can decline to answer.
 

@@ -236,9 +236,8 @@ def gather(gui, x, y):
 
     if not gui.supports(Capability.ELEMENT_TREE):
         result["matches"] = (
-            "ELEMENT_TREE unsupported -- element automation needs AT-SPI: "
-            "sudo dnf install python3-gobject python3-pyatspi at-spi2-core; "
-            "pip install -e '.[atspi]'"
+            "ELEMENT_TREE unsupported -- run `pyguitest doctor` for what is "
+            "missing on this platform and how to install it"
         )
     elif not gui.supports(Capability.WINDOW_GEOMETRY):
         result["matches"] = (

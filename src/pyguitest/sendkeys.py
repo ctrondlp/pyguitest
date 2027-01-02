@@ -164,7 +164,8 @@ class KeySender:
             if pending_pause:
                 raise ValueError(
                     f"'PAUSE' in send_keys must be followed by a number of "
-                    f"milliseconds, not {token!r}"
+                    f"milliseconds, not {token!r}; the Pause *key* is "
+                    "{PAU}"
                 )
             if len(token) == 1:
                 last_action = (self.press_literal, token)
@@ -183,7 +184,8 @@ class KeySender:
             # nothing.
             raise ValueError(
                 "'PAUSE' in send_keys must be followed by a number of "
-                "milliseconds; '{PAUSE}' on its own waits for nothing"
+                "milliseconds; '{PAUSE}' on its own waits for nothing, and "
+                "the Pause *key* is {PAU}"
             )
 
     def count(

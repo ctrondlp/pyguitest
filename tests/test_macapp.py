@@ -74,6 +74,13 @@ class TestBundleTarget(unittest.TestCase):
         target = macapp.bundle_target([str(self.bundle), "--flag"])
         self.assertEqual(target, (str(self.bundle), ["--flag"]))
 
+    def test_a_path_object_is_a_command_part_like_any_other(self):
+        # Popen takes path-likes, so start_app does: the string tests here
+        # raised TypeError on one before anything was launched.
+        target = macapp.bundle_target([self.bundle, Path("notes.txt")])
+        self.assertEqual(target, (str(self.bundle), ["notes.txt"]))
+        self.assertIsNone(macapp.bundle_target([Path("/bin/echo"), "hi"]))
+
     def test_a_dot_app_path_that_is_not_a_directory_does_not(self):
         self.assertIsNone(macapp.bundle_target([str(self.root / "Ghost.app")]))
 

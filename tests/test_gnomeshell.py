@@ -1075,10 +1075,30 @@ class TestCaptureWindow(GnomeShellTestCase):
         with self.assertRaises(ValueError):
             self.gui.capture(window=window, region=(0, 0, 10, 10))
 
-    def test_the_extensions_own_reason_is_reported_on_failure(self):
-        with self.assertRaises(PyGUITestError) as caught:
+    def test_a_window_that_is_gone_is_window_not_found(self):
+        # As it is from every other call on this backend.
+        with self.assertRaises(WindowNotFound) as caught:
             self.gui.capture(window=999, path=self._tempname())
         self.assertIn("no window with id 999", str(caught.exception))
+
+    def test_the_extensions_own_reason_is_reported_on_failure(self):
+        window = self.gui.windows()[0]
+        with mock.patch.object(
+            self.gui, "_call", side_effect=self._refusing(self.gui._call)
+        ):
+            with self.assertRaises(PyGUITestError) as caught:
+                self.gui.capture(window=window, path=self._tempname())
+        self.assertNotIsInstance(caught.exception, WindowNotFound)
+        self.assertIn("disk full", str(caught.exception))
+
+    @staticmethod
+    def _refusing(real):
+        def call(method, *arguments, **keywords):
+            if method == "CaptureWindow":
+                return (False, "disk full")
+            return real(method, *arguments, **keywords)
+
+        return call
 
     def test_capture_is_refused_when_the_extension_cannot_do_it(self):
         gui = self.module.GnomeShellBackend(

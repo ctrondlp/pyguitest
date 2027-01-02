@@ -458,6 +458,116 @@ class TestNamedComposition(unittest.TestCase):
             self.assertTrue(gui.supports(Capability.WINDOW_LIST))
 
 
+class TestOptionsWithNoBackendNamed(TestNamedComposition):
+    """`backend_options` reaches automatic composition, keyed by name.
+
+    It was read only when a backend was named, so the call
+    `docs/troubleshooting.md` prescribes for a slow accessibility bus --
+    `connect(backend_options={"atspi": {"call_timeout": 45}})` -- changed
+    nothing and said nothing.
+    """
+
+    def test_options_reach_the_backend_they_are_keyed_to(self):
+        self._register(("a", 90, {}), ("b", 80, {}))
+        select(detect(), None, {"b": {"call_timeout": 45}})
+        self.assertEqual(self.built["a"].options, {})
+        self.assertEqual(self.built["b"].options, {"call_timeout": 45})
+
+    def test_a_name_that_is_no_backend_is_refused(self):
+        self._register(("a", 90, {}))
+        with self.assertRaises(ValueError) as raised:
+            select(detect(), None, {"atsp": {"call_timeout": 45}})
+        self.assertIn("'atsp'", str(raised.exception))
+        self.assertNotIn("a", self.built)
+
+    def test_a_flat_dict_is_refused_the_same_way(self):
+        # With nothing named there is no backend a flat option belongs to.
+        self._register(("a", 90, {}))
+        with self.assertRaises(ValueError):
+            select(detect(), None, {"call_timeout": 45})
+
+    def test_options_for_an_opt_in_backend_say_to_name_it(self):
+        self._register(("a", 90, {}))
+        self.backends.register(self._fake("asks"), "asks", priority=50, opt_in=True)
+        with self.assertRaises(ValueError) as raised:
+            select(detect(), None, {"asks": {"persist_mode": 2}})
+        self.assertIn("backend=", str(raised.exception))
+        self.assertNotIn("asks", self.built)
+
+    def test_options_for_a_backend_this_desktop_lacks_are_not_an_error(self):
+        # One script, several desktops: {"atspi": ...} on Windows configures
+        # a member that session does not have.
+        self._register(("a", 90, {}), ("elsewhere", 80, {"builds": False}))
+        backend = select(detect(), None, {"elsewhere": {"call_timeout": 45}})
+        self.assertEqual(backend.name, "a")
+
+    def test_an_option_the_factory_has_no_parameter_for_is_a_type_error(self):
+        self.backends.register(lambda environment: None, "strict", priority=90)
+        with self.assertRaises(TypeError):
+            select(detect(), None, {"strict": {"nope": 1}})
+
+
+class TestNoFactoryDropsAnOption(unittest.TestCase):
+    """Every registered factory refuses an option it does not understand.
+
+    `select` promises a TypeError for one, "since the alternative is
+    silently ignoring what the caller asked for" -- and three factories
+    did exactly that, taking `**options` and reading none or one of them.
+    `connect(backend="x11", backend_options={"display": ":99"})` drove the
+    ambient `$DISPLAY`.
+
+    Compared across the whole registry rather than fixed where it was
+    noticed: a factory either has no `**options` at all, so Python refuses
+    the extra itself, or hands the whole dict on to a constructor that
+    does.
+    """
+
+    def test_a_factory_taking_arbitrary_options_forwards_all_of_them(self):
+        import inspect
+
+        for _priority, name, factory, _opt_in in backends._REGISTRY:
+            parameters = inspect.signature(factory).parameters.values()
+            if not any(p.kind is p.VAR_KEYWORD for p in parameters):
+                continue
+            with self.subTest(backend=name):
+                self.assertIn("**options)", inspect.getsource(factory))
+
+    def test_the_factories_that_dropped_options_now_refuse_them(self):
+        environment = _env(session_type=SessionType.X11)
+        for factory in (
+            backends._x11_factory,
+            backends._win32_factory,
+            backends._uia_factory,
+            backends._atspi_factory,
+        ):
+            with self.subTest(factory=factory.__name__), self.assertRaises(TypeError):
+                factory(environment, display=":99")
+
+    def test_x11_builds_on_a_named_display_whatever_the_session_type(self):
+        # A headless login detects as neither X11 nor XWayland, and that is
+        # where a virtual X server gets driven.
+        with (
+            mock.patch("pyguitest.backends.x11.available", return_value=True),
+            mock.patch("pyguitest.backends.x11.X11Backend") as built,
+        ):
+            environment = _env(session_type=SessionType.WAYLAND)
+            backends._x11_factory(environment, display_name=":99")
+        built.assert_called_once_with(environment, display_name=":99")
+
+    def test_atspi_hands_call_timeout_to_the_backend(self):
+        with (
+            mock.patch("pyguitest.backends._atspi.available", return_value=True),
+            mock.patch("pyguitest.backends._atspi.AtspiBackend") as built,
+        ):
+            environment = _env()
+            backends._atspi_factory(environment, call_timeout=45)
+            backends._atspi_factory(environment)
+        self.assertEqual(
+            built.call_args_list,
+            [mock.call(environment, call_timeout=45), mock.call(environment)],
+        )
+
+
 class TestSessionFacade(unittest.TestCase):
     def setUp(self):
         # Every test here is about a session with *few* capabilities -- one of
@@ -1011,6 +1121,33 @@ class TestConstructionFailuresPropagateWhenNamed(unittest.TestCase):
         with self.assertRaises(BackendUnavailable) as ctx:
             select(detect(), ["flaky"])
         self.assertIn("a specific, real reason", str(ctx.exception))
+
+    def test_a_token_from_an_earlier_member_is_on_the_later_ones_error(self):
+        from pyguitest.backends.base import GUIBackend
+        from pyguitest.capabilities import CapabilitySet
+
+        class Approved(GUIBackend):
+            capabilities = property(lambda self: CapabilitySet())
+
+            def __init__(self, name):
+                self._name = name
+                self.restore_token = f"{name}'s"
+
+            name = property(lambda self: self._name)
+
+        for name in ("first", "second"):
+            self.backends.register(lambda env, name=name: Approved(name), name)
+        self._register_failing("flaky")
+        for names, token in (
+            (["first", "flaky"], "first's"),
+            (["flaky", "first"], None),
+            # Which backend it belongs to could not be said.
+            (["first", "second", "flaky"], None),
+        ):
+            with self.subTest(names=names):
+                with self.assertRaises(BackendUnavailable) as ctx:
+                    select(detect(), names)
+                self.assertEqual(ctx.exception.restore_token, token)
 
     def test_an_opt_in_factory_gets_the_same_treatment(self):
         # The concrete motivating case: eiinput/portal/portalcapture are all

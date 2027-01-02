@@ -7,11 +7,12 @@ the suite has to give the same answers on an X11 box and a Wayland one.
 
 import ctypes
 import dataclasses
+import os
 import subprocess
 import unittest
 from unittest import mock
 
-from pyguitest import session
+from pyguitest import hints, session
 from pyguitest.session import Compositor, SessionType, detect
 
 
@@ -597,6 +598,15 @@ class TestGnomeExtensionStateProbe(unittest.TestCase):
         self.assertEqual(self._answer(return_value=self._info("INACTIVE")), "inactive")
         self.assertEqual(self._answer(return_value=self._info("ERROR")), "error")
 
+    def test_the_tool_is_asked_for_untranslated_output(self):
+        # "State" and "ACTIVE" are both translated, so a localized session
+        # read every extension as one whose state could not be asked.
+        run = mock.Mock(return_value=self._info("ACTIVE"))
+        self._answer(new=run)
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(environment["LC_ALL"], "C")
+        self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
+
     def test_other_not_running_states_all_collapse_to_inactive(self):
         # OUT OF DATE / INITIALIZED / DISABLING all mean "not running this
         # session's code", and the remedy for every one is a fresh login.
@@ -780,6 +790,42 @@ class TestToolDiscoveryMatchesTheSession(unittest.TestCase):
             env(WAYLAND_DISPLAY="wayland-0", XDG_CURRENT_DESKTOP="sway")
         )
         self.assertNotIn("xdotool", tools_found)
+
+
+class TestInProcessInput(unittest.TestCase):
+    """`x11` and `eiinput` inject with no tool installed, and say so."""
+
+    def _bare(self, session_type, **fields):
+        return dataclasses.replace(
+            linux_detect(env(DISPLAY=":0")),
+            session_type=session_type,
+            input_tools=(),
+            has_libei=False,
+            uinput_writable=False,
+            **fields,
+        )
+
+    def test_python_xlib_alone_injects_on_x11(self):
+        e = self._bare(SessionType.X11, has_xlib=True)
+        self.assertTrue(e.can_inject_input)
+        self.assertEqual(e.input_transport, "XTest (in-process)")
+        self.assertNotIn("input injection", [h.component for h in hints.hints_for(e)])
+
+    def test_it_reaches_no_native_wayland_client(self):
+        e = self._bare(SessionType.XWAYLAND, has_xlib=True)
+        self.assertFalse(e.can_inject_input)
+        self.assertIsNone(e.input_transport)
+
+    def test_the_library_without_the_binding_is_not_libei(self):
+        # It ships with most Wayland desktops, and the binding with none.
+        for library, binding in ((True, False), (False, True), (True, True)):
+            with (
+                self.subTest(library=library, binding=binding),
+                mock.patch("pyguitest.session._lib", return_value=library),
+                mock.patch("pyguitest.session._module", return_value=binding),
+            ):
+                e = linux_detect(env(WAYLAND_DISPLAY="wayland-0"))
+                self.assertEqual(e.has_libei, library and binding)
 
 
 class TestAtspiDetection(unittest.TestCase):

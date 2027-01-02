@@ -15,13 +15,29 @@ clicking at (842, 612) breaks the moment the window moves, whereas
 `gui.button("OK").click()` does not. Use these when there is no accessible
 element to aim at -- a canvas, a game, a custom-drawn control.
 
-    python3 examples/07_keys_and_pointer.py
+**This types into whatever holds keyboard focus, selects all of it and
+deletes it**, then moves the real pointer and clicks. Give it a scratch
+editor: the countdown is there so you can focus one.
+
+    python3 examples/07_keys_and_pointer.py              # 5 second countdown
+    python3 examples/07_keys_and_pointer.py --countdown 10
 """
 
+import argparse
 import sys
 
 import pyguitest
 from pyguitest import Capability, quote_for_type
+
+parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+parser.add_argument(
+    "--countdown",
+    type=float,
+    default=5.0,
+    metavar="SECONDS",
+    help="time to focus a scratch editor before anything is typed",
+)
+options = parser.parse_args()
 
 gui = pyguitest.connect()
 
@@ -32,6 +48,12 @@ if not gui.supports(Capability.KEY_EVENT):
         "No key injection on this session. See example 01 for what is "
         "missing, or `pyguitest doctor` for what to install."
     )
+
+print(
+    "This selects all and deletes in the focused window. Focus a scratch "
+    f"editor now; starting in {options.countdown:g} seconds (Ctrl+C to stop)."
+)
+gui.wait(options.countdown)
 
 print("send_keys understands the X11::GUITest notation:")
 gui.send_keys("hello{SPC}world")

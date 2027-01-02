@@ -79,7 +79,7 @@ _ALL = [
         "module global",
         C.TIMING,
         Tier.PORTABLE,
-        "Session(event_delay=)",
+        "connect(event_delay=)",
         "SECONDS, not milliseconds: SetEventSendDelay(10) is event_delay=0.01. "
         "The original returned the old value and defaulted to 10 ms; the "
         "Session attribute defaults to 0.0 and the setter returns nothing",
@@ -98,7 +98,7 @@ _ALL = [
         "module global",
         C.TIMING,
         Tier.PORTABLE,
-        "Session(key_delay=)",
+        "connect(key_delay=)",
         "SECONDS, not milliseconds: SetKeySendDelay(50) is key_delay=0.05. "
         "The original returned the old value; the default is 0 in both",
     ),

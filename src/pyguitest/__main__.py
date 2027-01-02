@@ -113,6 +113,7 @@ def _report() -> int:
                 capabilities=gui.capabilities,
                 toolkit_accessibility=bridge,
                 extension_state=ext_state,
+                a11y_bus=a11y_bus_probe(),
             )
         )
         if found:
@@ -143,6 +144,7 @@ def _doctor() -> int:
                 capabilities=gui.capabilities,
                 toolkit_accessibility=toolkit_accessibility(),
                 extension_state=_extension_state(gui.environment),
+                a11y_bus=a11y_bus_probe(),
             )
         )
         widths = _x11_altgr_widths(gui)
@@ -618,7 +620,11 @@ def _inspect(json_output: bool = False, window: str | None = None) -> int:
                     capabilities=gui.capabilities,
                     toolkit_accessibility=toolkit_accessibility(),
                     extension_state=_extension_state(gui.environment),
-                )
+                    a11y_bus=a11y_bus_probe(),
+                ),
+                # Not stdout: that is where the tree goes, and
+                # `inspect --json > tree.json` is documented.
+                file=sys.stderr,
             )
             return 1
         data = tree_data(gui, window=window)
@@ -724,14 +730,16 @@ def _scan(paths, json_output=False):
     non-zero. Skipping it quietly was worse than it looks: the status is
     what a CI migration gate reads, so a directory whose readable files
     happen to be clean passed the gate while part of the tree had never
-    been scanned at all -- a green answer to a question nobody asked.
+    been scanned at all -- a green answer to a question nobody asked. Finding
+    no Perl source at all is the same answer, so that fails too.
     """
     hits: Counter[str] = Counter()
     const_hits: Counter[str] = Counter()
     per_file: dict[str, PerlScan] = {}
     unreadable: list[str] = []
 
-    for path in _perl_sources(paths):
+    sources = list(_perl_sources(paths))
+    for path in sources:
         try:
             source = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -748,7 +756,14 @@ def _scan(paths, json_output=False):
 
     blocked = [n for n in hits if LEGACY[n].tier is Tier.NO_PATH]
     unspelled = [n for n in hits if LEGACY[n].replacement is None]
-    status = 1 if blocked or unspelled or unreadable else 0
+    status = 1 if blocked or unspelled or unreadable or not sources else 0
+
+    if not sources:
+        print(
+            f"no Perl source ({', '.join(_PERL_SUFFIXES)}) under "
+            f"{', '.join(map(str, paths))}; nothing was scanned",
+            file=sys.stderr,
+        )
 
     if json_output:
         data = _scan_data(per_file, hits, const_hits)
@@ -756,6 +771,8 @@ def _scan(paths, json_output=False):
         print(json.dumps(data, indent=2))
         return status
 
+    if not sources:
+        return status
     if not hits and not const_hits:
         print("No X11::GUITest calls found.")
         if unreadable:

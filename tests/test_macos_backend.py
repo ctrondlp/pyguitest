@@ -1468,25 +1468,39 @@ class TestWindowWrites(BackendTestCase):
         self.assertEqual(self.backend._snapshots, {})
 
     def test_a_write_to_a_window_whose_ax_element_is_missing_is_refused(self):
-        # A handle the AX side cannot match -- stale, or an application whose window
-        # list
-        # is malformed -- is a typed refusal rather than a write aimed at whatever came
+        # A handle the AX side cannot match -- an application whose window list is
+        # malformed -- is a typed refusal rather than a write aimed at whatever came
         # first in the list.
-        gone = macos.Window(9999, self.backend, pid=2829)
-        with self.assertRaises(CapabilityUnsupported) as caught:
-            self.backend.move_window(gone, 1, 1)
+        with mock.patch.object(
+            self.backend, "_ax_window_match", return_value=(None, False, False)
+        ):
+            with self.assertRaises(CapabilityUnsupported) as caught:
+                self.backend.move_window(self.terminal, 1, 1)
         self.assertIn("no AX window matches its handle", str(caught.exception))
+
+    def test_a_write_to_a_window_that_has_closed_says_so(self):
+        gone = macos.Window(9999, self.backend, pid=2829)
+        for act in (
+            self.backend.close_window,
+            self.backend.minimize_window,
+            lambda w: self.backend.move_window(w, 1, 1),
+            lambda w: self.backend.resize_window(w, 1, 1),
+        ):
+            with self.assertRaises(WindowNotFound):
+                act(gone)
 
     def test_a_refused_write_names_the_capability_it_needed(self):
         # Placement and resize are separate capabilities, so a caller reading the error
         # can tell which one to stop depending on.
-        gone = macos.Window(9999, self.backend, pid=2829)
         for method, capability in (
             (self.backend.move_window, Capability.WINDOW_PLACEMENT),
             (self.backend.resize_window, Capability.WINDOW_RESIZE),
         ):
-            with self.assertRaises(CapabilityUnsupported) as caught:
-                method(gone, 1, 1)
+            with mock.patch.object(
+                self.backend, "_ax_window_match", return_value=(None, False, False)
+            ):
+                with self.assertRaises(CapabilityUnsupported) as caught:
+                    method(self.terminal, 1, 1)
             self.assertIs(caught.exception.capability, capability)
 
     def test_a_refusal_says_which_write_it_was(self):
@@ -2391,6 +2405,23 @@ class TestWindowCapture(BackendTestCase):
         backend.capture(window=265, path=path)
         self.assertEqual(calls, [["screencapture", "-x", "-o", "-l", "265", path]])
 
+    def test_a_closed_window_is_window_not_found_and_spawns_nothing(self):
+        backend, calls = self.make_capturing(onscreen=self.onscreen_windows())
+        with self.assertRaises(WindowNotFound):
+            backend.capture(window=999999, path=self.destination())
+        self.assertEqual(calls, [])
+
+    def test_a_window_closing_while_the_tool_runs_is_not_a_black_image(self):
+        # The tool exits 0 and writes a black picture of the right size, so
+        # only the window list can tell.
+        backend, calls = self.make_capturing(onscreen=self.onscreen_windows())
+        window = backend.windows()[-1]
+        entry = backend._entry_for(window.handle)
+        with mock.patch.object(backend, "_entry_for", side_effect=[entry, None]):
+            with self.assertRaises(WindowNotFound):
+                backend.capture(window=window, path=self.destination())
+        self.assertEqual(len(calls), 1)
+
     def test_a_denied_grant_refuses_before_the_tool_is_spawned(self):
         # A denied Screen Recording grant is exit 0 and a black image, so the gate
         # has to come first: nothing after it could tell that the tool had failed.
@@ -2528,6 +2559,50 @@ class TestElementReading(BackendTestCase):
         self.assertEqual(self.element(role="AXCheckBox").role, Role.CHECK_BOX)
         node = self.element(role="AXCheckBox", attrs={"kAXSubroleAttribute": ""})
         self.assertEqual(node.role, Role.CHECK_BOX)
+
+    def test_a_native_password_field_is_told_by_its_subrole(self):
+        # NSSecureTextField, measured on macOS 26: role AXTextField. It read
+        # back as `entry`, so a recorder asking "is this a password" got no.
+        secret = self.element(
+            role="AXTextField", attrs={"kAXSubroleAttribute": "AXSecureTextField"}
+        )
+        self.assertEqual(secret.role, Role.PASSWORD_TEXT)
+        self.assertEqual(self.element(role="AXTextField").role, Role.ENTRY)
+        for asked, found in (
+            (Role.PASSWORD_TEXT, True),
+            (Role.ENTRY, False),
+            ("AXTextField", True),
+        ):
+            with self.subTest(asked=asked):
+                matches = self.backend._build_predicate(asked, *[None] * 5)
+                self.assertIs(matches(secret), found)
+
+    def test_a_qt_password_field_is_told_by_its_description(self):
+        # Qt 6.12 publishes no subrole, and describes the field in the words
+        # AppKit has for that subrole, whatever the language.
+        words = {"AXSecureTextField": "gesichertes Textfeld", None: "Textfeld"}
+        appkit = types.SimpleNamespace(
+            NSAccessibilityRoleDescription=lambda _role, subrole: words[subrole]
+        )
+        with mock.patch.dict(sys.modules, {"AppKit": appkit}):
+            self.backend._secure_words = macos._secure_description()
+        for described, role in (
+            ("gesichertes Textfeld", Role.PASSWORD_TEXT),
+            ("Textfeld", Role.ENTRY),
+        ):
+            with self.subTest(described=described):
+                field = self.element(
+                    role="AXTextField",
+                    attrs={"kAXRoleDescriptionAttribute": described},
+                )
+                self.assertEqual(field.role, role)
+
+    def test_a_system_with_one_description_for_both_decides_nothing_by_it(self):
+        appkit = types.SimpleNamespace(
+            NSAccessibilityRoleDescription=lambda _role, _subrole: "text field"
+        )
+        with mock.patch.dict(sys.modules, {"AppKit": appkit}):
+            self.assertIsNone(macos._secure_description())
 
     def test_only_the_subrole_consulting_roles_pay_for_the_read(self):
         """The cost, kept where it earns itself -- as `_AX_PARENT_ROLES` does.
@@ -3051,6 +3126,52 @@ class TestVisibilityIsLenientAboutAFailedRead(BackendTestCase):
         )
         self.assertFalse(macos.Element(child, backend).visible)
 
+    def _in_a_window(self, minimized, onscreen):
+        """A button inside one window, which is or is not in the on-screen list."""
+        child = self.rectangular()
+        attrs = {
+            "kAXPositionAttribute": point(0, 0),
+            "kAXSizeAttribute": size(400, 300),
+        }
+        if minimized is not None:
+            attrs["kAXMinimizedAttribute"] = minimized
+        window_node = FakeElement(
+            role="AXWindow", attrs=attrs, children=[child], pid=2829
+        )
+        listed = window(1, 2829, "TextEdit", (0, 0, 400, 300))
+        backend = self.make(
+            applications={2829: window_node},
+            onscreen=[listed] if onscreen else [],
+            everything=[listed],
+        )
+        return child, backend
+
+    def test_an_element_in_a_minimized_window_is_not_showing(self):
+        # The on-screen list is built on-screen-only, so a minimized window
+        # is absent from it rather than listed as off screen. Measured live:
+        # a held button went on answering visible across minimize_window.
+        child, backend = self._in_a_window(minimized=True, onscreen=False)
+        self.assertFalse(macos.Element(child, backend).visible)
+
+    def test_a_visible_search_leaves_a_minimized_windows_elements_out(self):
+        child, backend = self._in_a_window(minimized=True, onscreen=False)
+        child.attrs["kAXTitleAttribute"] = "Save"
+        self.assertEqual(backend.find_elements(role=Role.PUSH_BUTTON, visible=True), [])
+        found = backend.find_elements(role=Role.PUSH_BUTTON)
+        self.assertEqual([element.name for element in found], ["Save"])
+
+    def test_a_window_missing_from_the_list_for_another_reason_stays_lenient(self):
+        # Not minimized, and a window that says nothing either way: still
+        # undecided, still answered visible.
+        for minimized in (False, None):
+            with self.subTest(minimized=minimized):
+                child, backend = self._in_a_window(minimized=minimized, onscreen=False)
+                self.assertTrue(macos.Element(child, backend).visible)
+
+    def test_a_window_on_screen_is_showing_whatever_it_says_about_minimized(self):
+        child, backend = self._in_a_window(minimized=False, onscreen=True)
+        self.assertTrue(macos.Element(child, backend).visible)
+
     def test_a_search_filtering_on_visible_keeps_the_busy_element(self):
         # The paying half: `_build_predicate` reads `visible`, so the false
         # "hidden" took the element out of the results of every
@@ -3192,6 +3313,84 @@ class TestActionsAndClicks(BackendTestCase):
             button.do_action(spelling)
             self.assertEqual(button.node.performed, ["AXPress"])
 
+    def test_every_action_an_element_publishes_is_performed_by_that_name(self):
+        # Measured on a native scroll area: its four paging actions have no
+        # entry in `_AX_ACTIONS`, so `actions` spelled them out in words and
+        # `do_action` refused each of those words as no action at all.
+        pane = self.element(
+            role="AXScrollArea",
+            actions=(
+                "AXScrollLeftByPage",
+                "AXScrollRightByPage",
+                "AXScrollUpByPage",
+                "AXScrollDownByPage",
+                "AXPress",
+            ),
+        )
+        self.assertIn("scroll left by page", pane.actions)
+        for published, raw in zip(pane.actions, pane.node.actions, strict=True):
+            with self.subTest(action=published):
+                pane.node.performed.clear()
+                pane.do_action(published)
+                self.assertEqual(pane.node.performed, [raw])
+
+    def test_a_paging_scroll_appkit_performs_is_not_reported_as_refused(self):
+        # Measured live: each of the four moved the view by a page and
+        # answered -25205 while doing it.
+        pane = self.element(role="AXScrollArea", actions=("AXScrollLeftByPage",))
+        self.ax.AXUIElementPerformAction = mock.Mock(return_value=-25205)
+        pane.do_action("scroll left by page")
+        self.ax.AXUIElementPerformAction.assert_called_once_with(
+            pane.node, "AXScrollLeftByPage"
+        )
+
+    def test_any_other_error_from_a_paging_scroll_still_raises(self):
+        pane = self.element(role="AXScrollArea", actions=("AXScrollLeftByPage",))
+        self.ax.AXUIElementPerformAction = mock.Mock(return_value=-25202)
+        with self.assertRaises(CapabilityUnsupported):
+            pane.do_action("scroll left by page")
+
+    def _unanswered(self, application_answers):
+        """A button whose press gets no reply in time, as a modal alert causes."""
+        button = self.element(role="AXButton", actions=("AXPress",))
+        self.ax.AXUIElementPerformAction = mock.Mock(return_value=-25204)
+        backend = button._backend
+        real = backend._copy
+        application = object()
+        self.ax.AXUIElementCreateApplication = mock.Mock(return_value=application)
+
+        def copy(node, attribute):
+            if node is application:
+                return (0, "AXApplication") if application_answers else (-25204, None)
+            return real(node, attribute)
+
+        backend._copy = copy
+        backend._pid = lambda node: 42
+        return button
+
+    def test_a_press_that_opened_a_modal_alert_is_not_reported_as_refused(self):
+        self._unanswered(application_answers=True).click()
+        self.assertEqual(self.ax.AXUIElementPerformAction.call_count, 1)
+
+    def test_only_a_missing_reply_says_an_application_does_not_answer(self):
+        for error, answers in ((0, True), (-25205, True), (-25204, False)):
+            with self.subTest(error=error):
+                application = FakeElement(role="AXApplication", pid=690)
+                application.error = error
+                self.ax.applications[690] = application
+                self.assertIs(self.backend.application_answers(690), answers)
+
+    def test_a_press_on_an_application_that_hung_still_raises(self):
+        with self.assertRaises(CapabilityUnsupported) as caught:
+            self._unanswered(application_answers=False).click()
+        self.assertIn("-25204", str(caught.exception))
+
+    def test_the_same_code_from_any_other_action_still_raises(self):
+        button = self.element(role="AXButton", actions=("AXPress",))
+        self.ax.AXUIElementPerformAction = mock.Mock(return_value=-25205)
+        with self.assertRaises(CapabilityUnsupported):
+            button.do_action("click")
+
     def test_do_action_on_a_name_it_never_performs_lists_what_is_offered(self):
         # What `press_key` does with an unknown key, and far more useful than doing
         # nothing: the answer is the typo *and* the list to fix it from.
@@ -3211,7 +3410,17 @@ class TestActionsAndClicks(BackendTestCase):
     def test_set_text_writes_the_value(self):
         field = self.element(role="AXTextField")
         field.set_text("hello")
-        self.assertEqual(field.node.written, [("kAXValueAttribute", "hello")])
+        self.assertEqual(field.node.written[0], ("kAXValueAttribute", "hello"))
+
+    def test_set_text_leaves_the_caret_after_the_text(self):
+        # Counted as AX counts, in UTF-16: an emoji is two.
+        for text, end in (("hello", 5), ("", 0), ("a\U0001f600", 3)):
+            with self.subTest(text=text):
+                field = self.element(role="AXTextArea")
+                field.set_text(text)
+                attribute, caret = field.node.written[1]
+                self.assertEqual(attribute, "kAXSelectedTextRangeAttribute")
+                self.assertEqual(caret.value, (end, 0))
 
     def test_a_field_reads_back_the_text_set_text_wrote(self):
         # The failure the first live run of this backend found: `text` was read
@@ -3288,9 +3497,9 @@ class TestActionsAndClicks(BackendTestCase):
         self.assertEqual(opened.node.written, [("kAXExpandedAttribute", False)])
 
     def test_expanding_something_with_no_disclosure_state_refuses(self):
-        with self.assertRaises(CapabilityUnsupported):
+        with self.assertRaises(ElementNotActionable):
             self.element(role="AXRow").expand()
-        with self.assertRaises(CapabilityUnsupported):
+        with self.assertRaises(ElementNotActionable):
             self.element(role="AXRow").collapse()
 
     def test_double_click_needs_a_session_to_delegate_to(self):
@@ -3325,6 +3534,24 @@ class TestActionsAndClicks(BackendTestCase):
         macos.Element(popup, self.backend).choose("Large")
         self.assertEqual(popup.performed, ["AXPress"])
         self.assertEqual(item.written, [("kAXSelectedAttribute", True)])
+
+    def test_choosing_presses_an_option_that_offers_a_press(self):
+        # A native NSPopUpButton's entries, as measured live: AXPress and
+        # AXPick *and* a writable selection. On a menu the selection is the
+        # highlight -- writing it lit the entry up, left the menu open and
+        # the control on its old value -- so the press is what chooses.
+        item = FakeElement(
+            role="AXMenuItem",
+            attrs={"kAXTitleAttribute": "Gamma", "kAXSelectedAttribute": False},
+            actions=("AXCancel", "AXPress", "AXPick"),
+        )
+        menu = FakeElement(role="AXMenu", children=[item])
+        popup = FakeElement(
+            role="AXPopUpButton", children=[menu], actions=("AXShowMenu", "AXPress")
+        )
+        macos.Element(popup, self.backend).choose("Gamma")
+        self.assertEqual(item.performed, ["AXPress"])
+        self.assertEqual(item.written, [])
 
     def test_choosing_something_that_is_not_there_is_element_not_found(self):
         popup = FakeElement(role="AXPopUpButton", actions=("AXPress",))

@@ -117,7 +117,7 @@ def logical_monitors(state):
     Logical monitors, not physical ones. A logical monitor is what the
     global coordinate space is made of, so this is the same space
     `geometry()` and `window_at()` answer in -- which is the point, since a
-    caller who centres a click from one and a rectangle from the other is
+    caller who centers a click from one and a rectangle from the other is
     mixing the two. It also means a mirrored pair is one entry (named after
     the first connector, the one Mutter lists first) and a disabled output
     is none at all, matching how NiriBackend skips an output with no
@@ -161,7 +161,7 @@ def layout_size():
 
     Measured from the origin, like the wlroots branch beside it: an
     absolute pointer device is mapped onto the layout starting at (0, 0),
-    and Mutter normalises the layout to that corner.
+    and Mutter normalizes the layout to that corner.
     """
     try:
         monitors = logical_monitors(read())

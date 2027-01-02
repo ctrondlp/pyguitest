@@ -1605,10 +1605,9 @@ def render_key_names(out: list[str]) -> None:
             "`MacquartzBackend` has no `&` modifier, and rather than typing "
             "a literal ampersand -- which is what it used to do, silently "
             "turning a chord into text -- `send_keys` raises "
-            "`CapabilityUnsupported`. **Half a chord on Windows**: `&` is "
-            "`VK_RMENU`, the right Alt, while Windows forms AltGr from Ctrl "
-            "plus right Alt, so press the Ctrl alongside it or use "
-            "`type_text()` for the character itself."
+            "`CapabilityUnsupported`. **Two keys on Windows**: Windows forms "
+            "AltGr from Ctrl plus the right Alt, so `&` presses and releases "
+            "both. For the character itself, `type_text()` needs no layout."
         ),
     }
     for prefix, key in GUIBackend.MODIFIER_KEYS.items():

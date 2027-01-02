@@ -41,7 +41,7 @@ own. What that run settled:
   `-25204` (`kAXErrorCannotComplete`) for `kAXWindowsAttribute`, and Dock and
   Control Center answer with zero AX windows while listing windows in CG. So
   the window list is CG's *layer-0* entries joined to AX, and the others are
-  dropped rather than synthesised.
+  dropped rather than synthesized.
 - A breadth-first walk of Terminal's window cost 17 nodes, depth 4, 0.031 s --
   **1.83 ms per node** over SSH. That is the number `_MAX_NODES` is set
   against, and the reason a search prunes by depth rather than walking a
@@ -60,7 +60,7 @@ settled the rest of it and found two bugs no fake could have:
 
 - `windows()` reported exactly the six windows a person could see -- Terminal's
   window and TextEdit's four by real title, plus the Command Line Tools installer
-  panel -- and `window_at` at the centre of the front-most one returned that same
+  panel -- and `window_at` at the center of the front-most one returned that same
   window.
 - `root_element()` found seven applications, Dock and Control Center among them.
   That is honest rather than sloppy: they own on-screen windows and their AX trees
@@ -135,6 +135,7 @@ from .base import (
     Screen,
     SharedElement,
     Window,
+    capture_path,
     check_region,
     click_by_pointer,
     numeric_value,
@@ -531,6 +532,9 @@ _AX_SUBROLES = {
     # checkbox -- so the subrole is exactly the line between the two, and
     # GTK4's `switch` role has a macOS counterpart.
     "AXSwitch": Role.SWITCH,
+    # Measured on macOS 26: `NSSecureTextField` is an AXTextField, and only
+    # its subrole says what it is.
+    "AXSecureTextField": Role.PASSWORD_TEXT,
 }
 """Subroles that mean something more specific than the role carrying them.
 
@@ -550,7 +554,7 @@ indistinguishable from the application behind it.
 That mattered beyond tidiness. `role="dialog"` is how a portable script scopes
 a lookup to the modal it just opened (`gui.window_element` aside, it is what
 `gui.element(role=Role.DIALOG, ...)` asks for), and how
-`pyguitest-recorder`'s resolver recognises a toplevel that is stacked over
+`pyguitest-recorder`'s resolver recognizes a toplevel that is stacked over
 another and about to go away. Both silently had nothing to match on a Mac.
 
 A subrole this table does not know leaves the role alone: `AXStandardWindow`,
@@ -562,13 +566,23 @@ where it matters. `AXSwitch` rides the same mechanism for checkboxes; its
 measurement is beside its entry.
 """
 
-_AX_SUBROLE_ROLES = frozenset({"AXWindow", "AXCheckBox"})
+_AX_SUBROLE_ROLES = frozenset({"AXWindow", "AXCheckBox", "AXTextField"})
 """The raw roles whose subrole is consulted -- see `_AX_SUBROLES`.
 
 The same pay-only-where-it-matters shape as `_AX_PARENT_ROLES`: the subrole
-read costs one attribute, and only windows and checkboxes pay it -- a window
-can be a dialog, a checkbox can be a switch, and nothing else here changes
-meaning by subrole."""
+read costs one attribute, and only windows, checkboxes and text fields pay it
+-- a window can be a dialog, a checkbox can be a switch, a text field can hold
+a password, and nothing else here changes meaning by subrole."""
+
+
+def _secure_description() -> str | None:
+    """AppKit's own words for a password field, in this user's language."""
+    describe = getattr(_import("AppKit"), "NSAccessibilityRoleDescription", None)
+    if describe is None:
+        return None
+    words = describe("AXTextField", "AXSecureTextField")
+    # The plain field's words would make every field a password.
+    return words if words != describe("AXTextField", None) else None
 
 
 def _ax_role_by_subrole(raw: str, subrole: str | None) -> str | None:
@@ -639,6 +653,29 @@ reason. Everything else here is published under its own name already and is
 listed so that a caller who learned the *AX* spelling is not told an action
 does not exist.
 """
+
+_AX_PERFORMED_DESPITE_UNSUPPORTED = frozenset(
+    {
+        "AXScrollLeftByPage",
+        "AXScrollRightByPage",
+        "AXScrollUpByPage",
+        "AXScrollDownByPage",
+    }
+)
+"""Actions AppKit carries out while answering `kAXErrorAttributeUnsupported`.
+
+A scroll area lists these four among its own action names and performs each
+of them, and `AXUIElementPerformAction` answers -25205 for every one -- an
+error that call is not documented to return at all. Measured on macOS 26
+against a native `NSScrollView` whose clip origin the application reported:
+each call moved the view by a page (x 1000 -> 547 and back, y 1000 -> 1193
+and back) and each answered -25205. Reporting that as a refusal would tell a
+caller the scroll had not happened while the view had already moved, so for
+these names, and only these, that one code is read as done. Every other
+error from them still raises, and so does -25205 from any other action.
+"""
+
+_AX_ATTRIBUTE_UNSUPPORTED = -25205
 
 _AX_ACTION_NAMES = {published: name for name, published in _AX_ACTIONS.items()}
 """The reverse of `_AX_ACTIONS`, for resolving a published name back."""
@@ -745,7 +782,11 @@ is deeper than any live tree measured here (Terminal's window came out four
 levels deep).
 """
 
-_AX_TRANSIENT = frozenset({-25200, -25204})
+_AX_CANNOT_COMPLETE = -25204
+"""`kAXErrorCannotComplete`: the application did not reply in time."""
+
+_AX_TRANSIENT = frozenset({-25200, _AX_CANNOT_COMPLETE})
+"""Failures of the moment, which say nothing about the attribute asked for."""
 
 _AX_NO_VALUE = -25212
 """`kAXErrorNoValue`: the attribute exists and holds nothing *right now*.
@@ -1030,15 +1071,14 @@ class Element(SharedElement):
         kind of reason and at the same kind of cost: `AXWindow` is every
         toplevel and whether one is a dialog is in `kAXSubroleAttribute`
         alone, and an `AXCheckBox` is a `switch` exactly when its subrole
-        says `AXSwitch`. See `_AX_SUBROLES` -- without this a Mac modal
+        says `AXSwitch`. A text field is the third, for a password. See
+        `_AX_SUBROLES` -- without this a Mac modal
         answered `window` like the application behind it, and every switch
         answered `check box`.
         """
         raw = self._read(self._ax.kAXRoleAttribute, "")
         if raw in _AX_SUBROLE_ROLES:
-            by_subrole = _ax_role_by_subrole(
-                raw, self._read(self._ax.kAXSubroleAttribute, "")
-            )
+            by_subrole = _ax_role_by_subrole(raw, self._subrole(raw))
             if by_subrole is not None:
                 return by_subrole
         if raw in _AX_PARENT_ROLES:
@@ -1050,6 +1090,21 @@ class Element(SharedElement):
                 if in_context is not None:
                     return in_context
         return _ax_role(raw)
+
+    def _subrole(self, raw):
+        """This element's subrole, including one Qt describes and leaves out.
+
+        Qt's password field publishes no subrole (measured on 6.12.0). Its
+        role description does say so, in AppKit's words for that subrole, so
+        the two are compared rather than matched against English.
+        """
+        subrole = self._read(self._ax.kAXSubroleAttribute, "")
+        if raw != "AXTextField" or subrole:
+            return subrole
+        words = self._backend._secure_words
+        if words and self._read(self._ax.kAXRoleDescriptionAttribute, "") == words:
+            return "AXSecureTextField"
+        return subrole
 
     @property
     def parent(self):
@@ -1385,7 +1440,7 @@ class Element(SharedElement):
         An element that publishes none of the three is clicked by coordinate
         instead, which is the step the refusal used to only advise: the element
         stays the locator, its rectangle is read fresh, and the pointer goes to
-        the centre of it. That is `click_by_pointer`, the same delegation
+        the center of it. That is `click_by_pointer`, the same delegation
         `double_click` makes below -- and it is what a Mac needs for the widgets
         AX leaves actionless, a static text or a cell in a table. A *refusal* is
         still not one of those cases: this is for an element that published
@@ -1460,6 +1515,15 @@ class Element(SharedElement):
         AXError would leave the reader to work out which of the two it meant.
         """
         self._write(self._ax.kAXValueAttribute, text, f"replace the text of {self!r}")
+        # Qt's multi-line field leaves the caret at the start, where a native
+        # field leaves it at the end. The answer is not checked: the text did
+        # land, and a field need not publish a selection. AX counts in UTF-16.
+        end = len(text.encode("utf-16-le", "surrogatepass")) // 2
+        self._backend._set(
+            self.node,
+            self._ax.kAXSelectedTextRangeAttribute,
+            self._ax.AXValueCreate(self._ax.kAXValueCFRangeType, (end, 0)),
+        )
 
     def do_action(self, name):
         """Perform a named accessible action, such as "click" or "activate".
@@ -1473,8 +1537,25 @@ class Element(SharedElement):
         doing nothing. A real action this element does not publish raises
         `ElementNotActionable`, so a caller can tell "typo" from "this widget
         cannot".
+
+        The element's own list is consulted first, under the spelling
+        `actions` publishes it in. An action this module has no name for is
+        published through `_camel_words` -- a scroll area's
+        `AXScrollLeftByPage` reads back `scroll left by page` -- and the
+        tables `_ax_action` resolves through cannot turn those words back
+        into the AX name, so every such action was listed by `actions` and
+        refused here as "not an action this backend performs". Measured on
+        a native scroll area: all four of its paging actions. Whatever
+        `actions` reads back is performed by exactly that spelling.
         """
-        action = _ax_action(name)
+        action = next(
+            (
+                raw
+                for raw in self._raw_actions()
+                if (_AX_ACTIONS.get(raw) or _camel_words(raw)) == name
+            ),
+            None,
+        ) or _ax_action(name)
         if action is None:
             raise ValueError(
                 f"{name!r} is not an action this backend performs; {self.role} "
@@ -1547,9 +1628,9 @@ class Element(SharedElement):
         if self.expandable:
             self._write(self._ax.kAXExpandedAttribute, True, f"expand {self!r}")
             return
-        raise CapabilityUnsupported(
-            Capability.ELEMENT_ACTION,
-            self._backend.name,
+        raise ElementNotActionable(
+            self.role,
+            self.name,
             f"{self!r} publishes no kAXExpandedAttribute, so it cannot be expanded",
         )
 
@@ -1560,9 +1641,9 @@ class Element(SharedElement):
         if self.expandable:
             self._write(self._ax.kAXExpandedAttribute, False, f"collapse {self!r}")
             return
-        raise CapabilityUnsupported(
-            Capability.ELEMENT_ACTION,
-            self._backend.name,
+        raise ElementNotActionable(
+            self.role,
+            self.name,
             f"{self!r} publishes no kAXExpandedAttribute, so it cannot be collapsed",
         )
 
@@ -1583,9 +1664,18 @@ class Element(SharedElement):
         places depending on the application: a native popup keeps its menu inside
         the control's own tree, and a menu opened by a press is a sibling of the
         whole window's subtree in some applications. Whatever is found is
-        selected where it publishes a selection, and clicked where it only
-        offers a press -- which a menu entry usually does. Raises ElementNotFound
-        naming the option when neither place has it.
+        pressed where it offers a press, and selected only where a selection is
+        all it publishes. Raises ElementNotFound naming the option when neither
+        place has it.
+
+        That order is a measurement. It was the other way round -- select
+        wherever `kAXSelectedAttribute` is published -- on the reasoning that
+        a menu entry "usually" offers only a press. A native `NSPopUpButton`'s
+        entries publish both (`AXPress`, `AXPick` and a writable selection),
+        and on a menu the selection is the highlight: the write succeeded,
+        the entry lit up, the menu stayed open and the control kept its old
+        value, so this returned normally having chosen nothing. `AXPress` on
+        the same entry changed the value and closed the menu.
         """
         with contextlib.suppress(CapabilityUnsupported):
             self._press()
@@ -1598,7 +1688,7 @@ class Element(SharedElement):
                 candidate = container.child(role=role, name=option)
                 if candidate is None:
                     continue
-                if candidate.selectable:
+                if candidate.selectable and not candidate._offers_press():
                     candidate.select()
                 else:
                     candidate.click()
@@ -1607,6 +1697,10 @@ class Element(SharedElement):
             f"no list item or menu item named {option!r} is in {self!r} or "
             "anywhere on the desktop"
         )
+
+    def _offers_press(self):
+        """Whether AX lists a press among this element's own actions."""
+        return "AXPress" in self._raw_actions()
 
     def child(self, role=None, name=None):
         """Return the first descendant matching role and/or name, or None."""
@@ -1964,11 +2058,11 @@ class MacosBackend(GUIBackend):
     `screencapture -l` -- `capture.py`'s argv and gate -- and Screen Recording is
     what that route needs; see `_WINDOW_CAPTURE` and `capture` below.
 
-    Construction never prompts unless a caller says so, which is `opt_in`'s rule
-    spelled as an option: `connect(backend="macos", backend_options={"request":
-    True})` is the caller asking. That is what keeps this backend in automatic
-    composition -- a plain `connect()` on a Mac has to get elements -- where
-    `macquartz`, whose constructor asks unconditionally, stays out of it.
+    Construction never prompts unless a caller says so:
+    `connect(backend="macos", backend_options={"request": True})` is the caller
+    asking. That is what keeps this backend in automatic composition -- a plain
+    `connect()` on a Mac has to get elements -- and `macquartz` follows the
+    same rule.
     """
 
     name = "macos"
@@ -2025,6 +2119,8 @@ class MacosBackend(GUIBackend):
         self.requested = bool(request)
         self._snapshots = {}
         """Window-server enumerations by kind -- see `_snapshot_or`."""
+        self._secure_words = _secure_description()
+        """How a password field describes itself -- see `Element._subrole`."""
         self._trusted = bool(_macapi.accessibility_trusted())
         if self.requested and not self._trusted:
             self._trusted = bool(request_accessibility())
@@ -2073,7 +2169,7 @@ class MacosBackend(GUIBackend):
         virtual display is below 96. `_scale` has the arithmetic and the reason this
         is not the backing scale factor.
 
-        The names are synthesised, and it is worth saying so: CoreGraphics
+        The names are synthesized, and it is worth saying so: CoreGraphics
         enumerates displays by id and names none of them, so the main display is
         `"main"` and the rest are `"display1"`, `"display2"`, ... A caller who
         needs a real name is looking for something this API does not have.
@@ -2170,9 +2266,9 @@ class MacosBackend(GUIBackend):
         """The pointer's location in global display space, which needs no grant.
 
         The same two calls `macquartz.pointer_position` makes, spelled here rather
-        than imported, because that module is `opt_in`: without this,
-        `gui.pointer_position()` would raise on a Mac whose grant a click does not
-        need. That gap is one `docs/validation.md` records and ADR 004 §6 assigns
+        than imported, because that backend may be absent or its grant withheld:
+        without this, `gui.pointer_position()` would raise on a Mac although
+        reading the position needs no grant. ADR 004 §6 assigns it
         to this backend -- and the coordinates are the ones `CGEventPost` accepts,
         so a position read here can be handed straight back to a move.
         """
@@ -2274,7 +2370,7 @@ class MacosBackend(GUIBackend):
         search" rather than "what can be seen" -- and its only caller.
         Answering it from the on-screen list alone would leave an
         application whose windows are all closed or minimized unsearchable,
-        which is not a Mac's behaviour, so both enumerations are read.
+        which is not a Mac's behavior, so both enumerations are read.
 
         **Both lists, in that order, rather than the all-windows list
         alone.** The order here is load-bearing -- `_Desktop.children`
@@ -2294,7 +2390,7 @@ class MacosBackend(GUIBackend):
         An `everything=False` flag selecting the on-screen list alone used
         to sit here and was never passed by anything -- the one caller has
         always wanted both -- so the branch is gone rather than left as an
-        unreachable second behaviour. `_titles` is the method that *does*
+        unreachable second behavior. `_titles` is the method that *does*
         read on-screen pids, and deliberately not through this one: the
         title map reads them out of the very snapshot it will be joined
         against, so the applications read and the rectangles counted cannot
@@ -2437,7 +2533,7 @@ class MacosBackend(GUIBackend):
         report is now left out of the map altogether, titled or not, so
         `_window_from` falls back to `kCGWindowName` for each entry: right per
         window where the Screen Recording grant supplies it, empty otherwise,
-        and never the neighbour's. Handles were always right; a title is now
+        and never the neighbor's. Handles were always right; a title is now
         either right or absent, which is the promise `windows` makes.
 
         Dropped on the *window server's* side too, and for the same reason
@@ -2645,20 +2741,21 @@ class MacosBackend(GUIBackend):
         gate, the argv and the "did it write anything" check.
 
         Measured live on macOS 26.7, against a window created by a separate
-        process with a second window stacked over its centre. The image is the
+        process with a second window stacked over its center. The image is the
         rectangle `geometry()` reports, exactly -- 320x272 for a window
         `geometry()` also called 320x272 -- once `-o` is passed; the same window
         without it came back 388x340, the drop shadow as black padding. And the
-        occluded window's centre pixel was its own colour, where the same
+        occluded window's center pixel was its own color, where the same
         rectangle cut out of a screen shot held the occluder's: `window_at()`
         named that occluder at those coordinates in the same run, so the
         comparison was against a control rather than an assumption. This is the
         property `PrintWindow` gives on Windows and `GetImage` on X11, now
         confirmed here rather than inferred from ADR 004 §1's table.
 
-        One thing does *not* carry over from the Windows route: a window that has
-        closed since its id was read is not detected, and cannot be. See
-        `capture_window_id` for what the tool answers there.
+        A window that has closed raises `WindowNotFound`. The tool cannot be asked:
+        it exits 1 for an id it does not know and, for one that closed while it
+        ran, 0 with a black image. So the window server is asked whether the window
+        is still listed, before the tool runs and again after it.
         """
         if window is None:
             raise CapabilityUnsupported(
@@ -2670,7 +2767,18 @@ class MacosBackend(GUIBackend):
             )
         self.require(Capability.WINDOW_CAPTURE)
         check_region(region, window)
-        return capture_window_id(self._window_number(window), path)
+        number = self._window_number(window)
+        self._require_listed(number)
+        with capture_path(path) as target:
+            try:
+                return capture_window_id(number, target)
+            finally:
+                self._require_listed(number)
+
+    def _require_listed(self, number):
+        """Raise `WindowNotFound` unless the window server still lists `number`."""
+        if self._entry_for(number) is None:
+            raise WindowNotFound(f"no window with id {number!r}")
 
     def _window_number(self, window):
         """The window number for a `Window` or a raw handle."""
@@ -2741,7 +2849,7 @@ class MacosBackend(GUIBackend):
         published as `kAXCloseButtonAttribute` on every standard window, and
         pressing it is exactly the user's click -- an application with
         unsaved work answers with its "Save changes?" sheet rather than
-        dying, which is the behaviour `close_window` promises over stopping
+        dying, which is the behavior `close_window` promises over stopping
         the process. A window publishing no close button (a palette, a
         sheet) is a structural refusal no retry can change, so it raises
         `CapabilityUnsupported` the way `minimize_window`'s AX refusals do.
@@ -2767,7 +2875,7 @@ class MacosBackend(GUIBackend):
                 f"could not press {window!r}'s close button: {exc}",
             ) from exc
         self._forget_windows()
-        if pressed:
+        if pressed and not self._delivered_anyway(button, pressed):
             raise CapabilityUnsupported(
                 Capability.WINDOW_CLOSE,
                 self.name,
@@ -3213,7 +3321,7 @@ class MacosBackend(GUIBackend):
         Measured, and worth knowing before aiming a click at one: an AX text area's
         rectangle is its *document* extent rather than its viewport. The one at
         (640, 400) reported y = -6639 and height = 7217, so a rectangle from here can
-        be far larger than the screen and its centre can be off it.
+        be far larger than the screen and its center can be off it.
         """
         self.require(Capability.ELEMENT_GEOMETRY)
         if isinstance(element, _Desktop):
@@ -3664,12 +3772,49 @@ class MacosBackend(GUIBackend):
                 self.name,
                 f"could not perform {action}: {exc}",
             ) from exc
-        if err:
+        if (
+            err == _AX_ATTRIBUTE_UNSUPPORTED
+            and action in _AX_PERFORMED_DESPITE_UNSUPPORTED
+        ):
+            return
+        if err and not self._delivered_anyway(node, err):
             raise CapabilityUnsupported(
                 Capability.ELEMENT_ACTION,
                 self.name,
                 f"could not perform {action}: AX answered {err}",
             )
+
+    def application_answers(self, pid):
+        """Whether the application `pid` answers accessibility requests.
+
+        For a caller that did not find it in `_applications`, which lists only
+        the ones that did. Only `-25204` counts against it: that is a process
+        that is hung or gone, where any other answer is still an answer.
+        """
+        application = self._ax.AXUIElementCreateApplication(pid)
+        err, _role = self._copy(application, self._ax.kAXRoleAttribute)
+        return err != _AX_CANNOT_COMPLETE
+
+    def _delivered_anyway(self, node, err):
+        """Whether an action AX gave up waiting on did reach its application.
+
+        `-25204` says no reply came in time. An action that opens a modal
+        alert gets exactly that: the handler runs the alert's own event loop
+        and does not return until it is dismissed, so a click that worked was
+        reported as refused. Measured: the press answered after 1.5 s with the
+        alert on screen.
+
+        The application is asked for its role to tell that from a hang. Under
+        a modal loop it answers at once, and since it takes requests in order,
+        answering a later one means it took this one. One that is hung or gone
+        does not answer, and the refusal stands.
+        """
+        if err != _AX_CANNOT_COMPLETE:
+            return False
+        pid = self._pid(node)
+        if pid is None:
+            return False
+        return self.application_answers(pid)
 
     def _pid(self, node):
         """The process an AX element belongs to, or None.
@@ -3777,17 +3922,33 @@ class MacosBackend(GUIBackend):
         hidden application's window, a Dock or menu-bar element, anything whose frame
         the join cannot match -- cannot be judged from here, and `Element.visible`
         turns that into "visible" rather than into a false "hidden".
+
+        A minimized window is the one absence that *can* be judged, and it is
+        asked of the window itself. The on-screen list is built with
+        `kCGWindowListOptionOnScreenOnly`, so a minimized window is simply not in
+        it -- the `kCGWindowIsOnscreen` read below never sees a False -- and the
+        join fell through to None, which `visible` reads as showing. Measured
+        live: a button held across `minimize_window` kept answering
+        `visible == True`, and a `visible=True` search went on returning it.
+        `kAXMinimizedAttribute` is the window's own statement, the attribute
+        `minimize_window` writes, and a read of it that fails or is absent
+        leaves the answer undecided exactly as before.
         """
         window = self._window_node(node)
         if window is None:
             return None
         pid = self._pid(window)
         frame = self._frame(window)
-        if pid is None or frame is None:
-            return None
-        for entry in self._onscreen():
-            if entry.get("kCGWindowOwnerPID") == pid and self._bounds(entry) == frame:
-                return bool(entry.get("kCGWindowIsOnscreen"))
+        if pid is not None and frame is not None:
+            for entry in self._onscreen():
+                if (
+                    entry.get("kCGWindowOwnerPID") == pid
+                    and self._bounds(entry) == frame
+                ):
+                    return bool(entry.get("kCGWindowIsOnscreen"))
+        err, minimized = self._copy(window, self._ax.kAXMinimizedAttribute)
+        if not err and minimized is True:
+            return False
         return None
 
     def _ax_window_match(self, window):
@@ -3830,7 +3991,7 @@ class MacosBackend(GUIBackend):
         is one point off the handle's rectangle is as much a candidate as
         one that matches it exactly -- so an exact match and a near one are
         two plausible windows, and preferring the exact one would resolve a
-        handle the lookup cannot actually tell from its neighbour. A twin
+        handle the lookup cannot actually tell from its neighbor. A twin
         the tolerance *cannot* distinguish from the window a caller holds is
         a twin a `close_window` could press the wrong button on; the
         refusal has to cover it.
@@ -3923,7 +4084,7 @@ class MacosBackend(GUIBackend):
         application itself -- moved the window leaves a cached frame that
         matches nothing, so the write is refused with "no AX window matches
         its handle" for a window that is plainly there, or matches a
-        *neighbour* that has since moved onto the stale rectangle. A write
+        *neighbor* that has since moved onto the stale rectangle. A write
         is the one place a wrong answer acts on the desktop, so it pays for
         a fresh enumeration rather than trusting a quarter-second-old one.
 
@@ -3949,9 +4110,11 @@ class MacosBackend(GUIBackend):
                 "application's AX windows report the same rectangle, which is "
                 "the only thing a window number can be matched on here, so "
                 "the one behind this handle cannot be told from its "
-                "neighbour -- refused rather than aimed at a guess",
+                "neighbor -- refused rather than aimed at a guess",
             )
         if node is None:
+            if self._entry_for(window.handle) is None:
+                raise WindowNotFound(f"no window with id {window.handle!r}")
             raise CapabilityUnsupported(
                 capability,
                 self.name,

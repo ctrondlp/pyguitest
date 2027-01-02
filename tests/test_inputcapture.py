@@ -330,6 +330,20 @@ class TestNegotiation(unittest.TestCase):
             with self.assertRaises(BackendUnavailable):
                 inputcapture.InputCaptureBackend()
 
+    def test_a_token_issued_before_the_failure_is_on_the_error(self):
+        from pyguitest.backends import inputcapture
+
+        for error, expected in (
+            (FakePortalError("ConnectToEIS failed"), BackendUnavailable),
+            (FakePortalTimeoutError("ConnectToEIS", 60), PermissionRequired),
+        ):
+            with self.subTest(expected=expected.__name__):
+                error.restore_token = "new"
+                patcher, _portal = install_fake_portal(error=error)
+                with patcher, self.assertRaises(expected) as ctx:
+                    inputcapture.InputCaptureBackend()
+                self.assertEqual(ctx.exception.restore_token, "new")
+
     def test_missing_portal_raises_backend_unavailable(self):
         with mock.patch("pyguitest.backends.inputcapture._portal", return_value=None):
             from pyguitest.backends import inputcapture

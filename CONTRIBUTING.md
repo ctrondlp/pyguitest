@@ -98,6 +98,7 @@ Add `--json` if you'd rather attach a file than paste text.
 
 ```sh
 pip install -e '.[dev]'      # editable, plus pytest, ruff, mypy and coverage
+pip install pre-commit        # not part of the extra
 pre-commit install
 ```
 
@@ -281,8 +282,9 @@ of it — the same checks CI runs, over the same paths:
 ./scripts/pre-commit-test.sh
 ```
 
-That is the gate to clear before committing: pytest, `ruff check`,
-`ruff format --check` and `mypy`, with a pass/fail summary and exit status 1
+That is the gate to clear before committing: the tests under
+coverage, `ruff check`, `ruff format --check`, `mypy`, and `shellcheck` and
+`actionlint` over the scripts and workflows, with a pass/fail summary and exit status 1
 when anything failed. `--full` adds the three checks whose prerequisites a
 laptop may not have — the ImageMagick comparison, the D-Bus suite against a
 real session bus, and the build with its `twine check --strict` — reporting a

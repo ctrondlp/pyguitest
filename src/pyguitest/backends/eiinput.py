@@ -113,6 +113,8 @@ documented above.
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import mmap
 import select
 import time
@@ -126,7 +128,7 @@ from ..errors import (
     PortalTimeout,
     PyGUITestError,
 )
-from .base import GUIBackend
+from .base import GUIBackend, media_key
 
 __all__ = ["LibeiBackend", "available"]
 
@@ -236,7 +238,7 @@ def available():
 
 
 class LibeiBackend(GUIBackend):
-    """Absolute pointer motion, buttons and scroll, via libei."""
+    """Keyboard, text, absolute pointer motion, buttons and scroll, via libei."""
 
     name = "eiinput"
 
@@ -265,7 +267,7 @@ class LibeiBackend(GUIBackend):
         portal may answer with a different token, and a caller keeping only
         the original would eventually present a stale one. (Measured
         2026-09-01 on GNOME: the same token comes back each restore. That
-        is one portal's behaviour, not a guarantee.) Nothing is written to
+        is one portal's behavior, not a guarantee.) Nothing is written to
         disk here -- the token is a standing grant of input injection, so
         storing it is the caller's decision. This is also the reason
         negotiation goes through `libei.portal` rather than `libei.oeffis`,
@@ -303,6 +305,14 @@ class LibeiBackend(GUIBackend):
         """The token to reuse next time, or None if the portal issued none."""
         self._emulation_started = False
         self._keyboard_emulation_started = False
+        self._device_paused = False
+        self._keyboard_paused = False
+        self._lost = None
+        """Why the connection is gone, once the compositor has ended it."""
+        self._held = set()
+        """Keycodes pressed by name and not yet released."""
+        self._implicit: collections.Counter[int] = collections.Counter()
+        """Per modifier keycode, how many pressed keys still rely on it."""
         self._sender = sender
         self._ping_supported = None
         """Whether ei_new_ping resolves here; None until _can_ping asks."""
@@ -341,15 +351,9 @@ class LibeiBackend(GUIBackend):
                     # close() then has only the D-Bus half left to do. See
                     # libei.portal.RemoteDesktopSession.
                     #
-                    # If create_for_fd itself raises, that one descriptor
-                    # leaks: it has already left the session (so its close()
-                    # will not close it), and whether libei closed it before
-                    # failing is not knowable from here -- `ei_setup_backend_fd`
-                    # takes ownership on success and documents nothing about
-                    # its error path. Closing it on a guess risks closing a
-                    # since-reused fd number belonging to something else,
-                    # which is far worse than leaking one fd while a
-                    # construction is already failing.
+                    # If create_for_fd itself raises, python-libei closes the
+                    # descriptor (0.10.0; older ones leak that one). Closing
+                    # it here as well would risk a number already reused.
                     try:
                         self._sender = ei.Sender.create_for_fd(
                             self._session.eis_fd, name="pyguitest"
@@ -367,7 +371,11 @@ class LibeiBackend(GUIBackend):
                         ) from exc
                 self._device, self._keyboard = self._wait_for_devices()
                 self._keymap = self._compile_keymap(self._keyboard)
-            except BaseException:
+            except BaseException as exc:
+                # The token would be lost with this object otherwise, and the
+                # user asked to approve again what they just approved.
+                if isinstance(exc, PyGUITestError):
+                    exc.restore_token = self.restore_token
                 # Nothing else can close a session negotiated by a
                 # constructor that then raised: close() is never reached on
                 # an object that was never returned, and the session lives
@@ -411,6 +419,7 @@ class LibeiBackend(GUIBackend):
                 timeout=_PORTAL_TIMEOUT,
             )
         except portal.PortalTimeoutError as exc:
+            self.restore_token = getattr(exc, "restore_token", None)
             raise PortalTimeout(exc.step, exc.timeout) from exc
         except portal.PortalDeniedError as exc:
             raise PermissionRequired(
@@ -420,10 +429,29 @@ class LibeiBackend(GUIBackend):
             # PortalVersionError (RemoteDesktop too old for ConnectToEIS),
             # an unreachable session bus, and any other portal-side failure:
             # all "this backend cannot run here", none of them the user
-            # having said no.
+            # having said no. The token is python-libei 0.10.0's; an older
+            # one drops it.
+            self.restore_token = getattr(exc, "restore_token", None)
             raise BackendUnavailable(str(exc)) from exc
         self.restore_token = session.restore_token
         return session
+
+    def _bind_seat(self, seat):
+        """Bind what this backend uses of what `seat` offers."""
+        ei = self._ei
+        wanted = (
+            ei.DeviceCapability.POINTER
+            | ei.DeviceCapability.POINTER_ABSOLUTE
+            | ei.DeviceCapability.BUTTON
+            | ei.DeviceCapability.SCROLL
+            | ei.DeviceCapability.KEYBOARD
+        )
+        offered = 0
+        for cap in seat.capabilities:
+            offered |= cap
+        to_bind = tuple(cap for cap in ei.DeviceCapability if cap & offered & wanted)
+        if to_bind:
+            seat.bind(to_bind)
 
     def _wait_for_devices(self):
         """Bind what this backend needs and collect the resulting devices.
@@ -447,13 +475,6 @@ class LibeiBackend(GUIBackend):
         pointer backend rather than no backend.
         """
         ei = self._ei
-        wanted = (
-            ei.DeviceCapability.POINTER
-            | ei.DeviceCapability.POINTER_ABSOLUTE
-            | ei.DeviceCapability.BUTTON
-            | ei.DeviceCapability.SCROLL
-            | ei.DeviceCapability.KEYBOARD
-        )
         pointer = keyboard = fallback_pointer = None
         deadline = time.monotonic() + _DEVICE_TIMEOUT
         settle_deadline = None
@@ -466,14 +487,16 @@ class LibeiBackend(GUIBackend):
             self._sender.dispatch()
             for event in self._sender.events:
                 if event.event_type is ei.EventType.SEAT_ADDED:
-                    offered = 0
-                    for cap in event.seat.capabilities:
-                        offered |= cap
-                    to_bind = tuple(
-                        cap for cap in ei.DeviceCapability if cap & offered & wanted
+                    self._bind_seat(event.seat)
+                elif event.event_type is ei.EventType.DISCONNECT:
+                    # The compositor refused or ended the connection. No
+                    # device can arrive after this, so waiting out the
+                    # rest of the timeout would only delay the same
+                    # answer and blame a timeout for it.
+                    raise BackendUnavailable(
+                        "the compositor ended the libei connection before "
+                        "offering a device"
                     )
-                    if to_bind:
-                        event.seat.bind(to_bind)
                 elif event.event_type is ei.EventType.DEVICE_RESUMED:
                     device = event.device
                     caps = device.capabilities
@@ -507,7 +530,7 @@ class LibeiBackend(GUIBackend):
         reading it turns "which key produces this character" from a guess
         into a lookup. Without it, TEXT_ENTRY is not offered at all rather
         than falling back to a US-layout table -- reproducing uinput's
-        wrong-characters-on-AZERTY behaviour is the exact thing this
+        wrong-characters-on-AZERTY behavior is the exact thing this
         backend exists to avoid.
         """
         if keyboard is None or not _xkb.available():
@@ -680,20 +703,146 @@ class LibeiBackend(GUIBackend):
         return self._keyboard
 
     def _pump(self):
-        """Service the libei connection after queueing events.
+        """Read the compositor's side of the connection, and act on it.
 
-        Nothing here consumes incoming events -- this is a Sender -- but the
-        socket still has to be read: without it the compositor's own
-        traffic (DEVICE_PAUSED, disconnects, SYNC) accumulates unread for
-        the life of the session, and a long automation run is exactly the
-        case where that matters. `Context.events` releases each event as it
-        is drained, which is also what answers a SYNC.
+        This is a Sender, so nothing arriving is input -- but what arrives
+        is the compositor saying what it will still accept. A paused
+        device takes no events, a removed one is gone, and a disconnect
+        ends everything; libei drops events sent past any of them without
+        an error. Draining these unread, as this once did, left a backend
+        that kept advertising its capabilities and returning normally
+        while nothing reached the desktop. `_note` records each so the
+        next call can refuse by name instead.
+
+        `Context.events` releases each event as it is drained, which is
+        also what answers a SYNC.
         """
-        if self._sender is None:  # a directly-injected device, in tests
+        if self._sender is None:  # a directly-injected device, or lost
             return
         self._sender.dispatch()
-        for _event in self._sender.events:
-            pass
+        # Drained completely even when a DISCONNECT is among them -- see
+        # `sync` on why a batch is never abandoned midway.
+        for event in self._sender.events:
+            self._note(event)
+        if self._lost is not None:
+            self._sender = None
+
+    def _note(self, event):
+        """Update this backend's view of its devices from one event."""
+        types = self._ei.EventType
+        kind = event.event_type
+        if kind is types.DISCONNECT:
+            self._lost = "the compositor ended the libei connection"
+            self._device = None
+            self._keyboard = None
+            self._emulation_started = False
+            self._keyboard_emulation_started = False
+            self._forget_held_keys()
+            return
+        if kind not in (
+            types.DEVICE_PAUSED,
+            types.DEVICE_RESUMED,
+            types.DEVICE_REMOVED,
+        ):
+            return
+        device = event.device
+        if device is None:
+            return
+        if kind is types.DEVICE_RESUMED and self._adopt(device):
+            return
+        if self._device is not None and device == self._device:
+            if kind is types.DEVICE_REMOVED:
+                self._device = None
+            # A pause ends the emulation sequence on the compositor's
+            # side, so a resumed device needs `start_emulating` again;
+            # clearing the flag is what makes `_emulating` re-issue it.
+            self._emulation_started = False
+            self._device_paused = kind is types.DEVICE_PAUSED
+        if self._keyboard is not None and device == self._keyboard:
+            if kind is types.DEVICE_REMOVED:
+                self._keyboard = None
+            self._keyboard_emulation_started = False
+            self._keyboard_paused = kind is types.DEVICE_PAUSED
+            if kind is not types.DEVICE_RESUMED:
+                # The compositor releases a paused or removed device's
+                # keys itself; believing them still down would withhold
+                # the next press of a modifier.
+                self._forget_held_keys()
+
+    def _adopt(self, device):
+        """Take a newly resumed device in place of one that was removed.
+
+        A compositor replaces devices as well as removing them. Measured on
+        KWin: when the outputs change -- a display waking is enough -- it
+        removes the absolute pointer and resumes a new one whose regions
+        describe the new layout. Withdrawing the pointer at the removal and
+        never looking at what followed would leave a session that lost
+        `move_mouse` for good the first time the screen slept; not noticing
+        the removal at all, as before, left it moving a device the
+        compositor had already discarded.
+
+        The same preferences as `_wait_for_devices`: an absolute pointer
+        over a relative one -- including over a relative one already held
+        -- and a keyboard only where there is none, since a second keyboard
+        is not a better one. A new keyboard brings its own keymap, which
+        replaces the old. True when `device` was taken.
+        """
+        caps = device.capabilities
+        ei = self._ei
+        if ei.DeviceCapability.POINTER_ABSOLUTE in caps:
+            held = self._device
+            if held is not None and (
+                device == held
+                or ei.DeviceCapability.POINTER_ABSOLUTE in held.capabilities
+            ):
+                return False
+            self._device = device
+            self._emulation_started = False
+            self._device_paused = False
+            return True
+        if ei.DeviceCapability.KEYBOARD in caps:
+            if self._keyboard is not None:
+                return False
+            keymap = self._compile_keymap(device)
+            if self._keymap is not None:
+                with contextlib.suppress(Exception):
+                    self._keymap.close()
+            self._keyboard, self._keymap = device, keymap
+            self._keyboard_emulation_started = False
+            self._keyboard_paused = False
+            self._forget_held_keys()
+            return True
+        if self._device is None and (
+            ei.DeviceCapability.BUTTON in caps or ei.DeviceCapability.SCROLL in caps
+        ):
+            self._device = device
+            self._emulation_started = False
+            self._device_paused = False
+            return True
+        return False
+
+    def _forget_held_keys(self):
+        self._held.clear()
+        self._implicit.clear()
+
+    def _ready(self, capability, paused):
+        """Refuse `capability` by name when the compositor has withdrawn it.
+
+        Reads the connection first, so a pause or disconnect that arrived
+        while this backend sat idle is seen before the event that would
+        have been dropped, not after it.
+        """
+        self._pump()
+        if self._lost is not None:
+            raise CapabilityUnsupported(capability, self.name, self._lost)
+        self.require(capability)
+        if paused():
+            raise CapabilityUnsupported(
+                capability,
+                self.name,
+                "the compositor has paused this libei device and accepts no "
+                "events from it until it resumes",
+            )
 
     def sync(self, timeout=_SYNC_TIMEOUT):
         """Block until the compositor has consumed the events sent so far.
@@ -716,6 +865,8 @@ class LibeiBackend(GUIBackend):
         later round trip -- documented on `Context.events`, and cheap
         enough to respect.
         """
+        if self._lost is not None:
+            raise CapabilityUnsupported(Capability.INPUT_SYNC, self.name, self._lost)
         self.require(Capability.INPUT_SYNC)
         ping = self._sender.new_ping()
         ping.send()
@@ -729,6 +880,7 @@ class LibeiBackend(GUIBackend):
             answered = False
             for event in self._sender.events:
                 if event.event_type is not self._ei.EventType.PONG:
+                    self._note(event)
                     continue
                 # A PONG for someone else's ping is not ours to act on,
                 # and `pong` needs libei 1.4 to read at all.
@@ -738,22 +890,27 @@ class LibeiBackend(GUIBackend):
                     continue
             if answered:
                 return True
+            if self._lost is not None:
+                # No PONG can follow a disconnect; waiting out the
+                # timeout would report the same False later.
+                self._sender = None
+                return False
 
     def move_mouse(self, x, y, screen=0):
         """Move the pointer to an absolute position, within the device's region."""
-        self.require(Capability.POINTER_MOVE)
+        self._ready(Capability.POINTER_MOVE, lambda: self._device_paused)
         self._emulating().pointer_motion_absolute(x, y).frame()
         self._pump()
 
     def press_button(self, button):
         """Press a mouse button. 1 is left, 2 middle, 3 right."""
-        self.require(Capability.POINTER_BUTTON)
+        self._ready(Capability.POINTER_BUTTON, lambda: self._device_paused)
         self._emulating().button(self._button_code(button), True).frame()
         self._pump()
 
     def release_button(self, button):
         """Release a mouse button."""
-        self.require(Capability.POINTER_BUTTON)
+        self._ready(Capability.POINTER_BUTTON, lambda: self._device_paused)
         self._emulating().button(self._button_code(button), False).frame()
         self._pump()
 
@@ -768,7 +925,7 @@ class LibeiBackend(GUIBackend):
         The negation is the other half of the same agreement -- libei
         follows wl_pointer, where positive is down.
         """
-        self.require(Capability.POINTER_SCROLL)
+        self._ready(Capability.POINTER_SCROLL, lambda: self._device_paused)
         if not dx and not dy:
             return
         self._emulating().scroll_discrete(int(dx) * _DETENT, -int(dy) * _DETENT).frame()
@@ -777,17 +934,49 @@ class LibeiBackend(GUIBackend):
     # -- keyboard ----------------------------------------------------------
 
     def _send_key(self, keycode, modifiers, press):
-        """Press or release one key, holding `modifiers` around it."""
+        """Press or release one key, holding `modifiers` around it.
+
+        `modifiers` are the keys the keymap says this keycode needs --
+        Shift for `!` -- and they are pressed and released here only when
+        nothing else holds them. A caller who has `press_key("Shift_L")`
+        down and types `!ab` owns that Shift: releasing it after the `!`,
+        as this once did unconditionally, typed `!ab` where every other
+        backend types `!AB`. The same goes for a held `A` whose Shift a
+        later `!` would otherwise take away with it.
+
+        `_held` is the keys pressed by name and not yet released;
+        `_implicit` counts, per modifier, the presses still relying on it.
+        """
         keyboard = self._emulating_keyboard()
         if press:
             for modifier in modifiers:
-                keyboard.keyboard_key(modifier, True)
+                if modifier not in self._held and not self._implicit[modifier]:
+                    keyboard.keyboard_key(modifier, True)
+                self._implicit[modifier] += 1
+            self._held.add(keycode)
             keyboard.keyboard_key(keycode, True).frame()
         else:
-            keyboard.keyboard_key(keycode, False)
+            self._held.discard(keycode)
+            if not self._implicit[keycode]:
+                keyboard.keyboard_key(keycode, False)
+            restore = []
             for modifier in reversed(modifiers):
-                keyboard.keyboard_key(modifier, False)
+                if self._implicit[modifier]:
+                    self._implicit[modifier] -= 1
+                if modifier not in self._held and not self._implicit[modifier]:
+                    keyboard.keyboard_key(modifier, False)
+                    if modifier in self._keymap.lock_keys:
+                        restore.append(modifier)
             keyboard.frame()
+            for modifier in restore:
+                # A locking modifier held around a key -- Num Lock, for a
+                # keypad digit -- is left toggled by its release. One more
+                # tap puts it back whichever way it was; see
+                # `xkb.Keymap.lock_keys`. Its own frames, so the compositor
+                # sees a release and a fresh press, not one event pair
+                # cancelling out.
+                keyboard.keyboard_key(modifier, True).frame()
+                keyboard.keyboard_key(modifier, False).frame()
         self._pump()
 
     def _resolve_name(self, key):
@@ -797,6 +986,7 @@ class LibeiBackend(GUIBackend):
         MODIFIER_KEYS/KEY_ALIASES already use, so send_keys() works here
         with no per-backend table. A single character resolves as itself.
         """
+        key = media_key(key) or key
         found = self._keymap.for_name(key)
         if found is None and len(key) == 1:
             found = self._keymap.for_char(key)
@@ -832,13 +1022,13 @@ class LibeiBackend(GUIBackend):
 
     def press_key(self, key):
         """Press a key by name, without releasing it."""
-        self.require(Capability.KEY_EVENT)
+        self._ready(Capability.KEY_EVENT, lambda: self._keyboard_paused)
         keycode, modifiers = self._resolve_name(key)
         self._send_key(keycode, modifiers, True)
 
     def release_key(self, key):
         """Release a key by name."""
-        self.require(Capability.KEY_EVENT)
+        self._ready(Capability.KEY_EVENT, lambda: self._keyboard_paused)
         keycode, modifiers = self._resolve_name(key)
         self._send_key(keycode, modifiers, False)
 
@@ -856,7 +1046,7 @@ class LibeiBackend(GUIBackend):
         something approximate would put the wrong text on screen and the
         caller would have no way to tell.
         """
-        self.require(Capability.TEXT_ENTRY)
+        self._ready(Capability.TEXT_ENTRY, lambda: self._keyboard_paused)
         for char in text:
             found = self._keymap.for_char(char)
             if found is None:

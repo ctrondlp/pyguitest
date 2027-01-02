@@ -72,7 +72,7 @@ and for the newer `CloseWindow`/`MaximizeWindow`/`IsWindowMaximized` methods
 there is no error at all: the backend's connect-time probes swallow the
 UnknownMethod and simply withhold `WINDOW_CLOSE`/`WINDOW_MAXIMIZE`, with the
 log-out diagnosis carried in the refusal a call then raises. `metadata.json`'s
-`version-name` (currently `0.6.0-close-maximize`) tells builds apart, but
+`version-name` (currently `0.8.0-active-workspace`) tells builds apart, but
 `gnome-extensions info` may report the installed copy rather than the loaded
 one. Note that the older `0.4.0-appid` is still named throughout the docs and
 the validation script as the build that *added* `wm_class` to `ListWindows`;

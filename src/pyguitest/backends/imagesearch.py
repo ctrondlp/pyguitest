@@ -81,7 +81,7 @@ of the same images. `locate_image()` reporting "found it at (0,0), score
 0.235" for a template that is at (100,80) -- the top-left corner of whatever was
 searched, which is what compare falls back to when it finds nothing -- is
 precisely the failure a caller cannot detect, so the search argv carries
-`-channel RGB`: a match is made on colour, and alpha is not part of one.
+`-channel RGB`: a match is made on color, and alpha is not part of one.
 
 Only RMSE is trusted. Live testing found NCC reporting a *different and
 wrong* offset for images RMSE located correctly, and PHASE failing to
@@ -272,7 +272,7 @@ class ToolImageSearchBackend(GUIBackend):
         except (PyGUITestError, ValueError, IndexError):
             return None
 
-    def locate(self, haystack, template, region=None, metric="RMSE", threshold=None):
+    def locate(self, haystack, template, region=None, *, threshold=None, metric="RMSE"):
         """Find `template` in `haystack`, or None if nothing clears `threshold`.
 
         `region` is (x, y, width, height) in `haystack`'s own pixel space;
@@ -294,9 +294,9 @@ class ToolImageSearchBackend(GUIBackend):
         higher-is-better; passing threshold with one of those is the
         caller's own responsibility to invert. A known limitation, not
         guessed-at handling, since there is no local ImageMagick install to
-        verify metric-by-metric behaviour against.
+        verify metric-by-metric behavior against.
 
-        The search compares colour channels only -- alpha is not part of a
+        The search compares color channels only -- alpha is not part of a
         match -- because a haystack and a template that disagree about having
         an alpha channel at all make compare answer with a wrong offset
         instead of reporting that it found nothing. On macOS that is every
@@ -337,7 +337,7 @@ class ToolImageSearchBackend(GUIBackend):
                 _search_argv(
                     self.tool.name,
                     "compare",
-                    # Colour channels only -- see the channel-shape note in the
+                    # Color channels only -- see the channel-shape note in the
                     # module docstring. A capture that carries an alpha channel
                     # (every macOS one) searched for a template that does not
                     # answers with the wrong offset, not with an error.
@@ -384,7 +384,7 @@ class ToolImageSearchBackend(GUIBackend):
                     f"which overhangs the {searched[0]}x{searched[1]} image searched "
                     "-- not a real match. ImageMagick scores placements past the "
                     "edge against virtual pixels; a template that is itself mostly "
-                    "one flat colour is what this usually means"
+                    "one flat color is what this usually means"
                 )
             return ImageMatch(
                 x=offset_x + rel_x,

@@ -39,19 +39,17 @@ _XKB_KEYMAP_COMPILE_NO_FLAGS = 0
 EVDEV_OFFSET = 8
 """XKB keycode minus evdev keycode. Fixed by the X11 protocol's history."""
 
-_MODIFIER_KEYSYMS = {
-    "Shift": ("Shift_L", "Shift_R"),
-    "Control": ("Control_L", "Control_R"),
-    "Mod1": ("Alt_L", "Alt_R", "Meta_L"),
-    "Mod2": ("Num_Lock",),
-    "Mod3": ("ISO_Level3_Shift", "Alt_R"),
-    "Mod4": ("Super_L", "Super_R"),
-    "Mod5": ("ISO_Level3_Shift", "Alt_R"),
-    "Lock": ("Caps_Lock",),
-}
-"""XKB modifier name -> keysyms that can produce it, best first. A keymap
-names its modifiers abstractly ("Mod5"), but a key has to be *pressed* to
-engage one, so each is resolved back to a real key on this keymap."""
+_KEY_UP, _KEY_DOWN = 0, 1
+"""`enum xkb_key_direction`."""
+
+_MODS_DEPRESSED, _MODS_LATCHED, _MODS_LOCKED = 1, 2, 4
+"""`enum xkb_state_component`, the three modifier components."""
+
+_REAL_MODS = 0xFF
+"""The eight core modifiers -- Shift, Lock, Control, Mod1..Mod5 -- which are
+the low byte of every XKB modifier mask. A level's mask and a key's effect
+are compared on these: what a newer libxkbcommon adds above them are the
+virtual names for the same bits."""
 
 _CONVENTIONAL_MODIFIERS = frozenset(
     {
@@ -121,6 +119,11 @@ _REQUIRED_SYMBOLS = (
     "xkb_keymap_key_get_mods_for_level",
     "xkb_keymap_num_mods",
     "xkb_keymap_mod_get_name",
+    "xkb_state_new",
+    "xkb_state_unref",
+    "xkb_state_update_key",
+    "xkb_state_serialize_mods",
+    "xkb_state_key_get_level",
     "xkb_utf32_to_keysym",
     "xkb_keysym_from_name",
 )
@@ -335,6 +338,16 @@ def _bind(lib):
     lib.xkb_keymap_num_mods.restype = u32
     lib.xkb_keymap_mod_get_name.argtypes = [p, u32]
     lib.xkb_keymap_mod_get_name.restype = ctypes.c_char_p
+    lib.xkb_state_new.argtypes = [p]
+    lib.xkb_state_new.restype = p
+    lib.xkb_state_unref.argtypes = [p]
+    lib.xkb_state_unref.restype = None
+    lib.xkb_state_update_key.argtypes = [p, u32, ctypes.c_int]
+    lib.xkb_state_update_key.restype = ctypes.c_int
+    lib.xkb_state_serialize_mods.argtypes = [p, ctypes.c_int]
+    lib.xkb_state_serialize_mods.restype = u32
+    lib.xkb_state_key_get_level.argtypes = [p, u32, u32]
+    lib.xkb_state_key_get_level.restype = u32
     lib.xkb_utf32_to_keysym.argtypes = [u32]
     lib.xkb_utf32_to_keysym.restype = u32
     lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
@@ -369,8 +382,11 @@ class Keymap:
             self._lib.xkb_context_unref(self._context)
             self._context = None
             raise RuntimeError("the keymap did not compile")
-        self._by_keysym: dict[int, tuple[int, tuple[int, ...]]] = {}
-        self._keycodes_by_keysym: dict[int, list[int]] = {}
+        self._routes: dict[int, list[tuple[int, int, tuple[int, ...]]]] = {}
+        """keysym -> every (xkb keycode, level, masks) that carries it."""
+        self._resolved: dict[int, tuple[int, tuple[int, ...]] | None] = {}
+        self._modifier_keys: list[tuple[int, int]] | None = None
+        self._lock_keys: set[int] = set()
         self._build_index()
 
     def close(self) -> None:
@@ -414,18 +430,20 @@ class Keymap:
         )
         return [syms[i] for i in range(count)]
 
-    def _mask_at(self, keycode, layout, level):
-        """The simplest modifier mask that selects one level, or 0."""
-        masks = (ctypes.c_uint32 * 8)()
+    def _masks_at(self, keycode, layout, level):
+        """Every modifier mask that selects one level, fewest modifiers first.
+
+        Fewest held is the least surprising way to reach a level, and puts
+        plain Shift ahead of a Caps_Lock-based route to the same capital.
+        All of them are kept, not only the first: which one can actually be
+        *pressed* is not known until `_resolve` has looked for the keys.
+        """
+        masks = (ctypes.c_uint32 * 16)()
         count = self._lib.xkb_keymap_key_get_mods_for_level(
-            self._keymap, keycode, layout, level, masks, 8
+            self._keymap, keycode, layout, level, masks, 16
         )
-        if not count:
-            return 0
-        # Fewest modifiers held is the least surprising way to reach a
-        # level, and avoids picking e.g. a Caps_Lock-based route to an
-        # uppercase letter when plain Shift also works.
-        return min(masks[i] for i in range(count))
+        found = {int(masks[i]) for i in range(count)} or {0}
+        return tuple(sorted(found, key=lambda mask: (bin(mask).count("1"), mask)))
 
     @staticmethod
     def _needed_mods(mod_names, mask):
@@ -442,14 +460,21 @@ class Keymap:
         return tuple(mod_names[i] for i in sorted(mod_names) if mask & (1 << i))
 
     def _build_index(self):
-        """Map every reachable keysym to a key and the modifiers it needs.
+        """Record every key and level that carries each keysym.
 
         Only layout 0 is indexed. A multi-layout keymap (a user with two
         languages configured) would need a layout switch to reach the
         others, which is a stateful operation this does not attempt --
         typing is resolved against the layout that is active.
+
+        Every route is kept. This used to keep one per keysym -- whichever
+        the keycode-ordered walk met first -- and `_resolve` gave up when
+        that one could not be pressed. On the Neo family of layouts the
+        first key carrying `Tab` holds it at a level behind a modifier, so
+        `for_name("Tab")` answered None with the ordinary Tab key sitting
+        further along; arrows, Home, End, Delete, comma and period went the
+        same way, 123 keysyms in all on `de(neo)`.
         """
-        mod_names = self._mod_names()
         first = self._lib.xkb_keymap_min_keycode(self._keymap)
         last = self._lib.xkb_keymap_max_keycode(self._keymap)
         for keycode in range(first, last + 1):
@@ -457,13 +482,123 @@ class Keymap:
                 continue
             levels = self._lib.xkb_keymap_num_levels_for_key(self._keymap, keycode, 0)
             for level in range(levels):
-                mask = self._mask_at(keycode, 0, level)
-                needed = self._needed_mods(mod_names, mask)
+                masks = self._masks_at(keycode, 0, level)
                 for keysym in self._syms_at(keycode, 0, level):
-                    # Lowest level wins: an earlier, simpler way to produce
-                    # the same keysym is always preferable.
-                    self._by_keysym.setdefault(keysym, (keycode, needed))
-                    self._keycodes_by_keysym.setdefault(keysym, []).append(keycode)
+                    self._routes.setdefault(keysym, []).append((keycode, level, masks))
+        for routes in self._routes.values():
+            # Simplest first: fewest modifiers, then the lowest level, then
+            # the lowest keycode -- the order the single kept route was
+            # documented to have and, walking keycodes outermost, did not.
+            routes.sort(
+                key=lambda route: (bin(route[2][0]).count("1"), route[1], route[0])
+            )
+
+    def _modifier_key_effects(self):
+        """`(mask, xkb keycode)` for every key that engages a modifier while held.
+
+        Asked of the keymap rather than assumed from names: each key is
+        pressed in a fresh state and the modifiers it *depresses* are read
+        back. A name table stood here -- Mod5 and Mod3 both "ISO_Level3_Shift
+        or Alt_R" -- and was wrong wherever a layout binds a modifier to
+        something else. xkeyboard-config puts the fifth level on Mod3 behind
+        `ISO_Level5_Shift`; on `ca(multix)` the table held AltGr for it, so
+        `ø` typed `§`, `œ` typed `€`, and 73 keysyms resolved to a key
+        that produced something else or nothing.
+
+        Ordered so the first key that fits is the one to press: plain
+        modifiers before locking ones, and keys a real keyboard has
+        (`_CONVENTIONAL_MODIFIERS`) before synthetic ones. A *locking* key
+        -- Num Lock, Caps Lock -- engages its modifier while held like any
+        other, and is the only way to some levels: the keypad digits sit
+        behind Num Lock alone on a current xkeyboard-config. It is last
+        because holding one has a cost the others do not, which
+        `lock_keys` is there to let a caller undo. A latching key is left
+        out altogether; what it leaves behind is spent by the next key
+        pressed, which is not this module's to arrange.
+        """
+        if self._modifier_keys is None:
+            lib = self._lib
+            found = []
+            first = lib.xkb_keymap_min_keycode(self._keymap)
+            last = lib.xkb_keymap_max_keycode(self._keymap)
+            for keycode in range(first, last + 1):
+                state = lib.xkb_state_new(self._keymap)
+                if not state:
+                    continue
+                try:
+                    lib.xkb_state_update_key(state, keycode, _KEY_DOWN)
+                    held = lib.xkb_state_serialize_mods(state, _MODS_DEPRESSED)
+                    lib.xkb_state_update_key(state, keycode, _KEY_UP)
+                    latched = lib.xkb_state_serialize_mods(state, _MODS_LATCHED)
+                    locked = lib.xkb_state_serialize_mods(state, _MODS_LOCKED)
+                finally:
+                    lib.xkb_state_unref(state)
+                if not held & _REAL_MODS or latched:
+                    continue
+                found.append((held & _REAL_MODS, keycode))
+                if locked:
+                    self._lock_keys.add(keycode)
+            found.sort(
+                key=lambda entry: (
+                    entry[1] in self._lock_keys,
+                    entry[1] - EVDEV_OFFSET not in _CONVENTIONAL_MODIFIERS,
+                    entry[1],
+                )
+            )
+            self._modifier_keys = found
+        return self._modifier_keys
+
+    @property
+    def lock_keys(self) -> frozenset[int]:
+        """Evdev codes of the modifier keys that lock -- Num Lock, Caps Lock.
+
+        A route from `for_char`/`for_name` may hold one of these, and
+        releasing it leaves the lock *toggled*: on when it was off, off
+        when it was on. Tapping the same key once more after the release
+        puts the lock back whichever it was -- held while locked, a lock
+        key unlocks on release and the tap locks again; held while
+        unlocked, it locks and the tap unlocks. A caller that sends the
+        route owes that tap, or typing a keypad digit flips the user's
+        Num Lock.
+        """
+        self._modifier_key_effects()
+        return frozenset(code - EVDEV_OFFSET for code in self._lock_keys)
+
+    def _keys_for_mask(self, mask):
+        """Xkb keycodes that together hold exactly `mask`, or None.
+
+        Each key chosen engages only modifiers the mask wants, so nothing
+        extra is held; None where some wanted modifier has no such key.
+        """
+        wanted = mask & _REAL_MODS
+        chosen, held = [], 0
+        for effect, keycode in self._modifier_key_effects():
+            if held == wanted:
+                break
+            if effect & ~wanted or not effect & ~held:
+                continue
+            chosen.append(keycode)
+            held |= effect
+        return chosen if held == wanted else None
+
+    def _reaches(self, keycode, level, modifier_keys):
+        """Whether holding `modifier_keys` really puts `keycode` at `level`.
+
+        The keymap's own answer, from a state with those keys down. It is
+        what makes a resolved route a measurement rather than an inference:
+        whatever this module got wrong about masks or keys, a route that
+        would type something else is not returned.
+        """
+        lib = self._lib
+        state = lib.xkb_state_new(self._keymap)
+        if not state:
+            return False
+        try:
+            for modifier in modifier_keys:
+                lib.xkb_state_update_key(state, modifier, _KEY_DOWN)
+            return lib.xkb_state_key_get_level(state, keycode, 0) == level
+        finally:
+            lib.xkb_state_unref(state)
 
     # -- lookups -----------------------------------------------------------
 
@@ -492,34 +627,27 @@ class Keymap:
         return self._lib.xkb_keysym_from_name(name.encode("utf-8"), 0)
 
     def _resolve(self, keysym):
-        """The keycode and modifiers for a keysym, or None if it cannot be pressed."""
-        entry = self._by_keysym.get(keysym)
-        if entry is None:
-            return None
-        xkb_keycode, modifier_names = entry
-        modifiers = []
-        for name in modifier_names:
-            keycode = self._modifier_keycode(name)
-            if keycode is None:
-                return None  # cannot press what this keymap cannot name
-            modifiers.append(keycode)
-        return (xkb_keycode - EVDEV_OFFSET, tuple(modifiers))
+        """The keycode and modifiers for a keysym, or None if it cannot be pressed.
 
-    def _modifier_keycode(self, name):
-        """An evdev keycode that engages the named modifier, or None.
-
-        Prefers a key a real keyboard has (see _CONVENTIONAL_MODIFIERS)
-        among the several a keymap may offer for one modifier.
+        The first route, simplest first, whose modifiers this keymap has
+        plain keys for and which the keymap confirms lands on the level
+        that carries the keysym. Remembered, since a keymap does not change.
         """
-        for keysym_name in _MODIFIER_KEYSYMS.get(name, ()):
-            keysym = self.keysym_for_name(keysym_name)
-            candidates = [
-                code - EVDEV_OFFSET for code in self._keycodes_by_keysym.get(keysym, ())
-            ]
-            if not candidates:
-                continue
-            conventional = [c for c in candidates if c in _CONVENTIONAL_MODIFIERS]
-            return conventional[0] if conventional else candidates[0]
+        if keysym not in self._resolved:
+            self._resolved[keysym] = self._first_pressable(keysym)
+        return self._resolved[keysym]
+
+    def _first_pressable(self, keysym):
+        for keycode, level, masks in self._routes.get(keysym, ()):
+            for mask in masks:
+                modifiers = self._keys_for_mask(mask)
+                if modifiers is None or keycode in modifiers:
+                    continue
+                if self._reaches(keycode, level, modifiers):
+                    return (
+                        keycode - EVDEV_OFFSET,
+                        tuple(code - EVDEV_OFFSET for code in modifiers),
+                    )
         return None
 
     def for_char(self, char: str):

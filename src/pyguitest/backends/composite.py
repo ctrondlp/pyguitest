@@ -593,7 +593,7 @@ class CompositeBackend(GUIBackend):
         differ across an Xwayland boundary. Live on COSMIC with an `xmessage`
         window, both members reported the same title *and* the same app_id
         (`'Xmessage'`), so the match succeeds and the worry did not
-        materialise for the ordinary case.
+        materialize for the ordinary case.
 
         What it turned up instead was that the operation does not exist on
         those sessions at all: their X window manager is a shim that does not
@@ -676,7 +676,7 @@ class CompositeBackend(GUIBackend):
         and anything but one withdraws the substitution. Only a member that
         can list windows can answer; one that cannot -- `kwinevents`, whose
         capabilities are WINDOW_EVENTS alone -- leaves the question open
-        rather than closed, and the historic behaviour stands there. That is
+        rather than closed, and the historic behavior stands there. That is
         not a gap being waved through: on KDE the events member and `kdotool`
         speak the same KWin UUIDs, so its handle needs no translation to
         begin with.
@@ -733,7 +733,7 @@ class CompositeBackend(GUIBackend):
         capabilities are WINDOW_EVENTS alone -- reaching `kdotool` the way it
         does today.
 
-        A *raw handle* keeps the historic behaviour untouched: only the
+        A *raw handle* keeps the historic behavior untouched: only the
         caller knows whose namespace it is from, so it is handed to the
         provider as given. See `_issuer`.
         """
@@ -844,7 +844,7 @@ class CompositeBackend(GUIBackend):
 
         None means the caller passed a raw handle rather than a Window.
         Only the caller knows whose namespace that is from, so the
-        historic behaviour -- hand it to the capability's provider -- is
+        historic behavior -- hand it to the capability's provider -- is
         kept for it.
         """
         return getattr(window, "backend", None)
@@ -878,7 +878,7 @@ class CompositeBackend(GUIBackend):
         `X11Backend.geometry()` with a KWin UUID string and died in
         python-xlib with a bare AttributeError. A raw handle is left alone:
         only its caller knows whose namespace it is from, which is the
-        historic behaviour `_issuer` documents for it.
+        historic behavior `_issuer` documents for it.
         """
         owner = self._owner(window)
         if owner is not None and Capability.WINDOW_GEOMETRY in owner.capabilities:
@@ -1145,7 +1145,16 @@ class CompositeBackend(GUIBackend):
                 "member provides WINDOW_GEOMETRY or WINDOW_CAPTURE, so a "
                 "window cannot be resolved to a rectangle",
             )
-        return self._grab(path, rectangle)
+        try:
+            return self._grab(path, rectangle)
+        except ValueError as exc:
+            # The caller named a window and never a region, so a complaint
+            # about a rectangle's bounds has to be put in those terms.
+            raise CaptureRegionUnsupported(
+                f"{window!r} at {tuple(rectangle)} is not wholly on the "
+                "desktop, and no backend here reads a window's own pixels, so "
+                f"it cannot be captured where it is; move it on screen: {exc}"
+            ) from exc
 
     def close(self):
         """Close every member, even when an earlier one fails to.

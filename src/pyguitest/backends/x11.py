@@ -33,16 +33,28 @@ gets you everywhere else.
 """
 
 import contextlib
-import os
 import struct
-import tempfile
 import time
 from typing import ClassVar, Literal
 
 from .. import png as _png
 from ..capabilities import Capability, CapabilitySet
-from ..errors import BackendUnavailable, CapabilityUnsupported, WindowNotFound
-from .base import GUIBackend, Screen, Window, check_region, fit_region, rect_contains
+from ..errors import (
+    BackendUnavailable,
+    CapabilityUnsupported,
+    CaptureRegionUnsupported,
+    PyGUITestError,
+    WindowNotFound,
+)
+from .base import (
+    GUIBackend,
+    Screen,
+    Window,
+    capture_path,
+    check_region,
+    fit_region,
+    rect_contains,
+)
 
 __all__ = ["X11Backend", "available"]
 
@@ -367,7 +379,7 @@ _NEEDS_WINDOW_MANAGER = frozenset(
 
 # And the message each of those four is actually carried out by, which the
 # manager has to *advertise* for the claim to be true. "Is there a manager"
-# and "does that manager honour this message" are different questions, and on
+# and "does that manager honor this message" are different questions, and on
 # a Wayland session's Xwayland they get different answers: measured live,
 # COSMIC's `Smithay X WM` and niri's `xwayland-satellite` both own
 # `_NET_SUPPORTING_WM_CHECK` -- so the handshake below passes -- while
@@ -959,6 +971,9 @@ class X11Backend(GUIBackend):
         to it.
         """
         keysym = self._XK.string_to_keysym(key)
+        if keysym == 0 and key.startswith("XF86"):
+            # python-xlib spells this family with an underscore, X11 without.
+            keysym = self._XK.string_to_keysym(key.replace("XF86", "XF86_", 1))
         if keysym == 0:
             raise ValueError(f"unknown key name {key!r}")
         self._refresh_keymap()
@@ -1567,7 +1582,7 @@ class X11Backend(GUIBackend):
         event this backend subscribes to, and one round trip is far below the
         cost of the XTEST events that follow it. 0 for every way the question
         can fail -- a server with no XKB groups answers 0 in these bits
-        anyway, which is the group-1-only behaviour this backend had before.
+        anyway, which is the group-1-only behavior this backend had before.
         """
         try:
             mask = self._display.screen().root.query_pointer().mask
@@ -2011,8 +2026,63 @@ class X11Backend(GUIBackend):
         # is also irrelevant: a sub-millisecond pointer query against a sleep
         # measured in milliseconds. So the fast path pins, the paced re-reads.
         scope = contextlib.nullcontext() if delay else self._pin_group()
-        with scope:
+        with scope, self._caps_lock_released():
             self._type_resolved(text, delay)
+
+    @contextlib.contextmanager
+    def _caps_lock_released(self):
+        """Hold Caps Lock off for the block, and put it back afterwards.
+
+        Every character is typed as a keycode plus the modifiers its level
+        needs, and that arithmetic assumes no lock is in force. With Caps
+        Lock on, the server applies it on top: measured live on two window
+        managers, `type_text("Hello")` put `hELLO` in a text field. There
+        is no computing around it from here -- whether Shift cancels the
+        lock, adds to it, or is ignored is a property of each key's XKB
+        type and of options such as `caps:internal_nocancel`, none of
+        which the core keymap this connection reads carries (and reading
+        XKB's would cost it the core `MappingNotify`; see
+        `_read_active_group`). So the lock is released for the duration:
+        the key bound to the Lock modifier is tapped, the state is read
+        back, and the same key is tapped again on the way out, whether or
+        not the typing in between succeeded.
+
+        Refused by name where the lock cannot be released -- no key is
+        bound to it, or the tap did not clear it -- rather than typing
+        text with its case inverted.
+        """
+        root = self._display.screen().root
+        if not root.query_pointer().mask & self._X.LockMask:
+            yield
+            return
+        keycode = self._lock_keycode()
+        if keycode is not None:
+            self._tap_keycode(keycode)
+        if keycode is None or root.query_pointer().mask & self._X.LockMask:
+            raise CapabilityUnsupported(
+                Capability.TEXT_ENTRY,
+                self.name,
+                "Caps Lock is on and could not be released, so the text "
+                "would be typed with its case inverted; turn Caps Lock off",
+            )
+        try:
+            yield
+        finally:
+            self._tap_keycode(keycode)
+
+    def _lock_keycode(self):
+        """A keycode bound to the Lock modifier, or None where nothing is."""
+        try:
+            mapping = self._display.get_modifier_mapping()
+            keycodes = mapping[self._X.LockMapIndex]
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+            return None
+        return next((keycode for keycode in keycodes if keycode), None)
+
+    def _tap_keycode(self, keycode):
+        self._display.xtest_fake_input(self._X.KeyPress, keycode)
+        self._display.xtest_fake_input(self._X.KeyRelease, keycode)
+        self._sync()
 
     def _type_resolved(self, text, delay):
         """The typing loop proper, under one pinned group reading."""
@@ -2038,8 +2108,22 @@ class X11Backend(GUIBackend):
         return (pointer.root_x, pointer.root_y)
 
     def is_button_pressed(self, button):
-        """Whether a mouse button is currently held down."""
+        """Whether a mouse button is currently held down.
+
+        Buttons 1 to 5 only, because those are the five the core pointer
+        state has a bit for (`Button1Mask` .. `Button5Mask`, bits 8-12).
+        Any other number used to be shifted into the same word regardless
+        and read whatever lives there -- a modifier below bit 8, the
+        keyboard group above bit 12 -- so button -7 answered True while
+        Shift was held. ValueError, as the Windows backend raises for a
+        button it has no state for.
+        """
         self.require(Capability.INPUT_STATE_QUERY)
+        if button not in (1, 2, 3, 4, 5):
+            raise ValueError(
+                f"unsupported button {button!r}; the X pointer state "
+                "reports buttons 1 to 5"
+            )
         mask = self._display.screen().root.query_pointer().mask
         return bool(mask & (1 << (7 + button)))
 
@@ -2092,8 +2176,9 @@ class X11Backend(GUIBackend):
         try:
             atom = self._display.intern_atom("_NET_CLIENT_LIST_STACKING")
             prop = root.get_full_property(atom, self._X.AnyPropertyType)
-            if prop is None or not prop.value:
+            if prop is None:
                 return None
+            # Empty is an answer: a managed desktop with nothing open.
             return [
                 self._display.create_resource_object("window", wid)
                 for wid in prop.value
@@ -2328,7 +2413,29 @@ class X11Backend(GUIBackend):
                 f"a Wayland session X11 does not see native Wayland windows "
                 f"at all"
             )
+        if X11Backend._refused_not_gone(exc):
+            # The server answered *about* the window, so it exists. Only
+            # BadWindow and BadDrawable say the id names nothing; BadMatch,
+            # BadAccess and the rest are a request the server would not
+            # carry out on a window that is still there. All of them used
+            # to read "window is gone" -- measured live, a minimized
+            # window's refused SetInputFocus was reported as a window that
+            # had closed while it sat in `windows()` the whole time.
+            return PyGUITestError(
+                f"the X server refused the request on a window that still exists: {exc}"
+            )
         return WindowNotFound(f"window is gone: {exc}")
+
+    @staticmethod
+    def _refused_not_gone(exc):
+        """Whether `exc` is an X error other than the two that mean "no such window"."""
+        try:
+            from Xlib import error
+        except ImportError:  # pragma: no cover - this module needs python-xlib
+            return False
+        return isinstance(exc, error.XError) and not isinstance(
+            exc, (error.BadWindow, error.BadDrawable)
+        )
 
     @contextlib.contextmanager
     def _controlling(self, handle):
@@ -2401,7 +2508,7 @@ class X11Backend(GUIBackend):
         """Whether the running manager lists every one of `messages`.
 
         `_has_window_manager` answers "is there a manager". This answers the
-        question after it -- "does that manager honour the message this
+        question after it -- "does that manager honor the message this
         operation sends" -- and the two differ on exactly the sessions where
         the first is least informative. Measured live: COSMIC's
         `Smithay X WM` and niri's `xwayland-satellite` both pass the
@@ -2419,7 +2526,7 @@ class X11Backend(GUIBackend):
         way the handshake reads a failure, and for the same reason: of the two
         possible wrong answers, claiming an operation that silently does
         nothing is the one a caller cannot recover from. A manager that
-        honours a message it does not advertise loses the operation here and
+        honors a message it does not advertise loses the operation here and
         refuses by name, which is the recoverable error.
 
         **Measured, because the obvious implementation was a real cost.**
@@ -2638,7 +2745,7 @@ class X11Backend(GUIBackend):
         value, and why plain configure() here silently moved windows to the
         wrong place. StaticGravity (see the EWMH spec's rationale for this
         message) sidesteps needing to know the decoration size at all: the
-        window manager is required to honour this message like a
+        window manager is required to honor this message like a
         ConfigureRequest, but positioned by the client window's own corner.
         Only the values that are not None are included in the request, so a
         pure move leaves size alone and a pure resize leaves position alone.
@@ -2731,13 +2838,34 @@ class X11Backend(GUIBackend):
         self._moveresize(window, width=width, height=height)
 
     def activate_window(self, window):
-        """Raise a window and give it input focus."""
+        """Raise a window and give it input focus.
+
+        A minimized window is refused by name, the way the Windows backend
+        refuses one: the X server gives input focus only to a viewable
+        window, so this call cannot bring one back, and the two ways it
+        used to fail said nothing true. Where the manager iconifies by
+        unmapping, `SetInputFocus` answered BadMatch and that was reported
+        as "window is gone" about a window still listed; where it does
+        not unmap, the raise and the focus were both accepted and the
+        window stayed iconified with no error at all. Both measured live.
+        `_hidden` is the same three-signal read `is_window_viewable`
+        uses, so the refusal and that answer cannot disagree.
+        """
         self.require(Capability.WINDOW_ACTIVATE)
         handle = self._handle(window)
         with self._controlling(handle) as onerror:
-            handle.configure(stack_mode=self._X.Above, onerror=onerror)
-            handle.set_input_focus(
-                self._X.RevertToParent, self._X.CurrentTime, onerror=onerror
+            hidden = self._hidden(handle)
+            if not hidden:
+                handle.configure(stack_mode=self._X.Above, onerror=onerror)
+                handle.set_input_focus(
+                    self._X.RevertToParent, self._X.CurrentTime, onerror=onerror
+                )
+        if hidden:
+            raise PyGUITestError(
+                f"{window!r} was not activated because it is minimized or "
+                "otherwise not on screen, and X11 gives input focus only to "
+                "a viewable window; restore it first with "
+                "minimize_window(window, False)"
             )
 
     def lower_window(self, window):
@@ -2980,7 +3108,7 @@ class X11Backend(GUIBackend):
 
         `data.l[1]` is 2, "direct user action" -- EWMH's spec for pagers and
         for tools acting on the user's behalf, and the value that entitles
-        the request to be honoured now rather than demoted the way managers
+        the request to be honored now rather than demoted the way managers
         may demote an application's own unsolicited request (source 1).
         """
         self.require(Capability.WINDOW_CLOSE)
@@ -3062,7 +3190,7 @@ class X11Backend(GUIBackend):
         answered False for two seconds about a dialog the Escape that
         followed closed. Qt-drawn dialogs focus their toplevel directly and
         compared equal all along, which is why the Qt fixture's main window
-        never showed this and its GTK-backed file, colour and font dialogs
+        never showed this and its GTK-backed file, color and font dialogs
         all did.
 
         Climbs the tree to the nearest ancestor the window manager lists,
@@ -3270,7 +3398,7 @@ class X11Backend(GUIBackend):
     # bits are red, green and blue, and image_byte_order says whether a
     # pixel's bytes arrive most- or least-significant first. Hard-coding the
     # usual x86 answer (32bpp, BGRX, little-endian) would work on most
-    # machines and silently swap the colour channels on the rest.
+    # machines and silently swap the color channels on the rest.
 
     _MAX_REQUEST_ROWS = 64
     """Scanlines per GetImage request -- see _read_image."""
@@ -3327,6 +3455,14 @@ class X11Backend(GUIBackend):
                     x, y + top, width, rows, self._X.ZPixmap, 0xFFFFFFFF
                 )
             except Exception as exc:
+                if self._refused_not_gone(exc):
+                    # BadMatch is GetImage's answer for a rectangle that is
+                    # not wholly viewable, which is a statement about the
+                    # rectangle and not about the drawable having gone --
+                    # see `_unreadable` for the same split.
+                    raise CaptureRegionUnsupported(
+                        f"the X server would not read those pixels: {exc}"
+                    ) from exc
                 raise WindowNotFound(f"cannot read pixels: {exc}") from exc
             data = reply.data
             bands.append(data if isinstance(data, bytes) else bytes(data))
@@ -3377,9 +3513,12 @@ class X11Backend(GUIBackend):
         # X pads each scanline out to a whole number of words, so the row is
         # not always width * bytes-per-pixel. The padding is at most a few
         # bytes and the pixel size is a whole number, so integer division by
-        # the width recovers the latter for any image wider than the padding
-        # -- which is every real screenshot.
+        # the width recovers the latter for any image wider than the padding.
+        # One pixel of a 16-bit screen is narrower than that: two bytes of it
+        # and two of padding, which is the one case the channel masks settle.
         bytes_per_pixel = max(1, stride // width)
+        if width < 4 and max(masks) <= 0xFFFF:
+            bytes_per_pixel = 2
         if bytes_per_pixel not in (2, 3, 4):
             raise CapabilityUnsupported(
                 Capability.SCREEN_CAPTURE,
@@ -3480,6 +3619,15 @@ class X11Backend(GUIBackend):
         backing store enabled, and GetImage on one raises rather than
         returning a blank frame.
 
+        "Its own pixels" is something a compositing manager provides, by
+        having the server keep every window in off-screen storage. Without
+        one a window's pixels exist only where it is showing on the
+        screen, and the part under another window or past the screen edge
+        exists nowhere. That case is refused with
+        `CaptureRegionUnsupported`, naming which it was -- see
+        `_require_retained_pixels` for what the server answered before
+        this checked.
+
         The image is the window `geometry()` reports: a client that draws
         its shadow inside its own X window (`_frame_extents`) has that
         margin left out, so the PNG is the window the user sees and its
@@ -3520,12 +3668,111 @@ class X11Backend(GUIBackend):
             x, y = 0, 0
             width, height = bounds
 
+        if window is not None:
+            self._require_retained_pixels(drawable, (x, y, width, height), window)
         data = self._read_image(drawable, x, y, width, height)
         rows = self._to_rgb_rows(data, width, height)
-        if path is None:
-            descriptor, path = tempfile.mkstemp(suffix=".png")
-            os.close(descriptor)
-        return _png.write_rgb(path, width, height, rows)
+        with capture_path(path) as out:
+            return _png.write_rgb(out, width, height, rows)
+
+    def _require_retained_pixels(self, drawable, rect, window):
+        """Refuse a window capture whose pixels the server does not hold.
+
+        Measured live with a window manager's compositing switched off: a
+        window with another stacked over two thirds of it came back with
+        that two thirds solid black and no error, and one hanging off the
+        screen edge raised "window is gone" about a window that was
+        plainly there. With compositing on, both captures were correct.
+        The black is not a bug in the read -- an unredirected window has
+        no storage of its own, so GetImage has nothing to return for the
+        part of it that is not on the glass -- which makes it something
+        to detect beforehand rather than repair afterwards.
+
+        A compositing manager announces itself by owning the
+        `_NET_WM_CM_S<n>` selection (EWMH), and with one running every
+        toplevel is redirected and nothing here applies. So does XWayland,
+        which redirects every toplevel itself whatever the Wayland
+        compositor's X window manager claims. Otherwise the rectangle has
+        to be inside the screen and under no viewable sibling stacked
+        above the window's toplevel; `query_tree` lists a root's children
+        bottom to top.
+
+        `CaptureRegionUnsupported` rather than the base error: the
+        mechanism is fine for every window that is showing, and the
+        composite caches the base error for the session.
+        """
+        if self._is_xwayland:
+            return
+        with self._reading(drawable):
+            tree = drawable.query_tree()
+            root = tree.root
+            screen = self._screen_number_of(drawable)
+            selection = self._display.intern_atom(f"_NET_WM_CM_S{screen}")
+            if self._display.get_selection_owner(selection):
+                return
+            x, y, width, height = rect
+            origin = drawable.translate_coords(root, 0, 0)
+            left, top = -origin.x + x, -origin.y + y
+            bounds = root.get_geometry()
+            toplevel = drawable
+            while tree.parent is not None and tree.parent != root:
+                toplevel = tree.parent
+                tree = toplevel.query_tree()
+            above = list(root.query_tree().children)
+            above = above[above.index(toplevel) + 1 :] if toplevel in above else []
+        if (
+            left < 0
+            or top < 0
+            or left + width > bounds.width
+            or top + height > bounds.height
+        ):
+            raise CaptureRegionUnsupported(
+                f"{window!r} reaches past the edge of the screen and no "
+                "compositing manager is running, so the X server holds no "
+                "pixels for the part that is off screen; move the window "
+                "fully onto the screen or turn compositing on"
+            )
+        for sibling in above:
+            if self._covers(sibling, (left, top, width, height)):
+                raise CaptureRegionUnsupported(
+                    f"{window!r} is partly covered by another window and no "
+                    "compositing manager is running, so the X server holds "
+                    "no pixels for the covered part; activate the window "
+                    "first or turn compositing on"
+                )
+
+    @contextlib.contextmanager
+    def _reading(self, handle):
+        """Type a failed read of `handle` the way `_unreadable` decides it."""
+        try:
+            yield
+        except Exception as exc:
+            raise self._unreadable(handle, exc) from exc
+
+    def _covers(self, sibling, rect):
+        """Whether a viewable `sibling` overlaps `rect`, in root coordinates.
+
+        A sibling that cannot be read covers nothing: it closed between
+        the listing and this read, which is ordinary.
+        """
+        left, top, width, height = rect
+        try:
+            attributes = sibling.get_attributes()
+            if (
+                attributes.map_state != self._X.IsViewable
+                or attributes.win_class == self._X.InputOnly
+            ):
+                return False
+            geometry = sibling.get_geometry()
+        except Exception:  # noqa: BLE001 - best-effort; the failure is handled here, not propagated
+            return False
+        border = 2 * getattr(geometry, "border_width", 0)
+        return (
+            geometry.x < left + width
+            and left < geometry.x + geometry.width + border
+            and geometry.y < top + height
+            and top < geometry.y + geometry.height + border
+        )
 
     def window_at(self, x, y, screen=0):
         """The topmost window covering a screen coordinate, or None.

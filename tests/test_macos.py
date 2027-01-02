@@ -194,11 +194,8 @@ class TestVocabularyAndDetection(unittest.TestCase):
         # The mechanisms line must not contradict the input line: that
         # disagreement is why the line exists at all.
         self.assertIn("post-event", written)
-        # And the input line must not read as "this Mac injects": `macquartz`
-        # is `opt_in`, so a plain `connect()` here injects nothing, and the
-        # label says so the way libei's does.
-        self.assertIn("opt-in", written)
-        self.assertIn('connect(backend="macquartz")', written)
+        # A plain `connect()` composes `macquartz`, so there is nothing to name.
+        self.assertNotIn("opt-in", written)
 
     def test_a_hand_built_environment_keeps_the_answers_it_always_had(self):
         # Every macOS field is defaulted, so nothing off a Mac changes.
@@ -272,27 +269,14 @@ class TestHints(unittest.TestCase):
         self.assertIsNone(found[0].command)
         self.assertFalse(found[0].installable)
 
-    def test_a_mac_that_holds_the_grant_is_told_the_backend_is_opt_in(self):
-        # The environment alone cannot answer this one: the PostEvent grant is
-        # held and the binding is installed, so every grant row is silent --
-        # and yet a plain connect() here injects nothing, because `macquartz`
-        # is `opt_in` and composition never selects it. Only the live
-        # capability set can say so.
+    def test_a_mac_that_holds_the_grant_has_nothing_to_be_told(self):
+        # It used to be told to name `macquartz`, which a plain connect() has
+        # composed since 0.35.0.
         environment = darwin_environment(image_tools=("compare",))
-        found = list(hints.hints_for(environment, capabilities=CapabilitySet()))
-        self.assertEqual([hint.component for hint in found], ["macquartz"])
-        self.assertIn('connect(backend=["macquartz", "macos"])', found[0].why)
-        self.assertFalse(found[0].installable)
-        self.assertIsNone(found[0].command)
-
-    def test_a_session_that_named_macquartz_is_not_told_to_name_it(self):
-        environment = darwin_environment(image_tools=("compare",))
-        named = CapabilitySet({Capability.POINTER_MOVE, Capability.KEY_EVENT})
-        self.assertEqual(list(hints.hints_for(environment, capabilities=named)), [])
-        # None means "not asked" rather than "an empty session": without a live
-        # set there is no way to tell a Mac that named the backend from one
-        # that did not, and a hint invented from nothing is worse than none.
-        self.assertEqual(list(hints.hints_for(environment)), [])
+        for capabilities in (None, CapabilitySet()):
+            self.assertEqual(
+                list(hints.hints_for(environment, capabilities=capabilities)), []
+            )
 
     def test_the_binding_alone_does_not_make_the_clipboard_reachable(self):
         # No member of this package serves CLIPBOARD on Darwin yet -- the
@@ -563,7 +547,23 @@ class TestMacquartz(unittest.TestCase):
             for call in self.quartz.calls
             if call[0].startswith("CGEventCreateScroll")
         )
-        self.assertEqual(args, (self.quartz.kCGScrollEventUnitLine, 2, -3, 2))
+        # `dy` goes through as it is and `dx` is negated: a wheel event's
+        # vertical delta already runs this package's way (positive is up)
+        # and its horizontal one does not (positive is left). This pinned
+        # `2` while only the vertical axis had been measured; against a
+        # native NSScrollView, scroll(dx=3) moved the view left.
+        self.assertEqual(args, (self.quartz.kCGScrollEventUnitLine, 2, -3, -2))
+
+    def test_a_scroll_on_one_axis_leaves_the_other_at_zero(self):
+        backend = self.build()
+        backend.scroll(dx=-4)
+        backend.scroll(dy=5)
+        sent = [
+            args[2:]
+            for name, args in self.quartz.calls
+            if name.startswith("CGEventCreateScroll")
+        ]
+        self.assertEqual(sent, [(0, 4), (5, 0)])
 
     def flags_on(self, prefix):
         """The flags stamped on each event of one kind, in order.
@@ -766,7 +766,7 @@ class TestMacquartz(unittest.TestCase):
         backend = self.build()
         with self.assertRaises(CapabilityUnsupported) as raised:
             backend.press_key("Scroll_Lock")
-        self.assertIn("does not have", str(raised.exception))
+        self.assertIn("no key code", str(raised.exception))
 
     def test_a_name_that_is_not_a_key_is_a_value_error(self):
         # The other half of the same contract: "a `{}` name that is not a key

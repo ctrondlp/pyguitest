@@ -60,7 +60,7 @@ Windows has three keyboard vocabularies where X11 has two:
   with `KEYEVENTF_EXTENDEDKEY`. This is what ydotool does on Linux, and it
   carries the same warning about a non-US layout.
 - **Characters**: `KEYEVENTF_UNICODE` puts a UTF-16 code unit in the event
-  with `wVk` zero, and the system synthesises a keystroke from it. That is
+  with `wVk` zero, and the system synthesizes a keystroke from it. That is
   the layout-independent route, and what `type_text` should use by default.
 
 The names in every table here are **this package's**, not the platform's:
@@ -96,10 +96,8 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import os
 import queue
 import re
-import tempfile
 import threading
 import time
 from collections import Counter
@@ -111,12 +109,24 @@ from ..capabilities import Capability, CapabilitySet
 from ..errors import (
     BackendUnavailable,
     CapabilityUnsupported,
+    CaptureRegionUnsupported,
     PermissionRequired,
     PyGUITestError,
     WindowNotFound,
 )
 from . import _winapi
-from .base import GUIBackend, Screen, Window, check_region, fit_region, rect_contains
+from .base import (
+    KEYS_NOT_EVERYWHERE,
+    MEDIA_KEYS,
+    GUIBackend,
+    Screen,
+    Window,
+    capture_path,
+    check_region,
+    fit_region,
+    media_key,
+    rect_contains,
+)
 from .windows import WindowEvent
 
 __all__ = [
@@ -132,9 +142,14 @@ VK = {
     "VK_CANCEL": 0x03,
     "VK_BACK": 0x08,
     "VK_TAB": 0x09,
+    "VK_CLEAR": 0x0C,
     "VK_RETURN": 0x0D,
     "VK_PAUSE": 0x13,
     "VK_CAPITAL": 0x14,
+    "VK_HANGUL": 0x15,  # and VK_KANA: Windows gives both the one code
+    "VK_HANJA": 0x19,  # and VK_KANJI, likewise
+    "VK_CONVERT": 0x1C,
+    "VK_NONCONVERT": 0x1D,
     "VK_ESCAPE": 0x1B,
     "VK_SPACE": 0x20,
     "VK_PRIOR": 0x21,
@@ -220,12 +235,19 @@ _KEYSYM_VK = {
     "num_lock": "VK_NUMLOCK",
     "scroll_lock": "VK_SCROLL",
     "print": "VK_SNAPSHOT",
+    "sys_req": "VK_SNAPSHOT",  # the same physical key, as evdev has it
     "insert": "VK_INSERT",
     "delete": "VK_DELETE",
     "home": "VK_HOME",
     "end": "VK_END",
     "prior": "VK_PRIOR",
     "next": "VK_NEXT",
+    # The same two keys under the spelling X11 also accepts and docs/input.md
+    # teaches. `Prior`/`Next` alone left `press_key("Page_Up")` working on
+    # X11, uinput and macOS and raising ValueError here, partway through a
+    # script written on one of those.
+    "page_up": "VK_PRIOR",
+    "page_down": "VK_NEXT",
     "left": "VK_LEFT",
     "up": "VK_UP",
     "right": "VK_RIGHT",
@@ -249,6 +271,31 @@ _KEYSYM_VK = {
     "kp_divide": "VK_DIVIDE",
     "kp_decimal": "VK_DECIMAL",
     "kp_separator": "VK_SEPARATOR",
+    # The keypad's second layer, as the keys it stands in for: the physical
+    # keypad key types a digit instead whenever Num Lock is on.
+    "kp_home": "VK_HOME",
+    "kp_left": "VK_LEFT",
+    "kp_up": "VK_UP",
+    "kp_right": "VK_RIGHT",
+    "kp_down": "VK_DOWN",
+    "kp_prior": "VK_PRIOR",
+    "kp_next": "VK_NEXT",
+    "kp_page_up": "VK_PRIOR",
+    "kp_page_down": "VK_NEXT",
+    "kp_end": "VK_END",
+    "kp_insert": "VK_INSERT",
+    "kp_delete": "VK_DELETE",
+    "clear": "VK_CLEAR",
+    "kp_begin": "VK_CLEAR",  # what the keypad's 5 is without Num Lock
+    "iso_left_tab": "VK_TAB",  # what Shift+Tab produces; the key is Tab
+    "hangul": "VK_HANGUL",
+    "hangul_hanja": "VK_HANJA",
+    "henkan": "VK_CONVERT",
+    "henkan_mode": "VK_CONVERT",
+    "muhenkan": "VK_NONCONVERT",
+    "hiragana_katakana": "VK_HANGUL",
+    "kanji": "VK_HANJA",
+    "zenkaku_hankaku": "VK_HANJA",
 }
 """X11 keysym spelling (lower-cased) -> virtual-key name.
 
@@ -273,6 +320,8 @@ evdev names have, and it gets the same answer -- `type_text`'s Unicode route is
 the layout-independent one.
 """
 
+VK.update({name: code for _, _, name, code in MEDIA_KEYS.values()})
+_KEYSYM_VK.update({name.lower(): vk for name, (_, _, vk, _) in MEDIA_KEYS.items()})
 _KEYSYM_VK.update({f"f{n}": f"VK_F{n}" for n in range(1, 25)})
 _KEYSYM_VK.update({f"kp_{n}": f"VK_NUMPAD{n}" for n in range(10)})
 # Function keys are spelled F1..F24 and a keysym is looked up lower-cased;
@@ -293,6 +342,9 @@ _KEYSYM_VK.update(
         "period": "VK_OEM_PERIOD",
         "slash": "VK_OEM_2",
         "grave": "VK_OEM_3",
+        # No virtual key of its own, so the one that types the same character.
+        # After `equal`, which stays the name that key reads back as.
+        "kp_equal": "VK_OEM_PLUS",
     }
 )
 _KEYSYM_VK.update(
@@ -359,6 +411,7 @@ _EXTENDED_VK = frozenset(
         "VK_APPS",
         "VK_LWIN",
         "VK_RWIN",
+        *(name for _, _, name, _ in MEDIA_KEYS.values()),
     }
 )
 """Virtual keys whose scan codes carry the 0xE0 prefix.
@@ -366,7 +419,8 @@ _EXTENDED_VK = frozenset(
 The arrows and the navigation cluster are the duplicates on the numeric
 keypad, so the prefix is what says which of the two physical keys was meant;
 right Ctrl and right Alt are the same story, and the Windows and Menu keys
-have been part of the extended set since they were introduced.
+have been part of the extended set since they were introduced, like the media
+and browser keys.
 
 Enter is absent, and that is the point rather than an omission: the main
 Enter and the keypad's share `VK_RETURN`, and only the scan code tells them
@@ -418,7 +472,7 @@ _CONTROL_VK = {
 }
 """Control characters `type_text` sends as virtual keys, not as Unicode.
 
-The Unicode route synthesises a keystroke from a character, which is the wrong
+The Unicode route synthesizes a keystroke from a character, which is the wrong
 shape for the characters that are *commands*: an application expecting a
 Return key press gets a text character instead, so a dialog's default button
 never fires and a text box never submits. The X11 backend draws the same line
@@ -549,8 +603,8 @@ def _names_by_virtual_key():
     """Virtual-key code -> the key names that press it, in table order.
 
     Built from `_KEYSYM_VK` rather than written out a second time, so the two
-    directions of the translation cannot drift apart. Most codes end up with one
-    name; five end up with two, and `key_names_for_virtual_key`'s own docstring
+    directions of the translation cannot drift apart. Several codes end up
+    with more than one, and `key_names_for_virtual_key`'s own docstring
     is where those are explained.
     """
     found: dict[int, list[str]] = {}
@@ -594,7 +648,7 @@ def virtual_key_code(key):
     """
     if key in _CONTROL_VK:
         return VK[_CONTROL_VK[key]]
-    name = key.lower()
+    name = (media_key(key) or key).lower()
     if name in _KEYSYM_VK:
         return VK[_KEYSYM_VK[name]]
     upper = key.upper()
@@ -616,9 +670,8 @@ def key_names_for_virtual_key(code):
     because the translation is genuinely not one-to-one: Windows gives the main
     Enter and the keypad's the same virtual key, so `VK_RETURN` answers
     `("return", "kp_enter")` and a caller that can see the scan code -- 0x1C
-    against 0xE0 0x1C -- can pick between them. The other four pairs are
-    `("meta_l", "super_l")`, `("meta_r", "super_r")`, `("cancel", "break")`
-    and `("alt_r", "iso_level3_shift")`: one Windows key, two X11 names, each.
+    against 0xE0 0x1C -- can pick between them. Others are one Windows key under
+    several X11 names, such as `("meta_l", "super_l")`.
 
     Empty for a code this package cannot name, which is an ordinary answer
     rather than an error -- there are `VK_*` codes with no keysym counterpart,
@@ -638,7 +691,7 @@ def key_name_for_virtual_key(code):
     whose name a script can say, spelled the way this package writes it
     (`return` rather than `kp_enter`, `meta_l` rather than `super_l`). None where
     that tuple is empty, so a caller can tell "this package has no name for that
-    key" from a name it does not recognise.
+    key" from a name it does not recognize.
     """
     names = key_names_for_virtual_key(code)
     return names[0] if names else None
@@ -994,6 +1047,7 @@ class Win32Backend(GUIBackend):
                 "user32.dll is not available; this backend drives a native "
                 "Windows session"
             )
+        _winapi.set_thread_dpi_awareness()
         return lib
 
     def _set_dpi_awareness(self):
@@ -1013,7 +1067,7 @@ class Win32Backend(GUIBackend):
         -- an X11 window id is a perfectly plausible integer to hand to
         `SetWindowPos` -- so every window-taking method starts here rather than
         discovering it several calls down as a failure about a handle nobody
-        recognises.
+        recognizes.
         """
         if not isinstance(window, Window) or window.backend is not self:
             raise WindowNotFound(
@@ -1247,7 +1301,7 @@ class Win32Backend(GUIBackend):
             "not report why: an integrity-level (UIPI) block looks exactly like "
             "this -- success, and nothing delivered -- and so does input another "
             "thread is holding. Run the test at the same privilege level as the "
-            "application under test, and as the same user",
+            "application under test, and as the same user" + self._off_desktop_note(),
         )
 
     def _mouse_event(self, flags, dx=0, dy=0, data=0):
@@ -1297,7 +1351,7 @@ class Win32Backend(GUIBackend):
         surrogate pair Windows expects -- and both halves go in one call,
         because a surrogate split across two calls is two broken characters.
         The unit rides in `wScan` with `wVk` left at zero, which is the
-        documented shape: the system synthesises the keystroke from the
+        documented shape: the system synthesizes the keystroke from the
         character, so the active layout is never consulted.
         """
         units = text.encode("utf-16-le")
@@ -1383,6 +1437,12 @@ class Win32Backend(GUIBackend):
         try:
             return virtual_key_code(key)
         except ValueError as exc:
+            if isinstance(key, str) and key.lower() in KEYS_NOT_EVERYWHERE:
+                raise CapabilityUnsupported(
+                    Capability.KEY_EVENT,
+                    Win32Backend.name,
+                    f"{key!r} is a key Windows has no virtual key for here",
+                ) from exc
             if not isinstance(key, str) or len(key) != 1 or not key.isascii():
                 raise ValueError(
                     f"unknown key name {key!r} on {self.name}; names are X11 "
@@ -1573,7 +1633,7 @@ class Win32Backend(GUIBackend):
         no round trip to block on and any implementation of this would be a
         sleep wearing the name of a guarantee. The reason is spelled out here
         rather than left to the generic "unsupported" message because it is the
-        one piece of Windows input behaviour a caller may reasonably doubt.
+        one piece of Windows input behavior a caller may reasonably doubt.
         """
         self.require(
             Capability.INPUT_SYNC,
@@ -1686,7 +1746,7 @@ class Win32Backend(GUIBackend):
         """Whether DWM is hiding `hwnd` -- a suspended Store application.
 
         A missing `dwmapi`, or a failing call, reads as "not cloaked": the
-        attribute arrived with the cloaking behaviour itself, so a machine
+        attribute arrived with the cloaking behavior itself, so a machine
         without the library is one where the condition does not exist.
         """
         lib = _winapi.dwmapi()
@@ -1782,7 +1842,7 @@ class Win32Backend(GUIBackend):
         platform moves the rectangle it would *restore* to and leaves the
         visible frame where it is, so a caller who needs a maximized window
         somewhere else restores it first. And a target under the taskbar is
-        honoured by the API and then adjusted by the system, so an assertion
+        honored by the API and then adjusted by the system, so an assertion
         after a move is an assertion about `GetWindowRect` rather than about the
         numbers passed in.
         """
@@ -1909,10 +1969,19 @@ class Win32Backend(GUIBackend):
         answer the question asked. `IsIconic` is asked instead and a mismatch
         raises, for the reason `activate_window` reads its result back: the
         platform quietly declining an operation must not be reported as success.
+
+        Restoring a window that is not minimized does nothing. `SW_RESTORE`
+        is Windows' one verb for undoing a minimize *and* a maximize, so
+        sending it unconditionally un-maximized a maximized window that was
+        never minimized -- measured on a live desktop, and the opposite of
+        every other backend, where un-minimizing leaves the maximized state
+        alone.
         """
         self.require(Capability.WINDOW_MINIMIZE)
         lib = self._lib()
         handle = self._hwnd(window)
+        if not minimized and not lib.IsIconic(handle):
+            return
         lib.ShowWindow(handle, _winapi.SW_MINIMIZE if minimized else _winapi.SW_RESTORE)
         if bool(lib.IsIconic(handle)) != minimized:
             wanted = "minimize" if minimized else "restore"
@@ -1937,16 +2006,58 @@ class Win32Backend(GUIBackend):
         foreground-change restrictions exist to refuse, and another
         application's window is the only kind pyguitest maximizes -- so the
         activation an SDK page promises does not arrive here. Neither
-        direction is worth depending on: the documented behaviour is not
+        direction is worth depending on: the documented behavior is not
         what happens, and what happens is not contractual.
+
+        Un-maximizing sends `SW_RESTORE` only to a window that is maximized
+        and on screen. That verb also un-minimizes, so sent to a minimized
+        window it brought the window back up -- measured on a live desktop
+        -- where every other backend's un-maximize leaves a minimized
+        window minimized. A minimized window keeps its maximized state in
+        its placement instead (`IsZoomed` answers False for as long as it
+        is minimized, also measured), so that is where it is cleared: the
+        window stays minimized and comes back at its normal size.
         """
         self.require(Capability.WINDOW_MAXIMIZE)
         lib = self._lib()
         handle = self._hwnd(window)
+        if not maximized:
+            if lib.IsIconic(handle):
+                self._forget_maximized(lib, handle, window)
+                return
+            if not lib.IsZoomed(handle):
+                return
         lib.ShowWindow(handle, _winapi.SW_MAXIMIZE if maximized else _winapi.SW_RESTORE)
         if bool(lib.IsZoomed(handle)) != maximized:
             wanted = "maximize" if maximized else "restore"
             raise PyGUITestError(f"{window!r} did not {wanted}: IsZoomed disagrees")
+
+    def _placement(self, lib, handle, window):
+        """`window`'s WINDOWPLACEMENT, or WindowNotFound when it has none."""
+        placement = _winapi.WINDOWPLACEMENT()
+        placement.length = ctypes.sizeof(placement)
+        if not lib.GetWindowPlacement(handle, ctypes.byref(placement)):
+            raise WindowNotFound(f"{window!r} has no placement to read; it is gone")
+        return placement
+
+    def _forget_maximized(self, lib, handle, window):
+        """Make a minimized window restore to its normal size, not maximized.
+
+        Read back for the same reason the `ShowWindow` routes are: a
+        placement Windows quietly declined must not be reported as done.
+        """
+        placement = self._placement(lib, handle, window)
+        if not placement.flags & _winapi.WPF_RESTORETOMAXIMIZED:
+            return
+        placement.flags &= ~_winapi.WPF_RESTORETOMAXIMIZED
+        placement.showCmd = _winapi.SW_SHOWMINIMIZED
+        lib.SetWindowPlacement(handle, ctypes.byref(placement))
+        after = self._placement(lib, handle, window)
+        if after.flags & _winapi.WPF_RESTORETOMAXIMIZED:
+            raise PyGUITestError(
+                f"{window!r} did not restore: its placement still says it "
+                "returns to maximized"
+            )
 
     def is_window_maximized(self, window):
         """Whether `window` is maximized, as `IsZoomed` answers it."""
@@ -1959,7 +2070,7 @@ class Win32Backend(GUIBackend):
         Posted rather than sent, and deliberately *not* verified the way
         `minimize_window` reads `IsIconic` back: an application may answer
         WM_CLOSE with a modal "Save changes?" prompt instead of closing --
-        the behaviour this operation exists to allow -- so "the window is
+        the behavior this operation exists to allow -- so "the window is
         still there" is not a failure, and a `SendMessage` would block for
         as long as that prompt stays up. What *is* checked is delivery:
         `PostMessageW` answering zero means the handle no longer names a
@@ -2488,7 +2599,7 @@ class Win32Backend(GUIBackend):
                     "about: Windows shows one cursor for a whole diagonal, so "
                     "this corner and the one opposite it are the same handle "
                     "here and cannot be told apart. Nothing can be passed "
-                    "instead -- test the resize behaviour rather than the "
+                    "instead -- test the resize behavior rather than the "
                     "cursor, or skip this assertion on Windows"
                 )
             raise ValueError(
@@ -2731,12 +2842,8 @@ class Win32Backend(GUIBackend):
             else:
                 x, y, width, height = self._virtual_screen()
             rows = self._blit(x, y, width, height)
-        if path is None:
-            # The same convention the tool-driven capture backends use: a
-            # temporary file whose suffix the encoder's format matches.
-            descriptor, path = tempfile.mkstemp(suffix=".png")
-            os.close(descriptor)
-        return _png.write_rgb(path, width, height, rows)
+        with capture_path(path) as out:
+            return _png.write_rgb(out, width, height, rows)
 
     def _gdi(self):
         """gdi32, or raise.
@@ -2833,6 +2940,24 @@ class Win32Backend(GUIBackend):
         if screen:
             lib.ReleaseDC(None, screen)
 
+    def _blit_refused(self, x, y, width, height):
+        """The error for a screen read Windows would not do.
+
+        Two different failures. Outside an interactive window station no
+        screen read will ever work, and a composite is right to stop asking.
+        On a real desktop it means another desktop has the screen for now --
+        a UAC prompt, the lock screen -- and capture works again once that is
+        gone, so it must not be retired over one prompt.
+        """
+        failed = f"BitBlt failed for {width}x{height} at ({x}, {y})"
+        note = self._off_desktop_note()
+        if note:
+            return PyGUITestError(f"{failed}{note}")
+        return CaptureRegionUnsupported(
+            f"{failed}; a UAC prompt or the lock screen may have the screen, "
+            "and nothing can be read from it until that is dismissed"
+        )
+
     def _blit(self, x, y, width, height):
         """The pixels of one screen rectangle, as top-down RGB rows.
 
@@ -2859,10 +2984,7 @@ class Win32Backend(GUIBackend):
                     y,
                     _winapi.SRCCOPY | _winapi.CAPTUREBLT,
                 ):
-                    raise PyGUITestError(
-                        f"BitBlt failed for {width}x{height} at ({x}, {y})"
-                        f"{self._off_desktop_note()}"
-                    )
+                    raise self._blit_refused(x, y, width, height)
             return self._dib_rows(gdi, memory_dc, bitmap, width, height)
         finally:
             self._release(gdi, lib, memory_dc, bitmap, screen)
@@ -2929,7 +3051,7 @@ class Win32Backend(GUIBackend):
         writes.
 
         32-bit `BI_RGB`, so every pixel is four bytes with blue first and the
-        alpha byte undefined -- three slices pick out the three colours, which
+        alpha byte undefined -- three slices pick out the three colors, which
         is a C-level operation per row rather than a Python loop per pixel. The
         32-bit format is what `GetDIBits` documents as always available, and it
         removes the row padding a 24-bit DIB would need.

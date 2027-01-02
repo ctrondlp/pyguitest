@@ -49,7 +49,7 @@ from ..png import png_size
 from . import _macapi
 from . import crop as _crop
 from . import displayconfig as _displayconfig
-from .base import GUIBackend, check_region, fit_region
+from .base import GUIBackend, capture_path, check_region, fit_region
 
 __all__ = ["ToolCaptureBackend"]
 
@@ -149,7 +149,7 @@ def capture_window_id(window_id, path=None):
     already been measured to mean nothing here (see `_check_written`).
 
     What `-l` does with a window that has closed since its id was read is
-    neither asserted nor detectable, and the live run measured why. The tool
+    not detectable from here, and the live run measured why. The tool
     exits **0** and writes a *black* image of the shadow-padded size -- 2976
     bytes of it on the run that closed the window under its own id -- so
     `_check_written`'s non-empty test passes and the caller gets a picture of
@@ -157,16 +157,15 @@ def capture_window_id(window_id, path=None):
     `could not create image from window`, no file at all, which `_run_tool`
     raises on. The two cannot be told apart from the file, and a stale id
     cannot be told from a window that is genuinely black, so this is written
-    down rather than checked for. Read the window's geometry again before
-    capturing if a window may have closed.
+    down rather than checked for. The caller has to ask the window server
+    whether the window is still listed, which `MacosBackend.capture` does
+    before this runs and again after it.
     """
     require_screen_recording()
-    if path is None:
-        descriptor, path = tempfile.mkstemp(suffix=".png")
-        os.close(descriptor)
-    _run_tool(screencapture_argv(path, window_id=window_id))
-    _check_written(path, "screencapture")
-    return path
+    with capture_path(path) as target:
+        _run_tool(screencapture_argv(target, window_id=window_id))
+        _check_written(target, "screencapture")
+    return target
 
 
 def require_screen_recording() -> None:
@@ -223,6 +222,9 @@ def _run_tool(argv):
             encoding="utf-8",
             timeout=_SUBPROCESS_TIMEOUT,
         )
+    except OSError as exc:
+        # Uninstalled since the session was composed, or not executable.
+        raise PyGUITestError(f"{argv[0]} could not be run: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
         # Deliberately short, and deliberately free of advice about
         # what to try instead. This message gets embedded in a
@@ -346,7 +348,7 @@ def logical_envelope():
     not there on KDE, wlroots, X11-without-GNOME or a machine without
     PyGObject. `displayconfig.layout_size` already collapses every way of
     not knowing into None, so there is nothing to catch around it; Mutter
-    normalises its layout to (0, 0), so its size is the whole rectangle.
+    normalizes its layout to (0, 0), so its size is the whole rectangle.
 
     Asked per region capture rather than cached, for the reason a monitor
     can be plugged in halfway through a run: the answer is a fact about
@@ -683,14 +685,12 @@ class ToolCaptureBackend(GUIBackend):
                 "with a backend that provides one",
             )
         region = check_region(region, window)
-        if path is None:
-            descriptor, path = tempfile.mkstemp(suffix=".png")
-            os.close(descriptor)
-        if region is not None and self.crops_regions:
-            return self._capture_then_crop(path, region)
-        self._runner(self._build(path, region))
-        _check_written(path, self.tool.name)
-        return path
+        with capture_path(path) as target:
+            if region is not None and self.crops_regions:
+                return self._capture_then_crop(target, region)
+            self._runner(self._build(target, region))
+            _check_written(target, self.tool.name)
+        return target
 
     def _capture_then_crop(self, path, region):
         """Whole-screen capture into a temporary file, cropped onto `path`.

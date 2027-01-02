@@ -5,6 +5,7 @@ adapter's own logic: capability gating, the Wayland coordinate refusal, and
 frame filtering.
 """
 
+import dataclasses
 import os
 import re
 import shutil
@@ -19,6 +20,7 @@ import unittest
 from unittest import mock
 
 import pyguitest
+from pyguitest import Window
 from pyguitest.capabilities import Capability
 from pyguitest.errors import (
     BackendCallTimeout,
@@ -28,6 +30,7 @@ from pyguitest.errors import (
     ElementNotActionable,
     ElementNotFound,
     PyGUITestError,
+    WindowNotFound,
 )
 from pyguitest.roles import Role, spellings
 from pyguitest.session import SessionType, detect
@@ -490,7 +493,6 @@ class AtspiTestCase(unittest.TestCase):
 
     def backend(self, session_type=SessionType.X11, **kwargs):
         env = detect({"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"})
-        import dataclasses
 
         return self.atspi.AtspiBackend(
             dataclasses.replace(env, session_type=session_type), **kwargs
@@ -1583,6 +1585,16 @@ class TestWindows(AtspiTestCase):
         self.frame.showing = False
         self.assertFalse(gui.is_window_viewable(window))
 
+    def test_a_window_that_has_closed_is_window_not_found(self):
+        gui = self.backend()
+        window = gui.windows()[0]
+        closed = types.SimpleNamespace()  # answers nothing, as a dead node does
+        window = Window(handle=closed, backend=gui, title="Gone")
+        with self.assertRaises(WindowNotFound):
+            gui.is_window_viewable(window)
+        with self.assertRaises(WindowNotFound):
+            gui.activate_window(window)
+
     def test_an_application_that_exited_is_skipped_not_fatal(self):
         # Mirrors element_at's own _DeadApplication test: an app closing
         # between the application list and reading its children is
@@ -1862,6 +1874,14 @@ class TestActiveWindow(AtspiTestCase):
         with mock.patch.dict(sys.modules, {"pyatspi": None}):
             gui = self.backend()
             self.frame.state_set = ["ACTIVE"]
+            self.assertEqual(gui.active_window().title, "Document - Editor")
+
+    def test_a_window_closing_while_it_is_read_is_passed_over(self):
+        gui = self.backend()
+        self.frame.state_set = ["ACTIVE"]
+        real = gui.windows()
+        gone = Window(handle=types.SimpleNamespace(), backend=gui, title="Gone")
+        with mock.patch.object(gui, "windows", return_value=[*real, gone]):
             self.assertEqual(gui.active_window().title, "Document - Editor")
 
     def test_returns_none_when_no_frame_is_active(self):
@@ -3126,6 +3146,17 @@ class TestWaylandElementGeometry(AtspiTestCase):
         # test for the state it now requires.
         entry = FakeNode(role="text", state_set=("EDITABLE",))
         combo = FakeNode(role="combo box", children=[FakeNode(role="list"), entry])
+        self.atspi.Element(combo).choose("Sweden")
+        self.assertEqual(entry.text, "Sweden")
+
+    def test_choose_refuses_an_option_an_editable_box_does_not_have(self):
+        # Written into the entry, it read as chosen on Linux alone.
+        entry = FakeNode(role="text", state_set=("EDITABLE",))
+        items = [FakeNode(role="list item", name=n) for n in ("Norway", "Sweden")]
+        combo = FakeNode(role="combo box", children=[*items, entry])
+        with self.assertRaisesRegex(ElementNotFound, "'Norway', 'Sweden'"):
+            self.atspi.Element(combo).choose("Swedn")
+        self.assertIsNone(entry.text)
         self.atspi.Element(combo).choose("Sweden")
         self.assertEqual(entry.text, "Sweden")
 
@@ -5012,7 +5043,6 @@ class TestElementDoubleClick(AtspiTestCase):
     """
 
     def session(self, session_type=SessionType.X11):
-        import dataclasses
 
         env = detect({"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"})
         env = dataclasses.replace(env, session_type=session_type)
@@ -6555,6 +6585,14 @@ class TestAWriteVerbThatWasRefused(AtspiTestCase):
         with self.assertRaises(CapabilityUnsupported) as caught:
             self._node(text=False).set_text("Ada Lovelace")
         self.assertIn("would not take text", str(caught.exception))
+
+    def test_set_text_leaves_the_caret_after_the_text(self):
+        element = self._node(text=True)
+        placed = []
+        element.node.get_character_count = lambda: 5
+        element.node.set_caret_offset = placed.append
+        element.set_text("hello")
+        self.assertEqual(placed, [5])
 
     def test_a_refused_select_raises_rather_than_returning(self):
         with self.assertRaises(CapabilityUnsupported) as caught:

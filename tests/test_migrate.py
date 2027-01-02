@@ -252,6 +252,21 @@ class TestScanInputs(unittest.TestCase):
         # have failed the scan, is not counted.
         self.assertNotIn("notes.txt", output)
 
+    def test_finding_no_perl_source_fails_and_says_so(self):
+        for flags in ([], ["--json"]):
+            with (
+                self.subTest(flags=flags),
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                (Path(tmp) / "notes.txt").write_text("GetMousePos();\n")
+                self.assertEqual(self._run([*flags, tmp]), 1)
+                self.assertIn("nothing was scanned", errors.getvalue())
+                if flags:
+                    self.assertEqual(json.loads(self.output.getvalue())["files"], {})
+                else:
+                    self.assertEqual(self.output.getvalue(), "")
+
     def test_a_named_file_is_read_whatever_it_is_called(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "legacy-driver"

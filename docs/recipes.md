@@ -109,7 +109,9 @@ gui.button("Submit").click()
 no keystrokes, no focus juggling, and nothing to get wrong under a keyboard
 layout that is not yours. Use `type_text()` only when you specifically want
 the application to see individual key events (an autocomplete that reacts per
-keystroke, for instance).
+keystroke, for instance). The caret is left after the new text, so typing that
+follows adds to it. GTK 3 and macOS select the whole value when a field is
+focused, so there, focus first and set the text second.
 
 ## Choosing between several similar controls
 
@@ -127,7 +129,8 @@ gui.element(predicate=lambda e: e.checkable and not e.checked)
 ```
 
 `within=` scopes a search to one subtree, and `gui.window_element(title)` is
-how you get that subtree for a whole window. `predicate=` takes any
+how you get that subtree for a whole window; give it a `timeout` if the window
+may still be opening. `predicate=` takes any
 `Element -> bool` and is the escape hatch for everything else — an ancestry
 check, a value threshold, a combination no keyword expresses.
 
@@ -406,7 +409,8 @@ call built at run time is one it cannot see: read a clean report as "nothing
 found here", not as proof that a file is free of them. It exits non-zero on the two kinds of call
 a human has to decide about: the ones Wayland refuses, and the one with no
 replacement anywhere (`GetScreenDepth` — `GetWindowsFromPid` now maps to
-`find_windows(pid=...)`). The full
+`find_windows(pid=...)`). It also does so for a file it could not read, and
+where it found no Perl source at all. The full
 50-export table lives in `pyguitest.compat`, alongside the `:CONST` integers
 in `compat.CONSTANTS`, and is explained in
 [developers/wayland-audit.md](developers/wayland-audit.md).
@@ -424,7 +428,7 @@ note for each — they are collected under the table.
 | `PressKey` / `ReleaseKey` / `PressReleaseKey` | `press_key` / `release_key` / `tap_key` | |
 | `MoveMouseAbs` | `move_mouse` | |
 | `ClickMouseButton` | `click` | Buttons 4/5 are now `scroll()` |
-| `SetEventSendDelay` / `SetKeySendDelay` | `Session(event_delay=, key_delay=)` | **Seconds, not milliseconds** |
+| `SetEventSendDelay` / `SetKeySendDelay` | `connect(event_delay=, key_delay=)` | **Seconds, not milliseconds** |
 | `FindWindowLike` | `find_windows` | Toplevels only, no recursive descent. A string is a case-sensitive literal substring; the original was a case-insensitive regex, so use `re.compile(..., re.I)` — and translate the pattern to *Python* regex syntax first: `re.compile` is not a Perl parser, and the two differ on named groups, `\z`, and inline modifiers |
 | `WaitWindowLike` / `WaitWindowClose` | `wait_for_window` / `wait_window_close` | Event-driven where the compositor allows. `timeout=None` waits forever; the originals gave up after 10 s |
 | `WaitWindowViewable` | `wait_for_window`, then `is_window_viewable` | The original waited; `is_window_viewable` reads once |
@@ -449,7 +453,7 @@ None of these raise. Each runs and does something slightly different.
 
 - **Delays are seconds.** `SetEventSendDelay(10)` and `SetKeySendDelay(50)`
   took milliseconds, returned the value they replaced, and started at 10 and
-  0. `Session(event_delay=0.01, key_delay=0.05)` is the same thing, with both
+  0. `connect(event_delay=0.01, key_delay=0.05)` is the same thing, with both
   starting at `0.0`; leaving the numbers as they were makes every event
   wait ten *seconds* and every key fifty.
 - **Window titles are not regexes.** `FindWindowLike('gedit')` matched the

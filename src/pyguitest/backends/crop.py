@@ -16,7 +16,7 @@ crop costs nothing that was not already assumed present.
 import shutil
 import subprocess
 
-from ..errors import PyGUITestError
+from ..errors import CaptureRegionUnsupported, PyGUITestError
 
 __all__ = ["available", "crop_command", "crop"]
 
@@ -62,9 +62,25 @@ def argv(source, region, destination):
 
 
 def crop(source, region, destination, runner=None):
-    """Write `region` of `source` to `destination`, and return that path."""
+    """Write `region` of `source` to `destination`, and return that path.
+
+    A crop that cannot be done raises `CaptureRegionUnsupported`, not a plain
+    `PyGUITestError`. The screenshot it was given did succeed, so a capture
+    backend without ImageMagick still serves every whole-screen capture, and
+    a composite must not drop it for the session over one rectangle. A crop
+    that *hangs* keeps its `PyGUITestError`: that is worth remembering, or
+    every later region pays the same timeout.
+    """
     command = argv(source, region, destination)
-    (runner or _run)(command)
+    try:
+        (runner or _run)(command)
+    except PyGUITestError as exc:
+        if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            raise
+        raise CaptureRegionUnsupported(
+            "a capture region needs ImageMagick to cut the rectangle out of "
+            f"the screenshot, and that failed: {exc}"
+        ) from exc
     return destination
 
 
@@ -79,10 +95,9 @@ def _run(command):
             timeout=_SUBPROCESS_TIMEOUT,
         )
     except FileNotFoundError as exc:
-        raise PyGUITestError(
-            f"{command[0]} is not installed; a capture region needs "
-            "ImageMagick to crop the rectangle out"
-        ) from exc
+        raise PyGUITestError(f"{command[0]} is not installed") from exc
+    except OSError as exc:
+        raise PyGUITestError(f"{command[0]} could not be run: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
         raise PyGUITestError(f"{' '.join(command)} timed out") from exc
     if result.returncode != 0:

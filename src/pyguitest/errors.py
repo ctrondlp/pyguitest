@@ -17,9 +17,36 @@ if TYPE_CHECKING:
 class PyGUITestError(Exception):
     """Base for every error raised by this package."""
 
+    restore_token: str | None = None
+    """A token the portal issued before the failure, or None.
+
+    Set where the user had already approved input and `connect()` failed after
+    that. Save it as you would the backend's own `restore_token`: a portal may
+    accept a token only once, so the one passed in may no longer work.
+    """
+
 
 class BackendUnavailable(PyGUITestError):
     """No backend could drive the current session."""
+
+
+def _rebuild(error, *arguments):
+    """The `__reduce__` answer for an exception whose constructor takes arguments.
+
+    `BaseException` pickles as `type(self)(*self.args)`, and `args` is what
+    reached `BaseException.__init__` -- here the one formatted sentence, not
+    the arguments the subclass was built from. So unpickling called, say,
+    `CapabilityUnsupported("POINTER_MOVE is unsupported...")` and died on
+    `'str' object has no attribute 'name'`; the two-argument ones raised
+    TypeError for the missing argument. Every one of the five failed, which
+    is what a test run under pytest-xdist, or anything else that carries a
+    failure between processes, turned into an opaque worker crash in place
+    of the message.
+
+    The instance dictionary rides along as state, so anything attached to
+    the exception afterwards arrives too.
+    """
+    return (type(error), arguments, dict(vars(error)))
 
 
 class VersionTooOld(PyGUITestError):
@@ -40,6 +67,10 @@ class VersionTooOld(PyGUITestError):
             f"this script requires pyguitest >= {minimum}, but {installed} is "
             f"installed -- upgrade with `pip install 'pyguitest>={minimum}'`"
         )
+
+    def __reduce__(self):
+        """Rebuild from the two versions; see `_rebuild`."""
+        return _rebuild(self, self.minimum, self.installed)
 
 
 # What every CapabilityUnsupported message ends with. It lives in the
@@ -90,6 +121,14 @@ class CapabilityUnsupported(PyGUITestError):
         why = f": {reason}" if reason else ""
         super().__init__(f"{capability.name} is unsupported{where}{why}{self.hint}")
 
+    def __reduce__(self):
+        """Rebuild from the four arguments; see `_rebuild`.
+
+        Inherited by `PermissionRequired`, whose constructor takes the same
+        four: the hint recorded here is the one it chose, so it survives.
+        """
+        return _rebuild(self, self.capability, self.backend, self.reason, self.hint)
+
 
 class PermissionRequired(CapabilityUnsupported):
     """The operation exists but was not granted.
@@ -130,6 +169,10 @@ class CaptureRegionUnsupported(PyGUITestError):
     member *without* caching this one: the failure is the region's shape
     against this mechanism, not the mechanism being broken, so the backend
     stays available for every region it can serve.
+
+    A capture that failed for a reason belonging to the moment raises it too:
+    a window or output that went away meanwhile, or a Windows secure desktop
+    covering the screen. The next capture may well work.
     """
 
 
@@ -151,6 +194,10 @@ class PortalTimeout(PyGUITestError):
             f"the portal did not answer {method} within {timeout:g}s "
             "(an unanswered consent dialog, or a portal that stopped responding)"
         )
+
+    def __reduce__(self):
+        """Rebuild from the method and the budget; see `_rebuild`."""
+        return _rebuild(self, self.method, self.timeout)
 
 
 class BackendCallTimeout(PyGUITestError):
@@ -187,6 +234,10 @@ class BackendCallTimeout(PyGUITestError):
             "(the call itself hung, not merely ran slowly -- see "
             "BackendCallTimeout's own docstring)"
         )
+
+    def __reduce__(self):
+        """Rebuild from the call and the budget; see `_rebuild`."""
+        return _rebuild(self, self.what, self.timeout)
 
 
 class ElementNotFound(PyGUITestError):
@@ -233,7 +284,7 @@ class AccessibilityViolation(PyGUITestError):
 
     Raised by assert_accessible and friends. Unlike ElementNotFound the
     elements are all present -- the complaint is about how they are
-    labelled, which is what a screen reader reads out and what this
+    labeled, which is what a screen reader reads out and what this
     package's own locators match on.
     """
 
@@ -274,6 +325,9 @@ class ElementNotActionable(PyGUITestError):
     raises it too (macOS reports a text area's whole document -- see
     Session.click_element); the message says which it was.
 
+    `Element.expand()` and `collapse()` raise it for an element with nothing
+    to open or close.
+
     A *disabled* control is not this: it has an action and refuses it, which
     is `CapabilityUnsupported` for `Capability.ELEMENT_ACTION` on every
     platform.
@@ -296,3 +350,7 @@ class ElementNotActionable(PyGUITestError):
                 "gui.extents(element) then gui.click()"
             )
         super().__init__(reason)
+
+    def __reduce__(self):
+        """Rebuild from the element and the sentence already chosen; see `_rebuild`."""
+        return _rebuild(self, self.role, self.name, self.args[0])

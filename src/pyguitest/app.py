@@ -29,6 +29,7 @@ working unchanged.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import subprocess
 from collections.abc import Callable, Sequence
@@ -130,11 +131,15 @@ class Application:
         process = self.process
         if process.poll() is not None:
             return process.returncode
-        process.terminate()
+        # An EPERM from either signal is the refusal described above: what is
+        # left to report is whether the program went anyway.
+        with contextlib.suppress(OSError):
+            process.terminate()
         try:
             return process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            process.kill()
+            with contextlib.suppress(OSError):
+                process.kill()
             try:
                 return process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:

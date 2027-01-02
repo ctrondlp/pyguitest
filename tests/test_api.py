@@ -1,5 +1,6 @@
 """The user-facing convenience layer on Session."""
 
+import ast
 import ctypes
 import json
 import math
@@ -37,6 +38,25 @@ from pyguitest import (
 from pyguitest import png as _png
 from pyguitest.backends.base import GUIBackend, Window
 from pyguitest.capabilities import CapabilitySet
+from pyguitest.session import Compositor, Environment, SessionType
+
+
+class TestAClosedWindowIsNotShowing(unittest.TestCase):
+    """`is_window_viewable` answers the same on every backend."""
+
+    def test_false_where_the_backend_raises(self):
+        class Bare(GUIBackend):
+            name = "bare"
+            capabilities = CapabilitySet()
+
+        backend = Bare()
+        gui = pyguitest.Session(backend, mock.Mock())
+        with mock.patch.object(
+            backend, "is_window_viewable", side_effect=pyguitest.WindowNotFound("gone")
+        ):
+            self.assertIs(gui.is_window_viewable(Window(1, backend)), False)
+            with self.assertRaises(pyguitest.WindowNotFound):
+                gui.is_window_viewable(Window(1, Bare()))
 
 
 class FakeElement:
@@ -1781,7 +1801,64 @@ which is exactly the sort of over-broad guard this exists to stop.
 """
 
 
+class TestElementWaitsTakeElementsFilters(unittest.TestCase):
+    """What elements() can be asked, its waiting forms can too."""
+
+    def test_each_filter_reaches_the_search(self):
+        filters = {
+            "enabled": True,
+            "description": "the one",
+            "predicate": lambda e: True,
+        }
+        gui = session()
+        for name in ("wait_for_element", "expect_element", "wait_until_gone"):
+            given = dict(filters)
+            if name != "wait_until_gone":
+                given["visible"] = True
+            found = [] if name == "wait_until_gone" else [mock.sentinel.element]
+            with (
+                self.subTest(call=name),
+                mock.patch.object(gui, "elements", return_value=found) as elements,
+            ):
+                getattr(gui, name)(role="push button", timeout=0, **given)
+                asked = elements.call_args.kwargs
+                self.assertEqual({key: asked[key] for key in given}, given)
+
+    def test_expect_window_takes_an_interval(self):
+        gui = session()
+        with mock.patch.object(gui, "wait_for_window") as wait:
+            gui.expect_window("Editor", timeout=1, interval=0.05)
+        self.assertEqual(wait.call_args.kwargs["interval"], 0.05)
+
+
 class TestWaitForProcess(unittest.TestCase):
+    def test_this_process_and_its_ancestors_never_match(self):
+        # `python test_editor.py` has "editor" in its own command line, and
+        # answered with its own pid before the editor had started.
+        gui = session()
+        with mock.patch(
+            "pyguitest._process_table",
+            return_value={
+                os.getpid(): "python test_zzeditor.py",
+                os.getppid(): "sh -c run zzeditor",
+                99999999: "/usr/bin/zzeditor",
+            },
+        ):
+            self.assertEqual(gui.wait_for_process("zzeditor", timeout=0), 99999999)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows keeps only the parent's pid")
+    def test_the_lineage_reaches_past_the_parent(self):
+        script = "import pyguitest as p; print(sorted(p._own_lineage()))"
+        # Quoted so that the shell stays: `exit` keeps it from exec-ing python.
+        found = subprocess.run(
+            ["sh", "-c", f'"{sys.executable}" -c "{script}"; exit 0'],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        ).stdout
+        self.assertIn(os.getpid(), ast.literal_eval(found))
+
     @unittest.skipIf(
         sys.platform == "win32",
         "matches against a token in the command line, which Windows does not "
@@ -2906,6 +2983,20 @@ class TestMoveMouseNaturally(unittest.TestCase):
         self.assertGreater(max(x for x, _ in backend.path), 400)
         self.assertEqual(backend.path[-1], (400, 0))
 
+    def test_an_overshoot_stays_on_the_desktop(self):
+        gui, backend = self.gui()
+        for region, far in (((0, 0, 401, 300), 400), ((-10, 0, 400, 300), 480)):
+            with self.subTest(region=region):
+                backend.path.clear()
+                with mock.patch.object(gui, "_desktop_region", return_value=region):
+                    gui.move_mouse_naturally(
+                        400, 0, start=(0, 0), overshoot=0.2, arc=0.0, wobble=0.0
+                    )
+                # The second region does not hold the target, so it bounds
+                # something else and is not applied.
+                self.assertEqual(max(x for x, _ in backend.path), far)
+                self.assertEqual(backend.path[-1], (400, 0))
+
     def test_overshoot_zero_stops_on_the_target(self):
         gui, backend = self.gui()
         gui.move_mouse_naturally(400, 0, start=(0, 0), overshoot=0.0)
@@ -3325,7 +3416,7 @@ class TestTypingTypos(unittest.TestCase):
         backend = _Typist(caps)
         return pyguitest.Session(backend, pyguitest.detect(), **kwargs), backend
 
-    def test_a_slip_is_a_neighbouring_key_undone_by_a_backspace(self):
+    def test_a_slip_is_a_neighboring_key_undone_by_a_backspace(self):
         gui, backend = self.gui()
         gui.type_text_naturally("hello", duration=0.0, typos=1.0)
         # Every character slips at typos=1.0, so the shape is exact: a wrong
@@ -3334,7 +3425,7 @@ class TestTypingTypos(unittest.TestCase):
         self.assertEqual(backend.keys, ["BackSpace"] * len("hello"))
         for index, char in enumerate("hello"):
             wrong, undo, right = backend.typed[index * 3 : index * 3 + 3]
-            self.assertIn(wrong, pyguitest._NEIGHBOURS[char])
+            self.assertIn(wrong, pyguitest._NEIGHBORS[char])
             self.assertEqual(undo, "<BackSpace>")
             self.assertEqual(right, char)
 
@@ -3352,7 +3443,7 @@ class TestTypingTypos(unittest.TestCase):
         ]
         self.assertEqual("".join(kept), PANGRAM)
 
-    def test_a_character_with_no_modelled_neighbour_is_never_mistyped(self):
+    def test_a_character_with_no_modelled_neighbor_is_never_mistyped(self):
         # A newline has no key next to it on the rows this models, and
         # substituting something arbitrary for it would be a worse lie than
         # typing it correctly.
@@ -3618,18 +3709,18 @@ class TestTypingKeyboardModel(unittest.TestCase):
         self.assertGreater(weight("a", "P"), weight("a", "p"))
         self.assertGreater(weight("a", "$"), weight("a", "4"))
 
-    def test_a_neighbour_is_a_key_next_door_on_the_same_row(self):
-        self.assertEqual(pyguitest._NEIGHBOURS["s"], "ad")
-        self.assertEqual(pyguitest._NEIGHBOURS["S"], "AD")
-        self.assertEqual(pyguitest._NEIGHBOURS["q"], "w")
-        self.assertNotIn("\n", pyguitest._NEIGHBOURS)
+    def test_a_neighbor_is_a_key_next_door_on_the_same_row(self):
+        self.assertEqual(pyguitest._NEIGHBORS["s"], "ad")
+        self.assertEqual(pyguitest._NEIGHBORS["S"], "AD")
+        self.assertEqual(pyguitest._NEIGHBORS["q"], "w")
+        self.assertNotIn("\n", pyguitest._NEIGHBORS)
 
-    def test_a_slip_is_drawn_from_the_neighbours_and_keeps_its_case(self):
+    def test_a_slip_is_drawn_from_the_neighbors_and_keeps_its_case(self):
         rng = random.Random(0)
         for char in "qwertyuiopasdfghjklzxcvbnmQWERTY":
             with self.subTest(char=char):
                 slip = pyguitest._slip(char, rng)
-                self.assertIn(slip, pyguitest._NEIGHBOURS[char])
+                self.assertIn(slip, pyguitest._NEIGHBORS[char])
                 self.assertEqual(slip.isupper(), char.isupper())
 
     def test_the_jitter_draw_stays_inside_its_clip(self):
@@ -4433,9 +4524,91 @@ class TestFocused(unittest.TestCase):
 
         self.gui.backend.elements[2].focused = True  # "Name"
         self.gui.supports = lambda *capabilities: True
-        self.gui.active_window = lambda: _Window()
+        window = _Window()
+        self.gui.active_window = lambda: window
+        self.gui.windows = lambda: [window]
         self.gui.root_element = lambda: _Root()
         self.assertEqual(self.gui.focused().name, "Name")
+
+    def _active_application(self, application, answers=None):
+        """Make `application` the active window's, on a root that may be asked."""
+
+        class _Window:
+            pid = 4321
+
+        class _Backend:
+            application_answers = staticmethod(answers) if answers else None
+
+        class _Root:
+            children = [application] if application is not None else []
+            _backend = _Backend()
+
+        self.gui.supports = lambda *capabilities: True
+        window = _Window()
+        self.gui.active_window = lambda: window
+        self.gui.windows = lambda: [window]
+        self.gui.root_element = lambda: _Root()
+
+    def test_an_application_that_exits_during_the_read_is_refused(self):
+        """Its window goes with it, and focus is then in something else.
+
+        Measured on Windows, where the read waits on a hung application: once
+        it was ended the answer was a text area in another window.
+        """
+        self.gui.backend.elements[2].focused = True  # "Name", elsewhere
+        self._active_application(None)
+        self.assertEqual(self.gui.focused().name, "Name")  # not on the tree
+        self.gui.windows = lambda: []
+        with self.assertRaisesRegex(PyGUITestError, "just exited"):
+            self.gui.focused()
+
+    def test_a_hung_active_application_is_refused_not_looked_past(self):
+        """The walk finds nothing in an application that does not answer.
+
+        Measured with the active application stopped: the search went on to
+        the whole desktop and answered with a file manager's icon view, which
+        had been left claiming the state.
+        """
+        everything = self.gui.elements
+        for alive in (False, True):
+            with self.subTest(alive=alive):
+
+                class _Application:
+                    pid = 4321
+
+                _Application.alive = alive
+                self._active_application(_Application())
+                self.gui.elements = lambda within=None, **kw: (
+                    [] if within is not None else everything(**kw)
+                )
+                self.gui.backend.elements[2].focused = True  # "Name", elsewhere
+                if alive:
+                    # It answered: nothing in it has focus, so look further.
+                    self.assertEqual(self.gui.focused().name, "Name")
+                else:
+                    with self.assertRaisesRegex(PyGUITestError, "did not answer"):
+                        self.gui.focused()
+
+    def test_an_unlisted_application_is_asked_about_where_it_can_be(self):
+        # macOS lists only the applications that answered, so a hung one is
+        # missing from the tree rather than empty in it.
+        self.gui.backend.elements[2].focused = True  # "Name", elsewhere
+        asked = []
+        self._active_application(None, answers=lambda pid: asked.append(pid))
+        with self.assertRaisesRegex(PyGUITestError, "did not answer"):
+            self.gui.focused()
+        self.assertEqual(asked, [4321])
+        for answers in (None, lambda pid: True):
+            self._active_application(None, answers=answers)
+            self.assertEqual(self.gui.focused().name, "Name")
+
+    def test_a_focus_mismatch_survives_an_unreadable_focus(self):
+        def refused():
+            raise PyGUITestError("the application did not answer")
+
+        self.gui.focused = refused
+        with self.assertRaisesRegex(pyguitest.FocusMismatch, "unreadable"):
+            self.gui.assert_focused(name="Name")
 
     def test_a_raw_backend_error_while_scoping_falls_back_rather_than_escaping(self):
         """Scoping reads straight through to AT-SPI, which raises its own errors.
@@ -4603,7 +4776,7 @@ class TestExpectFocused(unittest.TestCase):
         # The whole point of the polling twin: a click's focus change is not
         # synchronous with the click on an asynchronous desktop.
         calls = []
-        real = self.gui.assert_focused
+        real = self.gui.elements
 
         def arrive_on_the_third_look(**kwargs):
             calls.append(1)
@@ -4612,11 +4785,20 @@ class TestExpectFocused(unittest.TestCase):
             return real(**kwargs)
 
         with mock.patch.object(
-            self.gui, "assert_focused", side_effect=arrive_on_the_third_look
+            self.gui, "elements", side_effect=arrive_on_the_third_look
         ):
             found = self.gui.expect_focused(name="Name", timeout=2.0, interval=0.01)
         self.assertEqual(found.name, "Name")
-        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(len(calls), 3)
+
+    def test_what_holds_focus_instead_is_looked_up_once(self):
+        # Only the failure's message needs it, and it searches the window.
+        with mock.patch.object(
+            self.gui, "focused", side_effect=self.gui.focused
+        ) as focused:
+            with self.assertRaises(FocusMismatch):
+                self.gui.expect_focused(name="Name", timeout=0.1, interval=0.01)
+        self.assertEqual(focused.call_count, 1)
 
     def test_the_filters_are_applied_before_the_focus_state_is_read(self):
         # Why this exists at all rather than comparing focused()'s answer by
@@ -4724,6 +4906,30 @@ class TestAssertTabOrder(unittest.TestCase):
         with mock.patch.object(self.gui, "press_tab"):
             with self.assertRaises(FocusMismatch):
                 self.gui.assert_tab_order(["OK", "Name"], timeout=0.1, interval=0.01)
+
+    def test_stale_focus_elsewhere_does_not_cost_each_step_its_timeout(self):
+        # What a Qt session was measured leaving behind: other nodes still
+        # claiming the focused state. `focused()` answers one of those, so
+        # comparing it by name was False for a control that had focus, and
+        # every step waited out the whole timeout before passing. A timeout
+        # no run could sit through is what makes that visible here.
+        import time
+
+        order = ["OK", "Name", "Country"]
+        stale = mock.Mock(name="stale")
+        stale.name = "Norway"
+        with (
+            self._advance_focus_along(order),
+            mock.patch.object(self.gui, "focused", return_value=stale),
+        ):
+            started = time.monotonic()
+            self.gui.assert_tab_order(order, timeout=30, interval=0.01)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_no_deadline_still_returns_once_focus_lands(self):
+        order = ["OK", "Name"]
+        with self._advance_focus_along(order):
+            self.gui.assert_tab_order(order, timeout=None, interval=0.01)
 
 
 class TestRoleVocabulary(unittest.TestCase):
@@ -4976,6 +5182,15 @@ class TestCaptureOnFailure(unittest.TestCase):
             pass
         self.assertEqual(self.backend.capture_calls, [])
         self.assertEqual(os.listdir(self.directory), [])
+
+    def test_a_skip_or_an_interrupt_is_not_a_failure(self):
+        for error in (unittest.SkipTest("not here"), KeyboardInterrupt()):
+            with self.subTest(error=error):
+                with self.assertRaises(type(error)):
+                    with self.gui.capture_on_failure(self.directory):
+                        raise error
+                self.assertEqual(self.backend.capture_calls, [])
+                self.assertEqual(os.listdir(self.directory), [])
 
     def test_a_failure_captures_and_re_raises_the_original(self):
         with self.assertRaises(ValueError) as caught:
@@ -5358,6 +5573,157 @@ class TestAFailedLookupNamesEveryFilter(unittest.TestCase):
         self.assertEqual(
             self.text(name="Save", within=within), "name='Save', within=<element>"
         )
+
+
+class TestConnectReleasesWhatItBuilt(unittest.TestCase):
+    def test_a_misspelled_session_keyword_closes_the_backend(self):
+        built = mock.Mock()
+        with mock.patch.object(pyguitest.backends, "select", return_value=built):
+            with self.assertRaises(TypeError):
+                pyguitest.connect(event_dealy=0.1)
+        built.close.assert_called_once_with()
+
+
+class TestTypedTextPaysTheEventDelay(unittest.TestCase):
+    """As every other input call does, and once, however long the text is."""
+
+    def test_the_delay_follows_the_text(self):
+        backend = mock.Mock(spec=GUIBackend)
+        sent = []
+        backend.type_text.side_effect = lambda text, delay: sent.append(text)
+        gui = pyguitest.Session(backend, pyguitest.detect(), event_delay=0.15)
+        with mock.patch.object(pyguitest.time, "sleep", sent.append):
+            gui.type_text("hello")
+        self.assertEqual(sent, ["hello", 0.15])
+
+
+class TestWindowElementCanWait(unittest.TestCase):
+    def _gui(self, *answers):
+        gui = pyguitest.Session(FakeBackend(), pyguitest.detect())
+        looks = iter(answers)
+
+        def look(title):
+            answer = next(looks)
+            if answer is None:
+                raise WindowNotFound(f"no window with a title matching {title!r}")
+            return answer
+
+        gui._window_element = look
+        return gui
+
+    def test_it_looks_once_unless_told_to_wait(self):
+        with self.assertRaises(WindowNotFound):
+            self._gui(None, "late").window_element("Report")
+
+    def test_a_title_that_arrives_in_time_is_found(self):
+        gui = self._gui(None, None, "late")
+        found = gui.window_element("Report", timeout=5, interval=0.001)
+        self.assertEqual(found, "late")
+
+    def test_one_that_does_not_says_how_long_it_waited(self):
+        gui = self._gui(*[None] * 1000)
+        with self.assertRaises(WindowNotFound) as caught:
+            gui.window_element("Report", timeout=0.05, interval=0.01)
+        self.assertIn("within 0.05s", str(caught.exception))
+
+
+class TestModifiersKeepTheirPlaceOnKWin(unittest.TestCase):
+    """KWin delivers keys through its input method, and modifiers directly."""
+
+    def run_keys(self, drive, *, compositor=Compositor.KWIN, wayland="wayland-0"):
+        """What `drive(gui)` sent, with every sleep listed where it fell."""
+        sent, now = [], [100.0]
+        backend = mock.Mock(spec=GUIBackend)
+        backend.press_key.side_effect = lambda key: sent.append(f"+{key}")
+        backend.release_key.side_effect = lambda key: sent.append(f"-{key}")
+        backend.type_text.side_effect = lambda text, delay: sent.append(text)
+
+        def sleep(seconds):
+            sent.append(round(seconds, 3))
+            now[0] += seconds
+
+        environment = Environment(
+            SessionType.WAYLAND if wayland else SessionType.X11,
+            compositor,
+            wayland_display=wayland,
+        )
+        gui = pyguitest.Session(backend, environment)
+        with (
+            mock.patch.object(pyguitest.time, "monotonic", lambda: now[0]),
+            mock.patch.object(pyguitest.time, "sleep", sleep),
+        ):
+            drive(gui)
+        return sent
+
+    def test_a_modifier_waits_for_the_text_before_it(self):
+        def drive(gui):
+            gui.type_text("hello")
+            gui.press_key("Control_L")
+
+        self.assertEqual(self.run_keys(drive), ["hello", 0.03, "+Control_L"])
+
+    def test_a_modifier_is_not_let_go_before_its_key_has_landed(self):
+        def drive(gui):
+            gui.press_key("LEFTCTRL")
+            gui.tap_key("a")
+            gui.release_key("LEFTCTRL")
+
+        self.assertEqual(
+            self.run_keys(drive), ["+LEFTCTRL", "+a", "-a", 0.03, "-LEFTCTRL"]
+        )
+
+    def test_time_already_passed_counts(self):
+        def drive(gui):
+            gui.type_text("hello")
+            gui.wait(0.02)
+            gui.press_key("Shift_L")
+            gui.press_key("Control_L")
+
+        self.assertEqual(
+            self.run_keys(drive),
+            ["hello", 0.02, 0.01, "+Shift_L", "+Control_L"],
+        )
+
+    def test_ordinary_keys_never_wait(self):
+        def drive(gui):
+            gui.type_text("hello")
+            gui.tap_key("Return")
+            gui.type_text("there")
+
+        self.assertEqual(self.run_keys(drive), ["hello", "+Return", "-Return", "there"])
+
+    def test_no_other_desktop_waits(self):
+        def drive(gui):
+            gui.type_text("hello")
+            gui.press_key("Control_L")
+
+        for compositor, wayland in (
+            (Compositor.MUTTER, "wayland-0"),
+            (Compositor.COSMIC, "wayland-1"),
+            (Compositor.KWIN, ""),
+        ):
+            with self.subTest(compositor=compositor, wayland=wayland):
+                self.assertEqual(
+                    self.run_keys(drive, compositor=compositor, wayland=wayland),
+                    ["hello", "+Control_L"],
+                )
+
+    def test_every_transport_names_its_modifiers_recognizably(self):
+        from pyguitest.backends import input as tools
+        from pyguitest.backends.uinput import UinputBackend
+
+        tables = {
+            "keysyms": GUIBackend.MODIFIER_KEYS,
+            "evdev": UinputBackend.MODIFIER_KEYS,
+            "ydotool": tools._YDOTOOL_MODIFIER_KEYS,
+        }
+        for name, table in tables.items():
+            for symbol, key in table.items():
+                with self.subTest(transport=name, symbol=symbol):
+                    self.assertTrue(pyguitest._MODIFIER_KEY.fullmatch(key), key)
+        for key in ("a", "1", "9", "Return", "F4", "Left", "Alternate", "Menu"):
+            with self.subTest(key=key):
+                self.assertFalse(pyguitest._MODIFIER_KEY.fullmatch(key))
 
 
 if __name__ == "__main__":

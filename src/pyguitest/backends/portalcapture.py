@@ -31,14 +31,13 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-import tempfile
 from urllib.parse import unquote, urlparse
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, PermissionRequired, PyGUITestError
 from . import crop as _crop
 from . import portalrequest as _portalrequest
-from .base import GUIBackend, check_region
+from .base import GUIBackend, capture_path, check_region
 from .capture import fit_to_capture
 
 __all__ = ["PortalCaptureBackend", "available"]
@@ -168,10 +167,12 @@ class PortalCaptureBackend(GUIBackend):
                 "a window to a region"
             )
         region = check_region(region, window)
-        if path is None:
-            descriptor, path = tempfile.mkstemp(suffix=".png")
-            os.close(descriptor)
+        with capture_path(path) as target:
+            self._capture_to(target, region)
+        return target
 
+    def _capture_to(self, path, region):
+        """Shoot the desktop and leave it, or `region` of it, at `path`."""
         produced = self._shoot()
         try:
             if region is None:
@@ -200,4 +201,3 @@ class PortalCaptureBackend(GUIBackend):
             # still owns is not a reason to fail a capture that succeeded.
             with contextlib.suppress(OSError):
                 os.unlink(produced)
-        return path

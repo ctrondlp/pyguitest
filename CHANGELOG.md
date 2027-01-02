@@ -5,6 +5,359 @@ All notable changes to pyguitest are recorded here. The format follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html) — with the usual
 0.x caveat that the API may still change between minor versions.
 
+## [0.41.0] — 2027-01-01
+
+### Added
+
+- **`window_element` takes a `timeout`**, for a window that is still opening
+  or about to change its title. It looks once without one, as before.
+
+- **`{PAU}` presses the Pause key in `send_keys`.** `{PAUSE n}` is the
+  grammar's wait, so a chord on the Pause key had no spelling at all:
+  `^({Pause})` raised `ValueError`, which is how a recorded Ctrl+Pause
+  failed on replay.
+
+- **`backend_options` works without naming a backend.** `connect(
+  backend_options={"atspi": {"call_timeout": 45}})`, the remedy the
+  troubleshooting page gives for a slow application, did nothing: the
+  automatic selection forwarded no options and `atspi` accepted none. The
+  options are now keyed by backend name and reach the member they name.
+  One for a backend this desktop does not use is ignored, so a script can
+  carry options for several platforms. A misspelled backend, or an opt-in
+  one that only `backend=` can select, raises `ValueError`.
+
+- **`restore_token` on every pyguitest exception.** When the user approved
+  the portal's dialog and `connect()` then failed, the new token went with the
+  backend that was never returned, so the next run asked again. The exception
+  now carries it, or `None`. See
+  [input.md](docs/input.md#avoiding-repeat-consent-dialogs).
+
+- **`xkb.Keymap.lock_keys`**, the keys whose press toggles a lock.
+
+- **Media and browser keys, under one name everywhere.** `XF86AudioMute`,
+  `XF86Back`, `XF86Search` and ten others work in `press_key`,
+  `release_key` and `tap_key` on every backend but `macquartz`, where a Mac
+  has no key code for them and says so. Until now each backend took a
+  different subset under different names, so a recorded volume key could be
+  replayed only on the desktop it was recorded on. The names are listed in
+  [input.md](docs/input.md#media-browser-and-input-method-keys).
+
+- **`wait_for_element` and `expect_element` take the filters `element` does**:
+  `enabled`, `visible`, `description` and `predicate`. `wait_until_gone`
+  takes the same without `visible`. Waiting for a button to become enabled
+  needed a hand-written `wait_until`. `expect_window` takes `interval`, as
+  `wait_for_window` did.
+
+### Changed
+
+- **Linux: `choose()` raises `ElementNotFound` for an option an editable combo
+  box does not have.** It wrote the text into the box's entry, so a misspelled
+  option looked chosen, while Windows and macOS raised. To enter a value of
+  your own, call `set_text()` on the entry.
+
+- **macOS: `scroll(dx=...)` goes the other way, and now matches every other
+  backend.** Positive `dx` is documented as right and scrolled left,
+  because the horizontal wheel delta has the opposite sign from the
+  vertical one. Measured in a native scroll view: `dx=3` moved the content
+  origin from 1000 to 970 and now moves it to 1030. A script that negated
+  `dx` to compensate has to stop.
+
+- **X11: `activate_window` on a minimized window is refused by name.** It
+  raised "window is gone" on xfwm4 and marco, for a window still listed,
+  and on Muffin returned normally having done nothing. It now says to
+  restore the window first, as Windows already did.
+
+- **X11: capturing a covered window with no compositing manager is
+  refused.** The X server keeps no pixels for a covered area then, so the
+  image came back with the covering window's area black and no error. A
+  composite moves on to its next capture route. With a compositing
+  manager, which is the usual desktop, nothing changes.
+
+- **X11: `is_button_pressed` raises `ValueError` outside buttons 1 to 5.**
+  Other numbers read unrelated bits, so button -7 was "pressed" whenever
+  Shift was held.
+
+- **An option a backend does not take raises `TypeError` on every
+  backend.** `x11`, `win32`, `uia` and `atspi` dropped it, so
+  `backend_options={"display": ":99"}` drove the ambient display instead.
+  The `x11` option is `display_name`, and it now also works where the
+  session itself is not X11, such as a private Xvfb.
+
+- **Breaking: `expect_showing` takes `timeout` and `within` by keyword, and
+  `locate` takes `threshold` and `metric` by keyword.** Every other state
+  check already did. `expect_showing` had them in the opposite order to
+  `expect_element`, and `locate` in the opposite order to `locate_image`, so
+  a positional call learned from one meant something else in the other. It
+  now raises `TypeError`.
+
+- **`expand()` and `collapse()` raise `ElementNotActionable` on every
+  platform for an element with nothing to open.** Windows and macOS raised
+  `CapabilityUnsupported`, which says the backend cannot do it at all.
+
+- **`focused()` raises `PyGUITestError` when the active window's application
+  does not answer.** A hung application reads as an empty one, so the search
+  went on to the rest of the desktop and answered with whatever else still
+  claimed focus there. Measured with the active application stopped while its
+  password field had focus: a file manager's icon view on Cinnamon and a list
+  in another application on macOS. On Windows the read waits for the
+  application, and answered the same way once it was ended. `assert_focused` still raises
+  `FocusMismatch`, and says the focus could not be read.
+
+- **The GNOME Shell extension is `0.8.0-active-workspace`.** Its window
+  ordering changed in 0.40.0 without a new name, so the two builds could not
+  be told apart. Install the new copy and log out and back in; an older one
+  keeps working.
+
+- **A real key that this desktop lacks raises `CapabilityUnsupported` on
+  every backend.** Some raised `ValueError`, which means the name itself is
+  wrong. The set now includes the input-method keys, such as `Henkan` and
+  `Hangul`.
+
+- **`is_window_viewable` answers False for a window that has closed, on every
+  backend.** Windows and macOS did; every Linux and BSD backend raised
+  `WindowNotFound`.
+
+- **`wait_for_process` never returns the calling script or what started
+  it.** `python test_editor.py` waiting for `editor` matched itself at once.
+
+- **macOS: `doctor` and `debug` no longer call `macquartz` opt-in.** A plain
+  `connect()` has used it, given the PostEvent grant, since it stopped being opt-in.
+
+- **`capture_on_failure` ignores a skipped test and Ctrl+C.** Neither is a
+  failure.
+
+### Fixed
+
+- **`pyguitest doctor` says when the accessibility bus refuses connections.**
+  It listed `at-spi` among the working mechanisms and named nothing missing,
+  on a session where `connect()` had dropped the backend and every element
+  call raised `CapabilityUnsupported`. Found on a GNOME desktop whose bus
+  had lost its socket while the launcher still gave out the address. The
+  bare `pyguitest` report and `pyguitest inspect` say so too.
+
+- **`type_text` pays `event_delay`, as every other input call does.** It was
+  the one that did not, so a script that set the delay to keep its steps in
+  order still ran the next one while the text was on its way. Accessible
+  calls do not queue behind keystrokes: `type_text("X")` followed by another
+  field's `focus()` put the `X` in the other field, in most attempts on GNOME
+  and Hyprland, and in none with a 50 ms delay. Charged once per call, not
+  per character.
+
+- **macOS: a password field reads back as `password text`.** It read back as
+  `entry`, native fields and Qt ones alike, so a search for `password text`
+  found nothing on a Mac, and pyguitest-recorder wrote what was typed into
+  one into its script. AppKit says what the field is in its subrole, which
+  was not consulted. Qt publishes no subrole there, and is recognized by its
+  role description. A search for `entry` no longer returns password fields,
+  as on the other platforms.
+
+- **sway, Hyprland and niri with `wtype`: Shift in a chord is no longer
+  ignored.** `wtype` uploads a keymap with one symbol on each key, so a key
+  pressed with Shift held still typed its plain symbol: `send_keys("+(x)")`
+  typed `x`, and `{!}` typed `1`. `type_text` was never affected. Chords with
+  Ctrl, Alt or Super in them are sent as before.
+
+- **`set_text` leaves the caret after the text, on every toolkit.** The
+  accessible interfaces do not say where it goes, and toolkits disagree:
+  measured, GTK 3, WinForms, WPF and Qt's multi-line field left it before the
+  first character, and Qt's single-line field and native macOS fields after
+  the last. So `set_text("hello")` followed by `type_text("X")` gave `Xhello`
+  on one desktop and `helloX` on another. It is now `helloX` on all of them.
+
+- **KDE on Wayland: a chord sent straight after typing no longer swallows the
+  text.** With Plasma's on-screen keyboard service running, KWin passes each
+  ordinary key through that service and sends modifier changes directly to
+  the application, so a modifier sent at once after a key overtook it.
+  `type_text("hello")` followed by `send_keys("^(a)")` typed nothing: the
+  application read five Ctrl chords. Measured on KWin 6.6.4 in nearly every
+  attempt with no gap, and in none from 2 ms up. On that desktop the session
+  now lets 30 ms pass between a key and the modifier press or release after
+  it, less whatever time has already gone by. Other desktops deliver both in
+  order and wait for nothing.
+
+- **`eiinput` no longer types into nothing after the compositor takes a
+  device away.** Pause, removal and disconnect events were read and
+  dropped, so after the compositor ended the session every call returned
+  normally and nothing arrived. Each now raises `CapabilityUnsupported`
+  with the reason, and the capabilities are withdrawn. A paused device
+  works again once resumed, and one the compositor replaces is taken up:
+  KWin removes and re-adds the absolute pointer when a display wakes. A
+  disconnect while connecting fails at once instead of waiting out the
+  timeout.
+
+- **`eiinput` keeps a modifier you are holding.** Typing a character that
+  needs Shift released Shift afterwards even when `press_key` held it, so
+  Shift held over `!`, `a`, `b` typed `!ab` instead of `!AB`.
+
+- **Keys on layouts with more than two levels resolve to a route that
+  works.** The keysym index kept one route per keysym and read modifiers
+  from a table of names. On Canadian multilingual, fifth-level characters
+  typed other characters; on the German Neo family, Tab, the arrows, Home,
+  Delete, comma and period could not be typed at all. Routes are now
+  measured with libxkbcommon itself, and the simplest one is used. A
+  character only reachable through a lock key puts the lock back.
+
+- **X11: `type_text` types what was asked with Caps Lock on.** `Hello`
+  arrived as `hELLO`. The lock is released for the text and put back.
+
+- **Windows: un-minimizing and un-maximizing no longer undo each other.**
+  Both sent the same restore. `minimize_window(w, False)` shrank a
+  maximized window that was never minimized, and
+  `maximize_window(w, False)` on a minimized one restored it to the
+  screen, still maximized, and then raised.
+
+- **`Page_Up`, `Page_Down` and `Sys_Req` are accepted wherever they were
+  documented.** Windows refused all three and the portal the first two;
+  `ydotool` refused `Pause`. The conformance test now covers the portal
+  too.
+
+- **macOS: `choose()` chooses on a native pop-up button.** It only
+  highlighted the item and returned. It now presses the item.
+
+- **macOS: a click that opens a modal alert no longer raises.** The press
+  cannot be answered until the alert is dismissed, so a click that worked was
+  reported as refused after 1.5 seconds. The application is now asked whether
+  it still responds: if it does, the click was delivered, and if it does not,
+  the error stands. `close_window` does the same.
+
+- **Windows: a screen capture during a UAC prompt no longer disables capture
+  for the session.** The prompt makes one capture fail, and that was
+  remembered as the mechanism being broken.
+
+- **macOS: every name in `Element.actions` can be passed to
+  `do_action`.** The four "scroll by page" actions were published and then
+  refused. They also report an error after working, which is no longer
+  passed on.
+
+- **macOS: `Element.visible` is False in a minimized window.** It could
+  never be False, so a `visible=True` search found controls nobody could
+  see.
+
+- **Capturing a window that has closed raises `WindowNotFound` on GNOME,
+  macOS and COSMIC.** It was a generic error on the first two, a black
+  image if the window closed while the macOS tool ran, and a bare
+  `OSError` on COSMIC.
+
+- **One failed capture no longer ends or disables capture.** COSMIC's
+  `OSError` and a missing ImageMagick's `FileNotFoundError` escaped the
+  fallback to the next route, and a failed crop on the portal retired it
+  for the session. A window partly off the desktop is now refused as that,
+  rather than as a bad region the caller never passed. A failed capture
+  also removes its temporary file.
+
+- **X11 errors say "window is gone" only when it is.** Any refusal was
+  reported that way.
+
+- **`assert_tab_order` checks focus the way `expect_focused` does.** It
+  compared one name from `focused()`, which can be a stale node, so each
+  step could use up its whole timeout. `timeout=None` never returned.
+
+- **Every pyguitest exception can be pickled.** Five could not, so a
+  failure in a pytest-xdist worker showed as a crash.
+
+- **`start_app([Path(...)])` works on Windows and macOS**, as it did on
+  Linux.
+
+- **`connect()` closes the backend it built when a Session option is
+  wrong.** A misspelled keyword left a virtual input device or a portal
+  session open.
+
+- **A window that closes is reported as `WindowNotFound` by the AT-SPI window
+  calls**, and `active_window` skips one that closed while it looked.
+  Whatever the accessibility library raised came through instead.
+
+- **COSMIC: a monitor plugged in or removed is noticed.** The outputs were
+  read once, when the session connected. Handles of closed windows are also
+  released, where a long session kept two objects for each.
+
+- **Windows: coordinates are right from any thread.** DPI awareness was set
+  only on the thread that connected, so on a scaled display a call from
+  another thread read and clicked scaled-down positions.
+
+- **Windows: input refused outside the interactive desktop says so.** In an
+  SSH session, a service or a scheduled task the error suggested only that
+  the other application had higher privileges.
+
+- **Windows: keypad keys have their own names.** `KP_Home`, `KP_Page_Up`,
+  `KP_Begin`, `KP_Equal` and the rest were refused, as were `Clear` and
+  `ISO_Left_Tab`.
+
+- **Windows: `element_at` answers with the element it found** when that
+  element's provider will not list its children, instead of raising. A search
+  for the `unknown` role finds what reads back as `unknown`.
+
+- **X11: a desktop with no windows open is an empty list.** It was taken for
+  a window manager that publishes none, and the fallback returned windows
+  that were not applications. On 16-bit displays a pixel is read at its real
+  size.
+
+- **`pyguitest inspect` prints its install advice on stderr.** Where no
+  element tree could be read, `inspect --json > tree.json` wrote the advice
+  into the file.
+
+- **`pyguitest migrate` fails when it finds no Perl source.** A mistyped or
+  empty directory exited 0, so a CI check on it passed with nothing scanned.
+
+- **Clipboard text keeps its line endings on Linux and macOS.** CRLF and CR
+  came back as a plain newline.
+
+- **Sway, Hyprland and niri: a window title that is not UTF-8 no longer ends
+  the window list.** Sway events with missing fields are also accepted, and
+  a reply that is not JSON raises without confusing the next one.
+
+- **`ydotool`: `type_text` refuses a character it has no key for**, where it
+  left the character out and reported success.
+
+- **The pointer never overshoots off the desktop.** `move_mouse_naturally`
+  aimed past a target at the screen edge.
+
+- **Acting on a window that has closed raises `WindowNotFound` on KDE,
+  Hyprland and macOS too.** On KDE every window action, and on Hyprland a
+  close, returned normally having done nothing. macOS said the operation was
+  unsupported.
+
+- **An unknown key name is a `ValueError` through `xdotool` and `wtype`
+  too.** `xdotool` ignores one and exits 0, so nothing was pressed and
+  nothing was said; `wtype` failed with a general error.
+
+- **`uinput`, `ydotool` and Windows press the Korean and Japanese input-method
+  keys** they have a code for, under the same names as the other backends.
+
+- **`expect_focused` looks the element up once per attempt.** It searched
+  twice, so on a large tree it made half the attempts in its timeout.
+
+- **GNOME: `window_at` ignores windows on other workspaces.** It could
+  return one that was not showing. This needs the new extension.
+
+- **`inputcapture`: an unanswered permission dialog raises
+  `PermissionRequired`** rather than reporting the portal as missing.
+
+- **`app.stop()` no longer raises when the signal is refused**, and reports
+  whether the program went.
+
+- **The Perl port checker reads `$$` as the process id.** It lost its place
+  in the script there.
+
+- **Input detection matches what `connect()` uses.** `doctor` counted the
+  libei library without its Python binding, and did not count python-xlib on
+  an X11 session, which needs no tool.
+
+- **Diagnostics.** The no-display note said the opposite of what it meant;
+  AT-SPI refusals named properties that do not exist; the GNOME extension
+  state was unreadable in a translated session; a single-quoted
+  `/etc/os-release` value was not recognized; and a tool printing a
+  version that is not UTF-8 raised.
+
+### Documentation
+
+- Corrected the python-libei and `sync()` version floors, the Windows
+  AltGr description, where PyGObject comes from, the macOS PostEvent
+  prompt that never appears, and two examples calling `Session(...)`
+  where `connect(...)` is meant.
+- The examples that launch an editor find its window by pid, and
+  `07_keys_and_pointer.py` counts down before it selects all and deletes in
+  the focused window.
+
 ## [0.40.0] — 2026-12-31
 
 ### Added
@@ -9987,6 +10340,7 @@ First public release.
 - A `pyguitest` command-line entry point.
 - PEP 561 type information (`py.typed`); no hard runtime dependencies.
 
+[0.41.0]: https://github.com/ctrondlp/pyguitest/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/ctrondlp/pyguitest/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/ctrondlp/pyguitest/compare/v0.38.1...v0.39.0
 [0.38.1]: https://github.com/ctrondlp/pyguitest/compare/v0.38.0...v0.38.1

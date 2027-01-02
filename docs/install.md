@@ -99,9 +99,9 @@ the Screenshot and Clipboard portals need only PyGObject.
 | GNOME, pure Wayland (no XWayland) | as GNOME, plus the [pyguitest-window-control extension](../gnome-shell-extension/README.md) for window placement/minimize |
 | KDE | as GNOME, plus `kdotool` for windows, and `gsettings set org.gnome.desktop.interface toolkit-accessibility true` or no application publishes any elements — [see below](#on-kde-one-more-step-that-is-not-a-package). `kscreen-doctor` is what answers `screens()`; it ships with Plasma, so it is normally already there |
 | X11 | `pip install 'pyguitest[x11]'` for windows, input, capture and tier-6 — add `'pyguitest[atspi]'` too for elements, since AT-SPI works on X11 exactly as it does on GNOME |
-| Any portal-supporting desktop, deliberately | `pip install 'pyguitest[atspi]'` for PyGObject, then `connect(backend="portal")` and click Allow (once, if you opt into `persist_mode`) |
+| Any portal-supporting desktop, deliberately | your distribution's PyGObject (`python3-gi`, `python3-gobject`), then `connect(backend="portal")` and click Allow (once, if you opt into `persist_mode`) |
 | Keymap-safe input over libei, deliberately | `pip install 'pyguitest[eiinput]'` + your distribution's `libei`, then `connect(backend="eiinput")` |
-| Screenshots with no tool installed at all, deliberately | `pip install 'pyguitest[atspi]'` for PyGObject, then `connect(backend="portalcapture")` — the only capture path that works inside a Flatpak sandbox |
+| Screenshots with no tool installed at all, deliberately | your distribution's PyGObject (`python3-gi`, `python3-gobject`), then `connect(backend="portalcapture")` — the only capture path that works inside a Flatpak sandbox |
 
 `pyguitest doctor` reports which of these you have and names what is missing,
 including the GNOME Shell extension. The opt-in rows are different:
@@ -357,7 +357,7 @@ installed into the system Python:
 python3 -m venv --system-site-packages .venv
 ```
 
-An unrecognised distribution still gets the component names from `doctor`,
+An unrecognized distribution still gets the component names from `doctor`,
 just without a command.
 
 FreeBSD's `py312-` prefix follows the ports tree's default Python, not the

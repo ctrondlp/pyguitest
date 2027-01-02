@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import re
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from typing import (
@@ -75,10 +77,10 @@ def layout_region(
     at all.
 
     **The corner is the smallest origin, never an assumed (0, 0).** Mutter
-    normalises its layout to the corner and COSMIC's protocol does not
+    normalizes its layout to the corner and COSMIC's protocol does not
     promise to; sway positively does not, measured on a two-output headless
     session -- moving one output to `position -1000 -50` left it reporting
-    `x: -1000, y: -50` and sway re-packed its neighbour to `(280, -50)`
+    `x: -1000, y: -50` and sway re-packed its neighbor to `(280, -50)`
     rather than shifting the layout back to the corner. An assumed origin
     would have put that desktop's capture 1000px to the right of where it
     starts. Windows has always had the same shape for the same reason, a
@@ -121,6 +123,56 @@ def rect_contains(rect: tuple[int, int, int, int] | None, x: float, y: float) ->
     return left <= x < left + width and top <= y < top + height
 
 
+_UNCOMMON_TEXT = """
+    begin break cancel clear eisu_toggle execute find hangul hangul_hanja help
+    henkan henkan_mode hiragana_katakana hyper_l hyper_r iso_left_tab kana_lock
+    kanji muhenkan zenkaku_hankaku
+    kp_begin kp_equal kp_insert kp_separator linefeed menu mode_switch multi_key
+    redo select sys_req undo
+"""
+KEYS_NOT_EVERYWHERE = frozenset(_UNCOMMON_TEXT.split()) | {
+    f"f{number}" for number in range(13, 36)
+}
+"""X11 key names, lowercased, of real keys that some keyboards do not have.
+
+A backend that translates names through a table of its own answers one of these
+it has no key for with `CapabilityUnsupported`, never `ValueError`: the script
+is right, and it is this desktop that lacks the key. Kept once, so that a name
+is not a typo on one platform and a missing key on the next.
+"""
+
+
+MEDIA_KEYS: dict[str, tuple[int, str, str, int]] = {
+    "XF86AudioLowerVolume": (0x1008FF11, "VOLUMEDOWN", "VK_VOLUME_DOWN", 0xAE),
+    "XF86AudioMute": (0x1008FF12, "MUTE", "VK_VOLUME_MUTE", 0xAD),
+    "XF86AudioRaiseVolume": (0x1008FF13, "VOLUMEUP", "VK_VOLUME_UP", 0xAF),
+    "XF86AudioPlay": (0x1008FF14, "PLAYPAUSE", "VK_MEDIA_PLAY_PAUSE", 0xB3),
+    "XF86AudioStop": (0x1008FF15, "STOPCD", "VK_MEDIA_STOP", 0xB2),
+    "XF86AudioPrev": (0x1008FF16, "PREVIOUSSONG", "VK_MEDIA_PREV_TRACK", 0xB1),
+    "XF86AudioNext": (0x1008FF17, "NEXTSONG", "VK_MEDIA_NEXT_TRACK", 0xB0),
+    "XF86HomePage": (0x1008FF18, "HOMEPAGE", "VK_BROWSER_HOME", 0xAC),
+    "XF86Mail": (0x1008FF19, "MAIL", "VK_LAUNCH_MAIL", 0xB4),
+    "XF86Search": (0x1008FF1B, "SEARCH", "VK_BROWSER_SEARCH", 0xAA),
+    "XF86Back": (0x1008FF26, "BACK", "VK_BROWSER_BACK", 0xA6),
+    "XF86Forward": (0x1008FF27, "FORWARD", "VK_BROWSER_FORWARD", 0xA7),
+    "XF86Favorites": (0x1008FF30, "BOOKMARKS", "VK_BROWSER_FAVORITES", 0xAB),
+}
+"""The media and browser keys: X11 keysym, evdev `KEY_` name, Windows key, code.
+
+Named as X11 itself names them. python-xlib writes the same names with an
+underscore, `XF86_AudioMute`; `media_key` takes either, so a key recorded
+through one library plays back through any other. Only the keys that X11,
+Linux and Windows all have.
+"""
+
+_MEDIA_BY_NAME = {name.lower(): name for name in MEDIA_KEYS}
+
+
+def media_key(key: str) -> str | None:
+    """`key` as `MEDIA_KEYS` spells it, or None for any other key."""
+    return _MEDIA_BY_NAME.get(key.lower().replace("xf86_", "xf86", 1))
+
+
 def matches_text(value: str | None, wanted) -> bool:
     """Whether `value` satisfies a `name`/`description` filter.
 
@@ -155,6 +207,27 @@ def focused_last(rows, is_focused):
     are; the sort is stable, so nothing else reorders.
     """
     return sorted(rows, key=is_focused)
+
+
+@contextlib.contextmanager
+def capture_path(path: str | None) -> Iterator[str]:
+    """`path`, or a new temporary `.png` that a failed capture removes.
+
+    A caller who named no path never learns the temporary's name when the
+    capture raises, so nobody else can clean it up. A path the caller named
+    is left alone whatever happens: what is there is theirs.
+    """
+    if path is not None:
+        yield path
+        return
+    descriptor, created = tempfile.mkstemp(suffix=".png")
+    os.close(descriptor)
+    try:
+        yield created
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(created)
+        raise
 
 
 def check_region(
@@ -540,7 +613,7 @@ CLICK_ROUTES = ("action", "pointer", "auto")
 `"action"` is the accessible action only; `"pointer"` is the user pathway
 only (extents, move, click); `"auto"` is today's ladder -- action first, with
 the pointer as the fallback -- and is the default so no existing script
-changes behaviour.
+changes behavior.
 """
 
 
@@ -985,7 +1058,7 @@ class Element(Protocol):
         on every backend. Linux used to answer dogtail's raw `False` for
         anything with no Value interface, which made `value is not None`
         true for a push button there and false for one everywhere else; it
-        is coerced now, so the annotation and the behaviour agree.
+        is coerced now, so the annotation and the behavior agree.
 
         One platform difference survives, because it is the toolkit's data
         rather than this package's shape: **macOS reports a number for a
@@ -1227,6 +1300,10 @@ class Element(Protocol):
         when the value is the point, and the wrong one when the application's
         key handling is what is under test -- `Session.type_text` is that.
 
+        The caret is left after the last character, so a `type_text` that
+        follows continues the text. The element is not focused, and a toolkit
+        may select the whole text when it is, as GTK does.
+
         On Windows and macOS a control with no way in -- a read-only label, a
         document, something that merely looks like a field -- raises
         `CapabilityUnsupported`, because "there is no route" is the useful
@@ -1263,7 +1340,8 @@ class Element(Protocol):
 
         A no-op where `expanded` already reads True, since the underlying
         action toggles on at least one platform -- calling this twice must
-        not collapse what the first call opened.
+        not collapse what the first call opened. An element with nothing to
+        open raises `ElementNotActionable`.
         """
         ...
 
@@ -1271,8 +1349,8 @@ class Element(Protocol):
         """Close a tree item or similar disclosure control. See `expand`.
 
         A no-op where `expanded` already reads False, for the reason `expand`
-        gives. On Windows and macOS an element with nothing to collapse
-        raises `CapabilityUnsupported` rather than doing nothing silently.
+        gives. An element with nothing to collapse raises
+        `ElementNotActionable`.
         """
         ...
 
@@ -1285,7 +1363,9 @@ class Element(Protocol):
         combo box's items often do not exist in the tree until it is open,
         and then look for the item inside the control and beside the whole
         window in turn -- the two kinds of combo box put it in different
-        places. When the text does not match, `options()` is what to print.
+        places. An option the box does not have raises `ElementNotFound`,
+        editable or not, and `options()` is what to print. To put a value of
+        your own in an editable box, use `set_text` on its entry.
         """
         ...
 
@@ -1406,7 +1486,7 @@ resolve_char_key's default table."""
 class GUIBackend(ABC):
     """One way of driving a desktop.
 
-    Subclasses override `capabilities` and the methods they can honour. The
+    Subclasses override `capabilities` and the methods they can honor. The
     base implementations raise, so nothing silently no-ops -- the failure mode
     the audit singled out in the Perl module, where every error was a zero.
     """
@@ -1465,6 +1545,7 @@ class GUIBackend(ABC):
         "INS": "Insert",
         "LEF": "Left",
         "NUM": "Num_Lock",
+        "PAU": "Pause",
         "PGD": "Next",
         "PGU": "Prior",
         "PRT": "Print",
@@ -1993,7 +2074,7 @@ class GUIBackend(ABC):
 
         Every backend that reports screens at all answers: `win32` its
         virtual desktop, `macos` the main display in points, `gnomeshell`
-        the logical layout Mutter normalises to (0, 0), and `cosmic`,
+        the logical layout Mutter normalizes to (0, 0), and `cosmic`,
         `kscreen`, `sway`, `hyprland` and `niri` the bounding box of their
         outputs' own logical origins -- `layout_region` above, over whatever
         each compositor publishes. `Screen` carries no origin and none of
@@ -2072,8 +2153,9 @@ class GUIBackend(ABC):
         haystack: str,
         template: str,
         region: Sequence[float] | None = None,
-        metric: str = "RMSE",
+        *,
         threshold: float | None = None,
+        metric: str = "RMSE",
     ) -> ImageMatch | None:
         """Find `template`'s position within `haystack`.
 

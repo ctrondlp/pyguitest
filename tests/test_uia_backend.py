@@ -1517,6 +1517,51 @@ class TestElementActions(UiaTestCase):
         self.element(node).set_text("hello")
         self.assertEqual(value.calls, [("SetValue", "hello")])
 
+    def test_set_text_leaves_the_caret_after_the_text(self):
+        node = self.node()
+        node.add_pattern("value", FakePattern())
+        whole = mock.Mock()
+        node.add_pattern("text", mock.Mock(DocumentRange=whole))
+        self.element(node).set_text("hello")
+        self.assertEqual(
+            whole.mock_calls,
+            [
+                mock.call.MoveEndpointByRange(
+                    uia.TextPatternRangeEndpoint_Start,
+                    whole,
+                    uia.TextPatternRangeEndpoint_End,
+                ),
+                mock.call.Select(),
+            ],
+        )
+
+    def test_an_edit_control_with_no_text_pattern_is_asked_by_message(self):
+        # A WinForms text box given an accessible name, measured on Windows 10.
+        for class_name, asked in (
+            ("WindowsForms10.EDIT.app.0.3c8aa3d", True),
+            ("WindowsForms10.COMBOBOX.app.0", False),
+        ):
+            with self.subTest(class_name=class_name):
+                node = self.node(CurrentClassName=class_name)
+                node.add_pattern("value", FakePattern())
+                node.GetCurrentPropertyValue = {
+                    uia.UIA_NativeWindowHandlePropertyId: 0x50
+                }.get
+                lib = mock.Mock()
+                with mock.patch.object(uia._winapi, "user32", lambda lib=lib: lib):
+                    self.element(node).set_text("hello")
+                sent = [c.args[:2] for c in lib.SendMessageTimeoutW.call_args_list]
+                self.assertEqual(sent, [(0x50, uia._winapi.EM_SETSEL)] if asked else [])
+
+    def test_text_that_landed_is_not_undone_by_a_caret_that_would_not_move(self):
+        node = self.node()
+        value = node.add_pattern("value", FakePattern())
+        whole = mock.Mock()
+        whole.Select.side_effect = ComFailure("no")
+        node.add_pattern("text", mock.Mock(DocumentRange=whole))
+        self.element(node).set_text("hello")
+        self.assertEqual(value.calls, [("SetValue", "hello")])
+
     def test_set_text_without_a_value_pattern_refuses_and_says_why(self):
         with self.assertRaises(CapabilityUnsupported) as caught:
             self.element(self.node()).set_text("hello")
@@ -1567,7 +1612,7 @@ class TestElementActions(UiaTestCase):
         self.assertEqual(pattern.calls, [])
 
     def test_expand_without_an_expand_collapse_pattern_refuses(self):
-        with self.assertRaises(CapabilityUnsupported) as caught:
+        with self.assertRaises(ElementNotActionable) as caught:
             self.element(self.node()).expand()
         self.assertIn("ExpandCollapse", str(caught.exception))
 
@@ -1590,7 +1635,7 @@ class TestElementActions(UiaTestCase):
         self.assertEqual(pattern.calls, [])
 
     def test_collapse_without_an_expand_collapse_pattern_refuses(self):
-        with self.assertRaises(CapabilityUnsupported) as caught:
+        with self.assertRaises(ElementNotActionable) as caught:
             self.element(self.node()).collapse()
         self.assertIn("ExpandCollapse", str(caught.exception))
 
@@ -2423,6 +2468,28 @@ class TestGeometry(UiaTestCase):
         self.rect(self.add(window, name="Save"), 100, 100, 200, 140)
         self.automation.point_answer = window
         self.assertEqual(self.backend.element_at(150, 120).name, "Save")
+
+    def test_element_at_keeps_what_it_found_when_the_children_cannot_be_listed(self):
+        window = self.rect(
+            self.add(self.automation.root, name="Window"), 0, 0, 800, 600
+        )
+        window.find_failure = OSError("E_FAIL")
+        self.automation.point_answer = window
+        self.assertEqual(self.backend.element_at(150, 120).name, "Window")
+
+    def test_an_or_missing_a_part_does_not_narrow(self):
+        # Over the parts that were built it would leave out what the other
+        # one matches, and the search would answer with too little.
+        part = FakeCondition(("one",))
+        self.assertIsNone(self.backend._or([part, None]))
+        self.assertIs(self.backend._or([part]), part)
+
+    def test_an_unnamed_control_type_is_found_by_the_role_it_reads_back_as(self):
+        odd = self.add(self.automation.root, name="Odd")
+        odd.CurrentControlType = 50099
+        self.add(self.automation.root, name="Plain")
+        (found,) = self.backend.find_elements(role="unknown")
+        self.assertEqual((found.role, found.name), ("unknown", "Odd"))
 
     def test_element_at_stops_where_no_child_covers_the_point(self):
         window = self.rect(

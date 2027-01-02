@@ -87,8 +87,8 @@ and find none.
 **6. DPI awareness: report it, then set it per thread — never process-wide.**
 `Environment.dpi_awareness` carries the process's current mode, `notes` says
 something when it is unaware, and the backend sets
-`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` around its own calls, on the worker
-thread it owns. Setting it process-wide at import is the option that looks
+`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` around its own calls, on whichever
+thread makes them. Setting it process-wide at import is the option that looks
 tidiest and is the worst: it changes how the *host application's* windows are
 laid out, cannot be undone, and Windows may reset it anyway when a window tree
 mixes modes — so a suite that imports pyguitest and then draws its own window

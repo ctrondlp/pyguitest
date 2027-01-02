@@ -291,7 +291,7 @@ class KWinEventsBackend(GUIBackend):
         apart the *next* sweep accepted it as its boundary and sliced the
         queue at a point that predates it, dropping events that had arrived
         since. Bumped for every sweep and again when one ends, so a late one
-        is recognised as stale and ignored.
+        is recognized as stale and ignored.
         """
         """Whether the KWin script has reported that it started running.
 
@@ -662,7 +662,7 @@ class KWinEventsBackend(GUIBackend):
             The two-argument form first, which is what keeps the name
             independent of the directory the package sits in. A KWin that
             does not take it leaves the one-argument form and the
-            path-as-name behaviour that came before -- worse, but not a
+            path-as-name behavior that came before -- worse, but not a
             reason to refuse the session, and `plugin` then records what
             the unloads must name.
             """
@@ -909,7 +909,7 @@ class KWinEventsBackend(GUIBackend):
         A generator function, so that line is drawn on the first `next()`
         rather than at the call -- the same point every other backend opens
         its own subscription, which is what lets `Session.window_events`
-        document one behaviour without naming a platform. "From the start
+        document one behavior without naming a platform. "From the start
         of iteration" is the contract either way: a caller that takes this
         iterator, does something and then starts reading gets what happened
         from the moment it started reading, and one that abandons it

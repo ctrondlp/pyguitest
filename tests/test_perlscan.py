@@ -46,6 +46,17 @@ class TestWhatIsNotCode(unittest.TestCase):
     def test_everything_after_data_is_data(self):
         self.assertNoCall("print 1;\n__DATA__\nGetMousePos();\n")
 
+    def test_the_process_id_variable_does_not_swallow_what_follows(self):
+        for source in (
+            "my $f = \"/tmp/$$\";\nSendKeys('a');\n",
+            "my $p = $$;\nSendKeys('a');\n",
+            "print $$, 'x';\nSendKeys('a');\n",
+            "my $v = $$ref;\nSendKeys('a');\n",
+            "my $v = $${ref};\nSendKeys('a');\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(lines_of(source), [2])
+
     def test_single_and_double_quoted_strings(self):
         self.assertNoCall("print 'GetMousePos'; print \"GetMousePos\";\n")
 

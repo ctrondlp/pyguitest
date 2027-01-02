@@ -23,7 +23,11 @@ from pyguitest.backends.composite import (
     CompositeBackend,
 )
 from pyguitest.capabilities import Capability, CapabilitySet
-from pyguitest.errors import CapabilityUnsupported, PyGUITestError
+from pyguitest.errors import (
+    CapabilityUnsupported,
+    CaptureRegionUnsupported,
+    PyGUITestError,
+)
 from pyguitest.png import write_rgb
 
 SHOT = os.path.join(tempfile.gettempdir(), "pyguitest-composite-shot.png")
@@ -2611,6 +2615,32 @@ class TestTheCompositeLendsItsLogicalEnvelope(unittest.TestCase):
         )
         self._cropped(composite, (100, 100, 200, 100))
         self.assertIsNone(capture_module.logical_envelope())
+
+
+class TestAWindowHangingOffTheDesktop(unittest.TestCase):
+    """The caller named a window, so the refusal is about the window."""
+
+    def test_the_refusal_names_the_window_and_not_a_region(self):
+        class Places(GUIBackend):
+            name = "places"
+            capabilities = CapabilitySet({Capability.WINDOW_GEOMETRY})
+
+            def geometry(self, window):
+                return (-50, 10, 200, 100)
+
+        class Shoots(GUIBackend):
+            name = "shoots"
+            capabilities = CapabilitySet({Capability.SCREEN_CAPTURE})
+
+            def capture(self, window=None, path=None, region=None):
+                raise ValueError(f"region {region} is off the screen")
+
+        places = Places()
+        composite = CompositeBackend([places, Shoots()])
+        with self.assertRaises(CaptureRegionUnsupported) as caught:
+            composite.capture(window=Window(1, places, "Editor"))
+        self.assertIn("Editor", str(caught.exception))
+        self.assertIn("move it on screen", str(caught.exception))
 
 
 if __name__ == "__main__":

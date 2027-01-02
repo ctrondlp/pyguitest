@@ -174,7 +174,7 @@ and the distinction is what tells you where to look:
 | `wait_for_*` / `wait_until` timing out | the *condition* never became true | how long **polling** continues between calls |
 | `BackendCallTimeout` | one call never returned **at all** | that **one call** |
 
-Confirmed live on AT-SPI/dogtail: a single `find_elements()` touching one
+Confirmed live on AT-SPI/dogtail: a single `gui.elements()` touching one
 `QTreeView`'s subtree locked up completely, and took the whole script with
 it — every `wait_for_*` deadline in that script was only ever checked
 *between* calls to a function that never handed control back. Before the
@@ -185,10 +185,10 @@ What to do when you see it:
 
 1. **Treat it as a wedged toolkit, not a slow one.** 20 seconds for one
    accessibility call is already far outside the normal range (a whole
-   `find_elements` walk over a ~130-element window costs a few seconds).
+   `gui.elements()` walk over a ~130-element window costs a few seconds).
    Raising the budget usually just makes the hang take longer to report.
 2. **Narrow the search so it stops touching the widget that wedges.** Scope
-   `find_elements` to a window or container rather than the whole tree, or
+   the search to a window or container with `within=`, or
    drive that one control through `Element.click()`/`do_action()` instead of
    walking its children.
 3. **Restart the accessibility bus if every call starts timing out.** A
@@ -200,7 +200,7 @@ What to do when you see it:
    gui = pyguitest.connect(backend_options={"atspi": {"call_timeout": 45}})
    ```
 
-   This covers the backend's own calls (`find_elements`, `extents`,
+   This covers the backend's own calls (the element searches, `extents`,
    `element_at`, `windows`, `active_window`, `activate_window`,
    `is_window_viewable`, `geometry`). `Element`'s properties and methods are
    bounded too, but to the built-in 20s default — an element holds no
@@ -419,8 +419,9 @@ apps by title rather than by `start_app`.
 ## `wait_for_process` matches only the program name on Windows
 
 `Session.wait_for_process` `.search()`es your pattern against each process's
-**full command line** on Linux and the BSDs, where `/proc` and `ps` both carry
-one. Windows carries no command line anywhere the process-list API reaches, so
+**full command line** on Linux, macOS and the BSDs, where `/proc` or `ps`
+carries one. The calling script and the processes that started it are left
+out, since their own command lines often contain the pattern. Windows carries no command line anywhere the process-list API reaches, so
 there the pattern is matched against the **executable's filename alone**:
 
 ```python

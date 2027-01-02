@@ -12,6 +12,7 @@ include CHANGELOG.md
 # README is a link target, and the extension is installed by hand rather than
 # shipped with the package.
 include CONTRIBUTING.md
+include SECURITY.md
 include gnome-shell-extension/README.md
 recursive-include docs *
 recursive-include examples *

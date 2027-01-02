@@ -12,7 +12,9 @@ subprocess call.
 from __future__ import annotations
 
 import math
+import re
 import shlex
+import string
 import subprocess
 import warnings
 from collections.abc import Callable
@@ -20,7 +22,7 @@ from dataclasses import dataclass
 
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, CapabilityUnsupported, PyGUITestError
-from .base import GUIBackend
+from .base import KEYS_NOT_EVERYWHERE, GUIBackend, media_key
 
 __all__ = ["ToolInputBackend", "KeymapWarning"]
 
@@ -66,9 +68,28 @@ Live-confirmed on COSMIC this matters, not just a spelling preference:
 `-P Control_L`/`-p Control_L` presses and releases the physical key but
 does not register as a held modifier the way `-M ctrl`/`-m ctrl` does --
 `send_keys("^(a)")` sent that way typed a plain "a" and left Ctrl+A's
-select-all (and the Ctrl+C that followed) unrecognised by the app, even
+select-all (and the Ctrl+C that followed) unrecognized by the app, even
 batched into one process (see `press_key`/`release_key` below). `-M`/`-m`
 on the same modifier, everything else unchanged, is what actually works."""
+
+_WTYPE_SHIFTED = {
+    "1": "exclam", "2": "at", "3": "numbersign", "4": "dollar",
+    "5": "percent", "6": "asciicircum", "7": "ampersand", "8": "asterisk",
+    "9": "parenleft", "0": "parenright", "minus": "underscore",
+    "equal": "plus", "bracketleft": "braceleft",
+    "bracketright": "braceright", "backslash": "bar", "semicolon": "colon",
+    "apostrophe": "quotedbl", "comma": "less", "period": "greater",
+    "slash": "question", "grave": "asciitilde", "Tab": "ISO_Left_Tab",
+    **{letter: f"U{ord(letter.upper()):04X}" for letter in string.ascii_lowercase},
+}  # fmt: skip
+"""What a key types with Shift held, for a tool whose keymap does not say.
+
+wtype uploads a keymap of its own with one symbol on each key, so holding
+Shift changes nothing about what the key produces: `+(x)` typed `x` and
+`+(1)` typed `1`, measured on Hyprland. Capitals are named by code point
+because wtype reads a name without regard to case, and takes `X` for `x`. The
+positions are the US ones `resolve_char_key` already assumes, which names `1`
+for `!`."""
 
 _YDOTOOL_KEY_ALIASES = {
     "BAC": "14",  # KEY_BACKSPACE
@@ -86,6 +107,7 @@ _YDOTOOL_KEY_ALIASES = {
     "ESC": "01",  # KEY_ESC
     "INS": "110",  # KEY_INSERT
     "NUM": "69",  # KEY_NUMLOCK
+    "PAU": "119",  # KEY_PAUSE
     "PGD": "109",  # KEY_PAGEDOWN
     "PGU": "104",  # KEY_PAGEUP
     "SCR": "70",  # KEY_SCROLLLOCK
@@ -143,6 +165,7 @@ _YDOTOOL_KEYSYM_NAMES = {
     "right": "106",  # KEY_RIGHT
     "print": "99",  # KEY_SYSRQ -- Print Screen, not the printer key
     "sys_req": "99",
+    "pause": "119",  # KEY_PAUSE
     "caps_lock": "58",  # KEY_CAPSLOCK
     "num_lock": "69",  # KEY_NUMLOCK
     "scroll_lock": "70",  # KEY_SCROLLLOCK
@@ -158,6 +181,13 @@ _YDOTOOL_KEYSYM_NAMES = {
     "super_l": "125",  # evdev has no separate Super keycode; same as Meta
     "super_r": "126",
     "iso_level3_shift": "100",  # KEY_RIGHTALT
+    "hangul": "122",  # KEY_HANGEUL
+    "hangul_hanja": "123",  # KEY_HANJA
+    "henkan": "92",  # KEY_HENKAN
+    "henkan_mode": "92",
+    "muhenkan": "94",  # KEY_MUHENKAN
+    "hiragana_katakana": "93",  # KEY_KATAKANAHIRAGANA
+    "zenkaku_hankaku": "85",  # KEY_ZENKAKUHANKAKU
     "minus": "12",
     "equal": "13",
     "bracketleft": "26",  # KEY_LEFTBRACE
@@ -198,6 +228,35 @@ _YDOTOOL_KEYSYM_NAMES = {
     "kp_7": "71",
     "kp_8": "72",
     "kp_9": "73",
+    "kp_equal": "117",  # KEY_KPEQUAL
+    # The keypad's second layer, as the keys it stands in for: the physical
+    # keypad key types a digit instead whenever Num Lock is on.
+    "kp_home": "102",
+    "kp_left": "105",
+    "kp_up": "103",
+    "kp_right": "106",
+    "kp_down": "108",
+    "kp_prior": "104",
+    "kp_next": "109",
+    "kp_page_up": "104",
+    "kp_page_down": "109",
+    "kp_end": "107",
+    "kp_insert": "110",
+    "kp_delete": "111",
+    "xf86audiomute": "113",
+    "xf86audiolowervolume": "114",
+    "xf86audioraisevolume": "115",
+    "xf86mail": "155",
+    "xf86favorites": "156",
+    "xf86back": "158",
+    "xf86forward": "159",
+    "xf86audionext": "163",
+    "xf86audioplay": "164",
+    "xf86audioprev": "165",
+    "xf86audiostop": "166",
+    "xf86homepage": "172",
+    "xf86search": "217",
+    "iso_left_tab": "15",  # what Shift+Tab produces; the key is Tab
 }
 """X11 keysym names as numeric input-event codes, lowercased for lookup.
 
@@ -210,10 +269,6 @@ The name set is uinput's `_KEYSYM_NAMES` plus the spellings uinput reaches
 through its `KEY_<NAME>` fallback, spelled out because there is no evdev
 module here to ask. Values follow include/uapi/linux/input-event-codes.h.
 `test_key_vocabulary` checks that no name uinput translates is missing."""
-
-
-_YDOTOOL_NO_STANDARD_KEY = frozenset({"break", "cancel", "help"})
-"""Documented names no ordinary keyboard emits, refused as uinput refuses them."""
 
 
 def _ydotool_key_code(key: str) -> str:
@@ -231,8 +286,8 @@ def _ydotool_key_code(key: str) -> str:
     """
     if key not in _YDOTOOL_KEY_ALIASES:
         key = GUIBackend.KEY_ALIASES.get(key, key)
-    lowered = key.lower()
-    if lowered in _YDOTOOL_NO_STANDARD_KEY:
+    lowered = (media_key(key) or key).lower()
+    if lowered in KEYS_NOT_EVERYWHERE and lowered not in _YDOTOOL_KEYSYM_NAMES:
         raise CapabilityUnsupported(
             Capability.KEY_EVENT,
             "ydotool",
@@ -390,7 +445,7 @@ def _scroll_argv(name: str, dx: int, dy: int) -> list[str]:
 
     Each axis is its own `click --repeat N button` clause, chained in one
     invocation -- xdotool reads multiple actions from a single argv -- so
-    magnitude is honoured on both axes instead of collapsing to one click,
+    magnitude is honored on both axes instead of collapsing to one click,
     and a horizontal-only request never touches the vertical buttons.
     """
     argv = [name]
@@ -407,7 +462,7 @@ def _xdotool_like(name: str) -> CommandTable:
     The delay flag is always passed, never gated on truthiness: with no
     `--delay`, xdotool applies its *own* default of 12ms per key, so the
     documented 0-pause default (`Session.type_text`) typed a 500-character
-    string in ~6 seconds on this backend while uinput and x11 honoured the
+    string in ~6 seconds on this backend while uinput and x11 honored the
     0 -- and `type_text_naturally`, which sends each character as its own
     `type_text(char, delay=0.0)`, silently carried the tool default per
     keystroke. An explicit `--delay 0` is what the documented 0 means.
@@ -460,6 +515,10 @@ def _wtype_type(text: str, ms: int = 0) -> list[str]:
     dashes = ["-k", "minus"] * (len(text) - len(rest))
     return [*argv, *dashes, rest, *_WTYPE_LAST_KEY]
 
+
+_UNKNOWN_KEY = re.compile(r"no such key name|unknown key\b", re.IGNORECASE)
+"""What xdotool and wtype say of a name that is not a key: the caller's
+mistake, which every other backend raises as `ValueError`."""
 
 _COMMANDS: dict[str, CommandTable] = {
     "wdotool": _xdotool_like("wdotool"),
@@ -602,6 +661,10 @@ class _ToolProfile:
     """X11 keysym -> the tool's held-modifier vocabulary, for a batching
     tool whose modifiers need a dedicated flag (wtype's `-M`/`-m`)."""
 
+    shifted: dict[str, str] | None = None
+    """key name -> what it is with Shift held, for a tool whose own keymap
+    has no shifted symbols (wtype)."""
+
     batch_tail: tuple[str, ...] = ()
     """Arguments ending every batched invocation (wtype's `_WTYPE_LAST_KEY`)."""
 
@@ -625,6 +688,7 @@ _PROFILES: dict[str, _ToolProfile] = {
     "wtype": _ToolProfile(
         batches_held_keys=True,
         modifier_names=_WTYPE_MODIFIER_NAMES,
+        shifted=_WTYPE_SHIFTED,
         batch_tail=_WTYPE_LAST_KEY,
     ),
 }
@@ -653,6 +717,7 @@ class ToolInputBackend(GUIBackend):
         self._runner = runner or self._run
         self._held_queue: list[str] = []
         self._held: set[str] = set()
+        self._sent_as: dict[str, str] = {}
 
     # GUIBackend.name/MODIFIER_KEYS/KEY_ALIASES are plain, writable class
     # attributes so a subclass can just set e.g. `name = "atspi"`; overriding
@@ -736,9 +801,13 @@ class ToolInputBackend(GUIBackend):
             # instead -- falling back silently to "no output" when stdout
             # actually held the reason was a real, live source of confusion.
             output = result.stderr.strip() or result.stdout.strip() or "no output"
-            raise PyGUITestError(
-                f"{shlex.join(argv)} failed ({result.returncode}): {output}"
-            )
+            message = f"{shlex.join(argv)} failed ({result.returncode}): {output}"
+            if _UNKNOWN_KEY.search(output):
+                raise ValueError(message)
+            raise PyGUITestError(message)
+        if _UNKNOWN_KEY.search(result.stderr):
+            # xdotool says "No such key name ... Ignoring it" and exits 0.
+            raise ValueError(f"{shlex.join(argv)}: {result.stderr.strip()}")
         return result
 
     # -- pointer -----------------------------------------------------------
@@ -812,12 +881,26 @@ class ToolInputBackend(GUIBackend):
         if self._profile.batches_held_keys:
             names = self._profile.modifier_names or {}
             flag = "-M" if key in names else "-P"
-            self._held_queue += [flag, names.get(key, key)]
+            self._sent_as[key] = names.get(key) or self._as_shifted(key)
+            self._held_queue += [flag, self._sent_as[key]]
             self._held.add(key)
             return None
         if self._profile.key_code is not None:
             key = self._profile.key_code(key)
         return self._runner(self._commands["key_down"](key))
+
+    def _as_shifted(self, key):
+        """`key`, or the symbol it types where Shift is the modifier held.
+
+        Only Shift on its own, which is how a character is typed. With Ctrl,
+        Alt or Super held too the chord is a command, and an application
+        matches one of those by the key's plain name.
+        """
+        names = self._profile.modifier_names or {}
+        holding = {names[held] for held in self._held if held in names}
+        if self._profile.shifted is None or holding - {"capslock"} != {"shift"}:
+            return key
+        return self._profile.shifted.get(key, key)
 
     def release_key(self, key):
         """Release a key by name.
@@ -848,7 +931,8 @@ class ToolInputBackend(GUIBackend):
         if self._profile.batches_held_keys:
             names = self._profile.modifier_names or {}
             flag = "-m" if key in names else "-p"
-            self._held_queue += [flag, names.get(key, key)]
+            sent = self._sent_as.pop(key, None) or names.get(key, key)
+            self._held_queue += [flag, sent]
             self._held.discard(key)
             if self._held:
                 return None
@@ -897,4 +981,9 @@ class ToolInputBackend(GUIBackend):
             if not allow_keymap_unsafe:
                 raise PyGUITestError(message)
             warnings.warn(message, KeymapWarning, stacklevel=2)
+        if self.tool.name == "ydotool":
+            # It skips a character it has no key for and still exits 0.
+            for char in text:
+                if char not in "\n\t":
+                    _ydotool_resolve_char_key(char)
         return self._runner(self._commands["type"](text, _delay_ms(delay)))

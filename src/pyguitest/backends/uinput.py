@@ -31,7 +31,7 @@ from ..errors import (
     PermissionRequired,
     PyGUITestError,
 )
-from .base import GUIBackend
+from .base import KEYS_NOT_EVERYWHERE, MEDIA_KEYS, GUIBackend, media_key
 from .input import KeymapWarning
 
 __all__ = ["UinputBackend", "available"]
@@ -184,6 +184,27 @@ _KEYSYM_NAMES = {
     "kp_7": "KP7",
     "kp_8": "KP8",
     "kp_9": "KP9",
+    "kp_equal": "KPEQUAL",
+    # The keypad's second layer, as the keys it stands in for: the physical
+    # keypad key types a digit instead whenever Num Lock is on.
+    "kp_home": "HOME",
+    "kp_left": "LEFT",
+    "kp_up": "UP",
+    "kp_right": "RIGHT",
+    "kp_down": "DOWN",
+    "kp_prior": "PAGEUP",
+    "kp_next": "PAGEDOWN",
+    "kp_page_up": "PAGEUP",
+    "kp_page_down": "PAGEDOWN",
+    "kp_end": "END",
+    "kp_insert": "INSERT",
+    "kp_delete": "DELETE",
+    "iso_left_tab": "TAB",  # what Shift+Tab produces; the key is Tab
+    "hangul": "HANGEUL",
+    "hangul_hanja": "HANJA",
+    "henkan_mode": "HENKAN",
+    "hiragana_katakana": "KATAKANAHIRAGANA",
+    "zenkaku_hankaku": "ZENKAKUHANKAKU",
 }
 """X11 keysym names that evdev spells differently, lowercased for lookup.
 
@@ -251,7 +272,8 @@ class UinputBackend(GUIBackend):
         "CAP": "CAPSLOCK", "DEL": "DELETE", "DOWN": "DOWN",
         "END": "END", "ENT": "ENTER", "ESC": "ESC",
         "HOM": "HOME", "INS": "INSERT", "LEF": "LEFT",
-        "NUM": "NUMLOCK", "PGD": "PAGEDOWN", "PGU": "PAGEUP",
+        "NUM": "NUMLOCK", "PAU": "PAUSE",
+        "PGD": "PAGEDOWN", "PGU": "PAGEUP",
         "RIG": "RIGHT", "SCR": "SCROLLLOCK", "TAB": "TAB",
         "UP": "UP",
         "F1": "F1", "F2": "F2", "F3": "F3", "F4": "F4",
@@ -349,11 +371,7 @@ class UinputBackend(GUIBackend):
                 # button; excluding the one key id that causes this is safer
                 # than asking every caller to work around a udev
                 # misclassification their own device declaration caused.
-                + [
-                    c
-                    for c in range(e.KEY_ESC, e.KEY_COMPOSE + 1)
-                    if c in e.keys and self._declares_key(c)
-                ]
+                + [c for c in sorted(e.keys) if self._declares_key(c)]
             ),
             e.EV_ABS: [(e.ABS_X, axis(width)), (e.ABS_Y, axis(height))],
             e.EV_REL: [e.REL_WHEEL, e.REL_HWHEEL],
@@ -391,12 +409,17 @@ class UinputBackend(GUIBackend):
 
         The range is KEY_ESC..KEY_COMPOSE -- the keyboard proper -- with
         KEY_POWER excluded; `_create_device` says why both bounds are what
-        they are. Read off `self._ecodes` alone, so it answers for an
+        they are -- and the media keys above it, which ordinary keyboards
+        carry too. Read off `self._ecodes` alone, so it answers for an
         injected device too: this backend only ever declares the one shape,
         whoever created the device.
         """
         e = self._ecodes
-        return e.KEY_ESC <= code <= e.KEY_COMPOSE and code != e.KEY_POWER
+        if e.KEY_ESC <= code <= e.KEY_COMPOSE:
+            return code != e.KEY_POWER
+        return code in {
+            getattr(e, f"KEY_{name}", None) for _, name, _, _ in MEDIA_KEYS.values()
+        }
 
     def close(self):
         """Remove the virtual device."""
@@ -445,7 +468,7 @@ class UinputBackend(GUIBackend):
         measured 2026-11-04 -- then delivers the click that follows to the
         surface it last knew about. The way it showed: a GTK file dialog
         opened under the pointer left by the click that cancelled the
-        previous one, `move_mouse()` to its Cancel button's centre, and two
+        previous one, `move_mouse()` to its Cancel button's center, and two
         clicks there did nothing, while a third after a one-pixel nudge
         answered; the same for GTK3 and GTK4, and the same sequence on KDE,
         COSMIC, niri, GNOME and X11 answered the first click. The other
@@ -518,11 +541,20 @@ class UinputBackend(GUIBackend):
         """
         if key not in self.KEY_ALIASES:
             key = GUIBackend.KEY_ALIASES.get(key, key)
-        if key.startswith("KEY_"):
+        media = media_key(key)
+        if media is not None:
+            name = f"KEY_{MEDIA_KEYS[media][1]}"
+        elif key.startswith("KEY_"):
             name = key
         else:
             name = f"KEY_{_KEYSYM_NAMES.get(key.lower(), key.upper())}"
         code = getattr(self._ecodes, name, None)
+        if code is None and key.lower() in KEYS_NOT_EVERYWHERE:
+            raise CapabilityUnsupported(
+                Capability.KEY_EVENT,
+                self.name,
+                f"{key!r} is not a key an ordinary keyboard has",
+            )
         if code is None:
             raise ValueError(f"unknown key name {key!r}")
         if not self._declares_key(code):
