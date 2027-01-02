@@ -20,6 +20,8 @@ from pyguitest.capabilities import Capability, Tier
 from pyguitest.errors import (
     BackendUnavailable,
     CapabilityUnsupported,
+    CaptureRegionUnsupported,
+    PyGUITestError,
     WindowNotFound,
 )
 
@@ -244,8 +246,11 @@ class FakeWindow(_AsyncErrors):
         self._maybe_async_error(onerror)
         self.focused = True
 
+    # Button 1 down and nothing else: bit 8 of the core pointer state.
+    pointer_mask = 0x100
+
     def query_pointer(self):
-        return types.SimpleNamespace(root_x=640, root_y=480, mask=0x100)
+        return types.SimpleNamespace(root_x=640, root_y=480, mask=self.pointer_mask)
 
     def get_full_property(self, atom, kind):
         if atom == "_NET_CLIENT_LIST_STACKING":
@@ -591,8 +596,27 @@ class FakeDisplay:
     def get_input_focus(self):
         return types.SimpleNamespace(focus=self.editor)
 
+    # The keycodes bound to the Lock modifier, as GetModifierMapping lists
+    # them: a fixed-width row padded with zeroes. 66 is Caps Lock's usual
+    # evdev keycode.
+    lock_keycodes = (66, 0)
+    # Whether pressing one of them toggles the lock, as a real server does.
+    lock_toggles = True
+
+    def get_modifier_mapping(self):
+        rows = [[0, 0] for _ in range(8)]
+        rows[1] = list(self.lock_keycodes)  # X.LockMapIndex
+        return rows
+
     def xtest_fake_input(self, event_type, detail=0, **kw):
         self.events.append((event_type, detail, kw))
+        if (
+            self.lock_toggles
+            and detail
+            and detail in self.lock_keycodes
+            and event_type == 4  # the fake X module's KeyPress
+        ):
+            self.root.pointer_mask ^= 2  # X.LockMask
 
     def open_font(self, name):
         return types.SimpleNamespace(
@@ -629,6 +653,34 @@ def _fake_string_to_keysym(name):
     return 0
 
 
+class FakeXError(Exception):
+    """Stands in for Xlib.error.XError, the base of every protocol error."""
+
+
+class _OnlyTheseXlibModules:
+    """`patch.dict(sys.modules, fakes)` that unloads every other Xlib module."""
+
+    def __init__(self, fakes):
+        self._fakes = fakes
+        # It restores the whole table on the way out, removals included.
+        self._patch = mock.patch.dict(sys.modules, fakes)
+
+    def start(self):
+        self._patch.start()
+        for name in [n for n in sys.modules if n.startswith("Xlib.")]:
+            if name not in self._fakes:
+                del sys.modules[name]
+
+    def stop(self):
+        self._patch.stop()
+
+    def __enter__(self):
+        self.start()
+
+    def __exit__(self, *_exc):
+        self.stop()
+
+
 def install_fake_xlib(load_keysym_group=None):
     xlib = types.ModuleType("Xlib")
     X = types.ModuleType("Xlib.X")
@@ -660,6 +712,15 @@ def install_fake_xlib(load_keysym_group=None):
     X.MappingNotify, X.MappingKeyboard = 34, 1
     # Real GetImage format values: XYBitmap=0, XYPixmap=1, ZPixmap=2.
     X.XYBitmap, X.XYPixmap, X.ZPixmap = 0, 1, 2
+    # Real: the Lock modifier's bit in a core state, and its row in
+    # GetModifierMapping's reply.
+    X.LockMask, X.LockMapIndex = 1 << 1, 1
+    error = types.ModuleType("Xlib.error")
+    error.XError = FakeXError
+    error.BadWindow = type("BadWindow", (FakeXError,), {})
+    error.BadDrawable = type("BadDrawable", (FakeXError,), {})
+    error.BadMatch = type("BadMatch", (FakeXError,), {})
+    xlib.error = error
     XK = types.ModuleType("Xlib.XK")
     XK.string_to_keysym = _fake_string_to_keysym
     XK.load_keysym_group_calls = []
@@ -687,19 +748,35 @@ def install_fake_xlib(load_keysym_group=None):
     )
     ext.xtest = xtest
     protocol.event = event
-    return mock.patch.dict(
-        sys.modules,
-        {
-            "Xlib": xlib,
-            "Xlib.X": X,
-            "Xlib.XK": XK,
-            "Xlib.display": display,
-            "Xlib.ext": ext,
-            "Xlib.ext.xtest": xtest,
-            "Xlib.protocol": protocol,
-            "Xlib.protocol.event": event,
-        },
-    )
+    fakes = {
+        "Xlib": xlib,
+        "Xlib.X": X,
+        "Xlib.error": error,
+        "Xlib.XK": XK,
+        "Xlib.display": display,
+        "Xlib.ext": ext,
+        "Xlib.ext.xtest": xtest,
+        "Xlib.protocol": protocol,
+        "Xlib.protocol.event": event,
+    }
+    # Where python-xlib is installed and an earlier test imported it, `from
+    # Xlib.protocol import rq` finds the real one in sys.modules behind the
+    # fake parent. A real request built on a fake display waits for its reply
+    # forever, and a Mock display recorded every turn of that loop until the
+    # machine ran out of memory. So nothing real stays loaded meanwhile.
+    return _OnlyTheseXlibModules(fakes)
+
+
+class TestTheFakeXlibIsComplete(unittest.TestCase):
+    """No real python-xlib module is reachable while the fake is installed."""
+
+    def test_an_already_imported_real_module_is_hidden(self):
+        real = types.ModuleType("Xlib.protocol.rq")
+        with mock.patch.dict(sys.modules, {"Xlib.protocol.rq": real}):
+            with install_fake_xlib():
+                with self.assertRaises(ImportError):
+                    from Xlib.protocol import rq  # noqa: F401
+            self.assertIs(sys.modules["Xlib.protocol.rq"], real)
 
 
 class TestXkbKeysymLoading(unittest.TestCase):
@@ -1351,6 +1428,15 @@ class TestWindows(X11TestCase):
         self.gui._display.root.client_list_ids = [200, 201]
         self.assertEqual(self.gui.window_at(100, 100).title, "Front")
 
+    def test_an_empty_client_list_is_an_answer(self):
+        # A managed desktop with nothing open; read as "no such property" the
+        # fallback reported the manager's own frames and panels.
+        root = mock.Mock()
+        root.get_full_property.return_value = mock.Mock(value=[])
+        self.assertEqual(self.gui._client_list(root), [])
+        root.get_full_property.return_value = None
+        self.assertIsNone(self.gui._client_list(root))
+
     def test_falls_back_to_the_roots_children_without_net_client_list(self):
         # client_list_ids defaults to None -- an EWMH-unaware WM.
         self.assertIsNone(self.gui._display.root.client_list_ids)
@@ -1888,6 +1974,59 @@ class TestAForeignHandleOnAControlPath(X11TestCase):
     def test_lower_window_refuses_it(self):
         self._assert_typed(self.gui.lower_window)
 
+    def test_a_refusal_about_a_live_window_is_not_reported_as_gone(self):
+        # Measured live: a minimized window's refused SetInputFocus
+        # (BadMatch) read "window is gone" while the window was listed.
+        from Xlib import error
+
+        editor = self.gui._display.editor
+
+        def refuse(onerror=None, **kw):
+            raise error.BadMatch("BadMatch")
+
+        editor.configure = refuse
+        with self.assertRaises(PyGUITestError) as raised:
+            self.gui.lower_window(editor)
+        self.assertNotIsInstance(raised.exception, WindowNotFound)
+        self.assertIn("still exists", str(raised.exception))
+
+    def test_bad_window_and_bad_drawable_still_mean_gone(self):
+        from Xlib import error
+
+        editor = self.gui._display.editor
+        for kind in (error.BadWindow, error.BadDrawable):
+
+            def refuse(onerror=None, kind=kind, **kw):
+                raise kind(kind.__name__)
+
+            editor.configure = refuse
+            with self.subTest(kind=kind.__name__), self.assertRaises(WindowNotFound):
+                self.gui.lower_window(editor)
+
+    def test_activating_a_minimized_window_is_refused_by_name(self):
+        # Unmapped (metacity, marco, xfwm4) and iconified-but-mapped
+        # (Mutter, Muffin) both: neither is focused, neither is "gone".
+        editor = self.gui._display.editor
+        for label, arrange in (
+            ("unmapped", lambda: setattr(editor, "mapped", False)),
+            ("iconic", lambda: setattr(editor, "icccm_state", 3)),
+        ):
+            editor.mapped, editor.icccm_state = True, None
+            editor.focused, editor.configured = False, {}
+            arrange()
+            with self.subTest(label), self.assertRaises(PyGUITestError) as raised:
+                self.gui.activate_window(editor)
+            self.assertNotIsInstance(raised.exception, WindowNotFound)
+            self.assertIn("minimize_window(window, False)", str(raised.exception))
+            self.assertFalse(editor.focused)
+            self.assertEqual(editor.configured, {})
+
+    def test_activating_a_showing_window_raises_and_focuses_it(self):
+        editor = self.gui._display.editor
+        self.gui.activate_window(editor)
+        self.assertTrue(editor.focused)
+        self.assertEqual(editor.configured, {"stack_mode": self.gui._X.Above})
+
     def test_set_window_title_refuses_it(self):
         self._assert_typed(lambda handle: self.gui.set_window_title(handle, "x"))
 
@@ -2180,6 +2319,62 @@ class TestInput(X11TestCase):
         self.assertEqual(keycodes[2:], [shift, b, b, shift])
         shift_presses = [etype for etype, detail, _kw in events if detail == shift]
         self.assertEqual(shift_presses, [self.gui._X.KeyPress, self.gui._X.KeyRelease])
+
+    def _with_caps_lock_on(self):
+        root = self.gui._display.root
+        root.pointer_mask = 2  # X.LockMask
+        self.addCleanup(setattr, root, "pointer_mask", 0x100)
+        return root
+
+    def test_typing_releases_caps_lock_and_puts_it_back(self):
+        # Measured live on two window managers: with Caps Lock on,
+        # type_text("Hello") put `hELLO` in a text field.
+        root = self._with_caps_lock_on()
+        self.gui.type_text("a")
+        keycodes = [detail for _etype, detail, _kw in self.gui._display.events]
+        a = self.gui._keycode("a")
+        self.assertEqual(keycodes, [66, 66, a, a, 66, 66])
+        self.assertTrue(root.pointer_mask & 2, "Caps Lock was not put back")
+
+    def test_caps_lock_is_put_back_when_the_typing_fails(self):
+        root = self._with_caps_lock_on()
+        with self.assertRaises(CapabilityUnsupported):
+            self.gui.type_text("a\N{SNOWMAN}")
+        self.assertTrue(root.pointer_mask & 2)
+
+    def test_typing_with_caps_lock_off_taps_no_lock_key(self):
+        self.gui.type_text("a")
+        keycodes = [detail for _etype, detail, _kw in self.gui._display.events]
+        self.assertNotIn(66, keycodes)
+
+    def test_a_caps_lock_that_will_not_release_is_refused_by_name(self):
+        self._with_caps_lock_on()
+        display = self.gui._display
+        display.lock_toggles = False
+        with self.assertRaises(CapabilityUnsupported) as raised:
+            self.gui.type_text("a")
+        self.assertIn("Caps Lock", str(raised.exception))
+        # Nothing of the text itself was typed.
+        a = self.gui._keycode("a")
+        self.assertNotIn(a, [detail for _e, detail, _kw in display.events])
+
+    def test_a_lock_with_no_key_bound_to_it_is_refused_by_name(self):
+        self._with_caps_lock_on()
+        self.gui._display.lock_keycodes = (0, 0)
+        with self.assertRaises(CapabilityUnsupported) as raised:
+            self.gui.type_text("a")
+        self.assertIn("Caps Lock", str(raised.exception))
+        self.assertEqual(list(self.gui._display.events), [])
+
+    def test_a_button_the_pointer_state_has_no_bit_for_is_refused(self):
+        # 1 << (7 + button) was applied to any number: -7 read bit 0, which
+        # is Shift. Measured live -- True while Shift was held.
+        self.gui._display.root.pointer_mask = 1  # ShiftMask
+        self.addCleanup(setattr, self.gui._display.root, "pointer_mask", 0x100)
+        for button in (-7, 0, 6, 7, 8):
+            with self.subTest(button=button), self.assertRaises(ValueError):
+                self.gui.is_button_pressed(button)
+        self.assertFalse(self.gui.is_button_pressed(1))
 
     def _core_protocol_server(self):
         """Drop XKEYBOARD, leaving the legacy core keymap semantics."""
@@ -3593,6 +3788,78 @@ class TestCapture(X11TestCase):
         with self.assertRaises(WindowNotFound):
             self.gui.capture(window=window)
 
+    def _cover_the_editor(self):
+        """Put the browser, stacked above, over the editor's right half."""
+        browser = self.gui._display.browser
+        browser._geom = (400, 0, 400, 600)
+        browser._root_pos = (400, 0)
+
+    def test_a_covered_window_without_compositing_is_refused_not_black(self):
+        # Measured live with compositing off: two thirds of the image came
+        # back solid black, with no error.
+        self._cover_the_editor()
+        window = self.gui.windows()[0]
+        with self.assertRaises(CaptureRegionUnsupported) as raised:
+            self.gui.capture(window=window)
+        self.assertIn("covered", str(raised.exception))
+        self.assertEqual(self.gui._display.editor.image_requests, [])
+
+    def test_a_covered_window_is_read_when_a_compositing_manager_runs(self):
+        self._cover_the_editor()
+        self.gui._display.selection_owners["_NET_WM_CM_S0"] = 77
+        window = self.gui.windows()[0]
+        self.assertEqual(self._decode(self._capture(window=window))[:2], (800, 600))
+
+    def test_a_covered_window_is_read_under_xwayland(self):
+        # XWayland redirects every toplevel itself, whoever owns the
+        # compositing-manager selection.
+        from pyguitest.session import SessionType
+
+        self._cover_the_editor()
+        window = self.gui.windows()[0]
+        self.gui.environment = types.SimpleNamespace(session_type=SessionType.XWAYLAND)
+        self.assertEqual(self._decode(self._capture(window=window))[:2], (800, 600))
+
+    def test_a_window_under_a_hidden_sibling_is_not_covered(self):
+        self._cover_the_editor()
+        self.gui._display.browser.mapped = False
+        window = self.gui.windows()[0]
+        self.assertEqual(self._decode(self._capture(window=window))[:2], (800, 600))
+
+    def test_a_window_stacked_above_its_neighbour_is_not_covered(self):
+        # The browser is the upper of the two; the editor under it covers
+        # nothing of it.
+        browser = self.gui._display.browser
+        browser._geom = (400, 0, 400, 600)
+        browser._root_pos = (400, 0)
+        window = self.gui.windows()[1]
+        self.assertEqual(self._decode(self._capture(window=window))[:2], (400, 600))
+
+    def test_a_window_off_the_screen_edge_without_compositing_is_refused(self):
+        # Measured live: this raised "cannot read pixels: BadMatch" typed
+        # as a window that had gone.
+        editor = self.gui._display.editor
+        editor._geom = (-50, 0, 800, 600)
+        editor._root_pos = (-50, 0)
+        window = self.gui.windows()[0]
+        with self.assertRaises(CaptureRegionUnsupported) as raised:
+            self.gui.capture(window=window)
+        self.assertIn("edge of the screen", str(raised.exception))
+        self.assertNotIsInstance(raised.exception, WindowNotFound)
+
+    def test_a_read_the_server_refuses_is_not_a_window_that_has_gone(self):
+        from Xlib import error
+
+        editor = self.gui._display.editor
+
+        def refuse(*args):
+            raise error.BadMatch("BadMatch")
+
+        editor.get_image = refuse
+        window = self.gui.windows()[0]
+        with self.assertRaises(CaptureRegionUnsupported):
+            self.gui.capture(window=window)
+
     def test_a_named_path_is_honoured_and_returned(self):
         descriptor, path = tempfile.mkstemp(suffix=".png")
         os.close(descriptor)
@@ -3656,6 +3923,9 @@ class TestCapture(X11TestCase):
         )
         # One white pixel, 16 bits: all channels at maximum.
         rows = self.gui._to_rgb_rows(b"\xff\xff", 1, 1)
+        self.assertEqual(rows[0], bytes([255, 255, 255]))
+        # And as a server really sends it, padded to a whole word.
+        rows = self.gui._to_rgb_rows(b"\xff\xff\x00\x00", 1, 1)
         self.assertEqual(rows[0], bytes([255, 255, 255]))
 
     def test_an_unsupported_pixel_size_is_refused(self):

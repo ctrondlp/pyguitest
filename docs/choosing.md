@@ -84,6 +84,7 @@ that.
 | The application's click handler, by whatever route works | `element.click()` |
 | A real pointer press on the element's rectangle | [`click_element(element)`](api.md#click_element) |
 | A press wherever the pointer already is | [`click(button)`](api.md#click) |
+| Whether a pointer press on the element would land on it | [`pointer_reaches(element)`](api.md#pointer_reaches) |
 | A double click | `element.double_click()` or [`double_click_element(element)`](api.md#double_click_element) |
 
 `element.click()` follows [`gui.click_via`](api.md#click_via): `"auto"` tries

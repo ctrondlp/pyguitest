@@ -53,6 +53,8 @@ _NUMBER = re.compile(
 _BLANKS = re.compile(r"[ \t\r\f\v]+")
 _NAMED_HASH = re.compile(r"(?:::)?[^\W\d]\w*(?:::\w+)*|\{\s*\^?\w+\s*\}")
 _NAMED_VARIABLE = re.compile(r"(?:::)?[^\W\d]\w*(?:::\w+)*|\d+|\^\w|\{\s*\^?\w+\s*\}")
+# `$$` is the process id, unless a name or a brace makes it a dereference.
+_PID_VARIABLE = re.compile(r"\$(?![\w{$:])")
 _HEREDOC = re.compile(r"""<<(~?)(?:"([^"\n]*)"|'([^'\n]*)'|([^\W\d]\w*))""")
 _FAT_COMMA = re.compile(r"\s*=>")
 _BRACE_CLOSE = re.compile(r"\s*\}")
@@ -279,7 +281,10 @@ class _Lexer:
         if named:
             self.pos = named.end()
             self._set("var")
-        elif src[after : after + 1] in _SCALAR_PUNCTUATION:
+        elif (
+            _PID_VARIABLE.match(src, after)
+            or src[after : after + 1] in _SCALAR_PUNCTUATION
+        ):
             self.pos = after + 1
             self._set("var")
         else:

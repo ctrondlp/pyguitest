@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import enum
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -67,6 +68,9 @@ class FakeEventType(enum.IntEnum):
     SEAT_ADDED = 1
     DEVICE_ADDED = 2
     DEVICE_RESUMED = 3
+    DISCONNECT = 4
+    DEVICE_REMOVED = 5
+    DEVICE_PAUSED = 6
     PONG = 90
 
 
@@ -157,7 +161,9 @@ class FakeKeymap:
         "A": (30, (42,)),  # KEY_A + KEY_LEFTSHIFT
         "!": (2, (42,)),  # KEY_1 + KEY_LEFTSHIFT
     }
-    NAMES = {"Return": (28, ()), "Shift_L": (42, ())}
+    NAMES = {"Return": (28, ()), "Shift_L": (42, ()), "KP_7": (71, (69,))}
+    # KEY_NUMLOCK: the one modifier above that locks.
+    lock_keys = frozenset({69})
 
     def __init__(self):
         self.closed = False
@@ -684,6 +690,324 @@ class TestKeyboard(unittest.TestCase):
         self.assertTrue(keymap.closed)
 
 
+class TestAHeldKeyIsNotReleasedByATapThatSharesIt(TestKeyboard):
+    """A modifier a caller is holding belongs to that caller.
+
+    Measured on a live KWin session: with `Shift_L` held by `press_key`,
+    tapping `exclam`, `a`, `b` typed `!ab` -- the tap of `!` needs Shift,
+    pressed a Shift that was already down, and then released it, ending
+    the caller's hold. Every other input backend types `!AB`.
+    """
+
+    def _keys(self):
+        return [c[1:] for c in self.keyboard.calls if c[0] == "keyboard_key"]
+
+    def test_a_shifted_tap_leaves_a_held_shift_down(self):
+        gui = self._gui(keymap=FakeKeymap())
+        gui.press_key("Shift_L")
+        gui.type_text("!")
+        gui.type_text("a")
+        gui.release_key("Shift_L")
+        self.assertEqual(
+            self._keys(),
+            [
+                (42, True),  # the caller's own Shift
+                (2, True),  # `!` -- no second Shift press
+                (2, False),  # and no release of the caller's Shift
+                (30, True),
+                (30, False),
+                (42, False),  # only the caller's release ends it
+            ],
+        )
+
+    def test_a_held_shifted_key_keeps_its_shift_through_another_tap(self):
+        # `A` down holds Shift implicitly; a `!` tapped meanwhile shares
+        # it rather than taking it away on its own release.
+        gui = self._gui(keymap=FakeKeymap())
+        gui.press_key("A")
+        gui.type_text("!")
+        gui.release_key("A")
+        self.assertEqual(
+            self._keys(),
+            [
+                (42, True),
+                (30, True),
+                (2, True),
+                (2, False),
+                (30, False),
+                (42, False),
+            ],
+        )
+
+    def test_a_shift_released_by_name_stays_down_while_a_key_needs_it(self):
+        gui = self._gui(keymap=FakeKeymap())
+        gui.press_key("A")
+        gui.press_key("Shift_L")
+        gui.release_key("Shift_L")
+        self.assertNotIn((42, False), self._keys())
+        gui.release_key("A")
+        self.assertEqual(self._keys()[-2:], [(30, False), (42, False)])
+
+    def test_nothing_stays_counted_after_plain_typing(self):
+        gui = self._gui(keymap=FakeKeymap())
+        gui.type_text("A!a")
+        self.assertEqual(gui._held, set())
+        self.assertFalse(+gui._implicit)
+
+    def test_a_locking_modifier_is_tapped_back_after_the_key(self):
+        # A keypad digit sits behind Num Lock. Holding it around the key
+        # leaves the lock toggled; the extra tap restores it, so typing a
+        # keypad digit does not flip the user's Num Lock.
+        gui = self._gui(keymap=FakeKeymap())
+        gui.press_key("KP_7")
+        gui.release_key("KP_7")
+        self.assertEqual(
+            self._keys(),
+            [
+                (69, True),
+                (71, True),
+                (71, False),
+                (69, False),
+                (69, True),  # the tap that puts the lock back
+                (69, False),
+            ],
+        )
+
+    def test_an_ordinary_modifier_is_not_tapped_again(self):
+        gui = self._gui(keymap=FakeKeymap())
+        gui.type_text("A")
+        self.assertEqual(self._keys().count((42, True)), 1)
+
+    def test_a_release_with_no_press_before_it_is_still_sent(self):
+        # A script may release what another tool pressed.
+        gui = self._gui(keymap=FakeKeymap())
+        gui.release_key("A")
+        self.assertEqual(self._keys(), [(30, False), (42, False)])
+
+
+class TestTheCompositorTakingADeviceAway(unittest.TestCase):
+    """A pause, a removal and a disconnect are refused by name.
+
+    libei drops events sent to a paused or removed device, and after a
+    disconnect, without an error. Measured on a live KWin session whose
+    connection the compositor had ended: the backend went on advertising
+    every capability, `type_text` returned normally, and nothing was
+    typed.
+    """
+
+    def _gui(self, batches):
+        ei_patcher = install_fake_ei()
+        ei_patcher.start()
+        self.addCleanup(ei_patcher.stop)
+        portal_patcher, _portal = install_fake_portal()
+        portal_patcher.start()
+        self.addCleanup(portal_patcher.stop)
+        from pyguitest.backends.eiinput import LibeiBackend
+
+        self.pointer = FakeDevice()
+        self.keyboard = FakeDevice(capabilities=FakeDeviceCapability.KEYBOARD)
+        self.sender = FakeSender(event_batches=batches(self))
+        return LibeiBackend(
+            sender=self.sender,
+            device=self.pointer,
+            keyboard=self.keyboard,
+            keymap=FakeKeymap(),
+        )
+
+    @staticmethod
+    def _one(kind, which=None):
+        def batches(case):
+            device = getattr(case, which) if which else None
+            return [[FakeEvent(kind, device=device)]]
+
+        return batches
+
+    def test_a_disconnect_withdraws_every_capability(self):
+        gui = self._gui(self._one(FakeEventType.DISCONNECT))
+        with self.assertRaises(CapabilityUnsupported) as ctx:
+            gui.type_text("a")
+        self.assertIn("ended the libei connection", str(ctx.exception))
+        self.assertEqual(self.keyboard.calls, [])
+        self.assertEqual(set(gui.capabilities), set())
+
+    def test_every_call_after_a_disconnect_names_the_reason(self):
+        gui = self._gui(self._one(FakeEventType.DISCONNECT))
+        calls = (
+            lambda: gui.move_mouse(1, 1),
+            lambda: gui.press_button(1),
+            lambda: gui.release_button(1),
+            lambda: gui.scroll(dy=1),
+            lambda: gui.press_key("Return"),
+            lambda: gui.release_key("Return"),
+            lambda: gui.type_text("a"),
+            gui.sync,
+        )
+        for call in calls:
+            with (
+                self.subTest(call=call),
+                self.assertRaises(CapabilityUnsupported) as ctx,
+            ):
+                call()
+            self.assertIn("ended the libei connection", str(ctx.exception))
+        self.assertEqual(self.pointer.calls, [])
+        self.assertEqual(self.keyboard.calls, [])
+
+    def test_a_disconnected_backend_still_closes(self):
+        gui = self._gui(self._one(FakeEventType.DISCONNECT))
+        with self.assertRaises(CapabilityUnsupported):
+            gui.move_mouse(1, 1)
+        gui.close()
+
+    def test_a_disconnect_read_while_waiting_for_a_pong_ends_the_wait(self):
+        gui = self._gui(self._one(FakeEventType.DISCONNECT))
+        with _always_ready():
+            self.assertFalse(gui.sync(timeout=30))
+        self.assertEqual(set(gui.capabilities), set())
+
+    def test_a_paused_keyboard_refuses_keys_and_still_moves_the_pointer(self):
+        gui = self._gui(self._one(FakeEventType.DEVICE_PAUSED, "keyboard"))
+        with self.assertRaises(CapabilityUnsupported) as ctx:
+            gui.type_text("a")
+        self.assertIn("paused", str(ctx.exception))
+        self.assertEqual(self.keyboard.calls, [])
+        gui.move_mouse(3, 4)
+        self.assertIn(("pointer_motion_absolute", 3, 4), self.pointer.calls)
+
+    def test_a_paused_pointer_refuses_the_pointer_and_still_types(self):
+        gui = self._gui(self._one(FakeEventType.DEVICE_PAUSED, "pointer"))
+        with self.assertRaises(CapabilityUnsupported) as ctx:
+            gui.move_mouse(3, 4)
+        self.assertIn("paused", str(ctx.exception))
+        self.assertEqual(self.pointer.calls, [])
+        gui.type_text("a")
+        self.assertIn(("keyboard_key", 30, True), self.keyboard.calls)
+
+    def test_a_resumed_device_starts_a_new_emulation_sequence(self):
+        def batches(case):
+            return [
+                [],  # the read before the first move
+                [FakeEvent(FakeEventType.DEVICE_PAUSED, device=case.pointer)],
+                [FakeEvent(FakeEventType.DEVICE_RESUMED, device=case.pointer)],
+            ]
+
+        gui = self._gui(batches)
+        gui.move_mouse(1, 1)  # starts emulating; the pause is read after it
+        gui.move_mouse(2, 2)  # the resume is read before this one
+        starts = [c for c in self.pointer.calls if c[0] == "start_emulating"]
+        self.assertEqual(len(starts), 2)
+        self.assertIn(("pointer_motion_absolute", 2, 2), self.pointer.calls)
+
+    def test_a_pause_forgets_the_keys_that_were_held(self):
+        def batches(case):
+            return [
+                [],
+                [FakeEvent(FakeEventType.DEVICE_PAUSED, device=case.keyboard)],
+                [FakeEvent(FakeEventType.DEVICE_RESUMED, device=case.keyboard)],
+            ]
+
+        gui = self._gui(batches)
+        gui.press_key("Shift_L")  # the pause is read after this press
+        gui.type_text("A")  # resumed: Shift has to be pressed again
+        keys = [c[1:] for c in self.keyboard.calls if c[0] == "keyboard_key"]
+        self.assertEqual(
+            keys, [(42, True), (42, True), (30, True), (30, False), (42, False)]
+        )
+
+    def test_a_removed_keyboard_withdraws_the_keyboard_capabilities(self):
+        gui = self._gui(self._one(FakeEventType.DEVICE_REMOVED, "keyboard"))
+        with self.assertRaises(CapabilityUnsupported):
+            gui.press_key("Return")
+        self.assertNotIn(Capability.KEY_EVENT, gui.capabilities)
+        self.assertNotIn(Capability.TEXT_ENTRY, gui.capabilities)
+        self.assertIn(Capability.POINTER_MOVE, gui.capabilities)
+
+    def test_a_replaced_pointer_is_adopted(self):
+        # Measured on KWin: a display waking removes the absolute pointer
+        # and resumes a new one. The session keeps its pointer.
+        replacement = FakeDevice()
+
+        def batches(case):
+            return [
+                [
+                    FakeEvent(FakeEventType.DEVICE_REMOVED, device=case.pointer),
+                    FakeEvent(FakeEventType.DEVICE_ADDED, device=replacement),
+                    FakeEvent(FakeEventType.DEVICE_RESUMED, device=replacement),
+                ]
+            ]
+
+        gui = self._gui(batches)
+        gui.move_mouse(5, 6)
+        self.assertEqual(self.pointer.calls, [])
+        self.assertEqual(
+            replacement.calls,
+            [("start_emulating",), ("pointer_motion_absolute", 5, 6), ("frame",)],
+        )
+        self.assertIn(Capability.POINTER_MOVE, gui.capabilities)
+
+    def test_an_absolute_pointer_replaces_a_relative_one_already_held(self):
+        absolute = FakeDevice()
+
+        def batches(case):
+            return [[FakeEvent(FakeEventType.DEVICE_RESUMED, device=absolute)]]
+
+        gui = self._gui(batches)
+        gui._device = FakeDevice(
+            capabilities=FakeDeviceCapability.BUTTON | FakeDeviceCapability.SCROLL
+        )
+        self.assertNotIn(Capability.POINTER_MOVE, gui.capabilities)
+        gui.press_button(1)  # the read before it adopts the absolute one
+        self.assertIs(gui._device, absolute)
+        self.assertIn(Capability.POINTER_MOVE, gui.capabilities)
+
+    def test_a_second_absolute_pointer_does_not_displace_the_first(self):
+        def batches(case):
+            return [[FakeEvent(FakeEventType.DEVICE_RESUMED, device=FakeDevice())]]
+
+        gui = self._gui(batches)
+        gui.move_mouse(1, 1)
+        self.assertIn(("pointer_motion_absolute", 1, 1), self.pointer.calls)
+
+    def test_a_replaced_keyboard_is_adopted_with_its_own_keymap(self):
+        replacement = FakeDevice(capabilities=FakeDeviceCapability.KEYBOARD)
+        compiled = FakeKeymap()
+
+        def batches(case):
+            return [
+                [
+                    FakeEvent(FakeEventType.DEVICE_REMOVED, device=case.keyboard),
+                    FakeEvent(FakeEventType.DEVICE_RESUMED, device=replacement),
+                ]
+            ]
+
+        gui = self._gui(batches)
+        old_keymap = gui._keymap
+        with mock.patch.object(gui, "_compile_keymap", return_value=compiled) as build:
+            gui.type_text("a")
+        build.assert_called_once_with(replacement)
+        self.assertTrue(old_keymap.closed)
+        self.assertIs(gui._keymap, compiled)
+        self.assertEqual(self.keyboard.calls, [])
+        self.assertIn(("keyboard_key", 30, True), replacement.calls)
+
+    def test_another_device_pausing_changes_nothing(self):
+        def batches(case):
+            return [[FakeEvent(FakeEventType.DEVICE_PAUSED, device=FakeDevice())]]
+
+        gui = self._gui(batches)
+        gui.type_text("a")
+        gui.move_mouse(1, 1)
+        self.assertIn(("keyboard_key", 30, True), self.keyboard.calls)
+
+    def test_the_event_types_acted_on_are_ones_libei_has(self):
+        try:
+            from libei import ei
+        except Exception:  # noqa: BLE001 - absent or unloadable: nothing to compare
+            self.skipTest("python-libei is not installed")
+        for name in FakeEventType.__members__:
+            with self.subTest(name=name):
+                self.assertIn(name, ei.EventType.__members__)
+
+
 class TestSync(unittest.TestCase):
     """sync() is a real round trip, not a sleep with better branding."""
 
@@ -1077,6 +1401,19 @@ class TestNegotiation(unittest.TestCase):
         ):
             with self.assertRaises(BackendUnavailable):
                 LibeiBackend()
+
+    def test_a_disconnect_during_negotiation_does_not_wait_out_the_timeout(self):
+        # The default timeout is left in place on purpose: only an
+        # immediate answer can pass before it.
+        session = FakeSession()
+        sender = FakeSender(event_batches=[[FakeEvent(FakeEventType.DISCONNECT)]])
+        LibeiBackend, _portal = self._backend(session=session, sender=sender)
+        started = time.monotonic()
+        with _always_ready(), self.assertRaises(BackendUnavailable) as ctx:
+            LibeiBackend()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("ended the libei connection", str(ctx.exception))
+        self.assertTrue(session.closed)
 
     def test_close_ends_the_portal_session(self):
         # Nothing closed it before this module delegated: a portal session

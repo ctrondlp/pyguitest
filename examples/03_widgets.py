@@ -21,9 +21,9 @@ gui = pyguitest.connect()
 
 if not gui.supports(Capability.ELEMENT_TREE):
     sys.exit(
-        "Element automation needs AT-SPI.\n"
-        "  sudo dnf install python3-gobject python3-pyatspi at-spi2-core\n"
-        "  pip install -e '.[atspi]'"
+        "Element automation is not available on this session.\n"
+        "Run `pyguitest doctor`: it names what is missing on this platform "
+        "and how to install it."
     )
 
 # --- what is on screen, by kind -------------------------------------------

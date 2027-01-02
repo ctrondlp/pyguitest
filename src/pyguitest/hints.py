@@ -6,7 +6,7 @@ own screenshot and input tools. An end user should not have to work out which
 package provides which, so this maps the gaps onto commands they can paste.
 
 Package names differ per distribution, so the family is detected from
-/etc/os-release. An unrecognised distribution still gets the generic advice --
+/etc/os-release. An unrecognized distribution still gets the generic advice --
 the component names, without a command.
 
 Windows is a different shape, and gets its own rows rather than a share of
@@ -31,7 +31,7 @@ import os
 import pathlib
 import sys
 import textwrap
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 from .capabilities import Capability, CapabilitySet
 from .session import (
@@ -94,7 +94,7 @@ _PACKAGES = {
     # Names verified against a live FreeBSD 15 pkg catalogue, not guessed.
     # The `py312-` prefix is not decoration: FreeBSD ports build Python
     # modules per interpreter version and only for the ports tree's default
-    # flavour, so this tracks that default and will need moving when it
+    # flavor, so this tracks that default and will need moving when it
     # does. Someone running a non-default python3 -- GhostBSD 26.1 ships
     # 3.11 against a 3.12 ports default -- installs a module their
     # interpreter cannot import, which is why `doctor` reports what it can
@@ -132,10 +132,10 @@ and `_PACKAGES` is never consulted for them.
 _DEFAULT_CAPTURE_TOOL = "gnome-screenshot"
 """Named when neither the compositor nor the distribution settles it.
 
-Only reached on an unrecognised distribution, where there is no package
+Only reached on an unrecognized distribution, where there is no package
 name to give -- so this is the tool to go looking for, not a command to
 run. Better than naming nothing at all, which is what a reader of an
-unrecognised distro used to get."""
+unrecognized distro used to get."""
 
 # os-release ID or ID_LIKE values that map onto a family above.
 _FAMILIES = {
@@ -186,7 +186,7 @@ class Hint:
         `packages` names the tool(s) to look for even when `command` is
         None -- which backend needs which tool (grim vs. xdotool vs.
         gnome-screenshot) is decided before the distro's package manager is
-        known, so this lets an unrecognised distro still get a concrete
+        known, so this lets an unrecognized distro still get a concrete
         name instead of a bare "ask your distribution".
         """
         self.component = component
@@ -216,7 +216,7 @@ def _windows_release() -> str:
     edition = _windows_edition_name(build, edition)
     if not edition:
         # The registry could not be read at all. Naming the platform is
-        # still more use than None, which a reader takes for "unrecognised
+        # still more use than None, which a reader takes for "unrecognized
         # distribution" and goes looking for a package manager for.
         edition = "Windows"
     elif not edition.startswith("Windows"):
@@ -244,7 +244,7 @@ def _macos_release() -> str:
 def detect_distro(
     os_release: str | None = None, platform: str | None = None
 ) -> str | None:
-    """Return the distribution family, or None if it is not recognised.
+    """Return the distribution family, or None if it is not recognized.
 
     Reads /etc/os-release unless `os_release` supplies its contents, which is
     how the tests drive it.
@@ -283,9 +283,9 @@ def detect_distro(
     for line in os_release.splitlines():
         key, _, value = line.partition("=")
         if key == "ID":
-            ids.extend(value.strip().strip('"').split())
+            ids.extend(value.strip().strip("\"'").split())
         elif key == "ID_LIKE":
-            likes.extend(value.strip().strip('"').split())
+            likes.extend(value.strip().strip("\"'").split())
 
     for identifier in ids + likes:
         if identifier in _FAMILIES:
@@ -373,16 +373,13 @@ def _windows_hints(environment: Environment) -> Iterator[Hint]:
         )
 
 
-def _darwin_hints(
-    environment: Environment, capabilities: CapabilitySet | None = None
-) -> Iterator[Hint]:
+def _darwin_hints(environment: Environment) -> Iterator[Hint]:
     """The gaps a macOS session can have, and what closes each one.
 
-    Four of the seven rows are permissions rather than packages, because
-    that is what macOS support is missing when it is missing: TCC has no
-    installer. The other three are the extra itself, a backend that is opt-in
-    and so has to be named before it does anything at all, and one command no
-    package manager on the platform supplies. `Hint.command` is already
+    Most rows are permissions rather than packages, because that is what
+    macOS support is missing when it is missing: TCC has no installer. The
+    others are the extra itself and one command no package manager on the
+    platform supplies. `Hint.command` is already
     `str | None`, so a row that no package can fix says so with the field it
     always had -- `installable=False`, which `advice()` renders as prose
     rather than as something to run.
@@ -400,12 +397,6 @@ def _darwin_hints(
     *binary*, and a reader who granted it to a different one -- the system
     Python, or a virtualenv that predates an upgrade -- otherwise reads the
     second prompt as "I already did this" and stops.
-
-    `capabilities` answers the one question the environment cannot: a Mac can
-    hold the PostEvent grant, have the binding installed, and still be
-    injecting nothing, because `macquartz` is `opt_in`. None means "not asked"
-    and skips that row, the way `hints_for` documents for the GNOME Shell
-    extension below.
     """
     python = sys.executable
     if not (
@@ -475,23 +466,6 @@ def _darwin_hints(
             None,
             installable=False,
         )
-    if (
-        capabilities is not None
-        and environment.has_pyobjc_quartz
-        and environment.has_post_event
-        and Capability.POINTER_MOVE not in capabilities
-    ):
-        yield Hint(
-            "macquartz",
-            "input injection that this session is not using. The PostEvent "
-            "grant is held and the binding is installed, but `macquartz` is "
-            "registered `opt_in`, so automatic composition never selects it "
-            "and a plain `connect()` injects nothing at all -- no pointer, no "
-            "keys, no text. Name it alongside the element backend: "
-            'connect(backend=["macquartz", "macos"])',
-            None,
-            installable=False,
-        )
     if not environment.image_tools:
         yield Hint(
             "ImageMagick",
@@ -513,6 +487,7 @@ def hints_for(
     capabilities: CapabilitySet | None = None,
     toolkit_accessibility: bool | None = None,
     extension_state: str | None = None,
+    a11y_bus: bool | None = None,
 ) -> Iterator[Hint]:
     """Yield a Hint for each capability the environment is missing.
 
@@ -541,27 +516,32 @@ def hints_for(
     compositor or a distribution package name. Dispatching from here keeps
     that a caller's non-question. A macOS session is answered the same way by
     `_darwin_hints`, and for a third reason: four of its rows are TCC
-    permissions and a fifth names a backend, neither of which a distribution
-    has a package name for.
-
-    `capabilities` reaches `_darwin_hints` for the reason it is read below:
-    one row there is about what this session *is* rather than about what is
-    installed, and only a live connection can say it.
+    permissions, which no distribution has a package name for.
 
     `extension_state` is `gnome_extension_state()`'s answer, passed in for the
     same purity reason as the two above -- probing it runs a subprocess. It
     only refines the window-control-extension hint (installed-but-inactive
     needs a relogin, not a reinstall); None leaves that hint's wording as it
     was.
+
+    `a11y_bus` is `backends.atspi.a11y_bus_probe()`'s answer, which runs a
+    subprocess too. False is a bus that refused the connection, which leaves
+    AT-SPI installed and every element query unsupported. None means "not
+    asked", and no hint fires for it.
     """
     from .session import SessionType
 
     if environment.session_type is SessionType.WIN32:
         return _windows_hints(environment)
     if environment.session_type is SessionType.DARWIN:
-        return _darwin_hints(environment, capabilities)
+        return _darwin_hints(environment)
     return _linux_hints(
-        environment, distro, capabilities, toolkit_accessibility, extension_state
+        environment,
+        distro,
+        capabilities,
+        toolkit_accessibility,
+        extension_state,
+        a11y_bus,
     )
 
 
@@ -620,28 +600,14 @@ def _window_control_hint(extension_state: str | None) -> Hint:
     )
 
 
-def _linux_hints(
+def _atspi_hints(
     environment: Environment,
-    distro: str | None = None,
-    capabilities: CapabilitySet | None = None,
-    toolkit_accessibility: bool | None = None,
-    extension_state: str | None = None,
+    command: Callable[[str], str | None],
+    toolkit_accessibility: bool | None,
+    a11y_bus: bool | None,
 ) -> Iterator[Hint]:
-    """Every hint that is about Linux, which is every one there used to be.
-
-    Split out of `hints_for` when Windows arrived, for two reasons: neither
-    platform's rows are then read through the other's, and nothing here has
-    to consider Windows at all -- a Windows session never reaches it.
-    """
-    from .session import Compositor, SessionType
-
-    family = _PACKAGES.get(distro or detect_distro() or "", {})
-    installer = family.get("install")
-
-    def command(component: str) -> str | None:
-        """The install command for a component, or None if this family has none."""
-        packages = family.get(component)
-        return f"{installer} {packages}" if installer and packages else None
+    """The one row about AT-SPI: missing, unreachable, or off for GTK on KDE."""
+    from .session import Compositor
 
     if not environment.can_use_atspi:
         yield Hint(
@@ -650,9 +616,25 @@ def _linux_hints(
             "backend that works on GNOME",
             command("atspi"),
             # Upstream project names rather than package names: on an
-            # unrecognised distribution these are what to search that
+            # unrecognized distribution these are what to search that
             # distribution's own repository for.
             packages="PyGObject, pyatspi, at-spi2-core",
+        )
+    elif a11y_bus is False:
+        # Installed, and no use. Before this row `doctor` listed at-spi among
+        # the mechanisms and named nothing missing, on a session where
+        # connect() had dropped the backend. Measured on GNOME: the bus's
+        # socket file was gone while its launcher went on handing out the
+        # address. A fresh login rather than a restarted launcher, because
+        # what is already running stays attached to the old bus.
+        yield Hint(
+            "the accessibility bus",
+            "AT-SPI is installed, but its bus refuses connections, so no "
+            "element can be found in this session. Log out and back in to "
+            "start a new one; the `a11y bus` line of `pyguitest debug` has "
+            "the details",
+            None,
+            installable=False,
         )
     elif environment.compositor is Compositor.KWIN and toolkit_accessibility is False:
         # Scoped to KWin on purpose, and narrowly. The setting being off is
@@ -678,6 +660,33 @@ def _linux_hints(
             "nothing else reports a problem",
             f"gsettings set {_INTERFACE_SCHEMA} {_TOOLKIT_ACCESSIBILITY_KEY} true",
         )
+
+
+def _linux_hints(
+    environment: Environment,
+    distro: str | None = None,
+    capabilities: CapabilitySet | None = None,
+    toolkit_accessibility: bool | None = None,
+    extension_state: str | None = None,
+    a11y_bus: bool | None = None,
+) -> Iterator[Hint]:
+    """Every hint that is about Linux, which is every one there used to be.
+
+    Split out of `hints_for` when Windows arrived, for two reasons: neither
+    platform's rows are then read through the other's, and nothing here has
+    to consider Windows at all -- a Windows session never reaches it.
+    """
+    from .session import Compositor, SessionType
+
+    family = _PACKAGES.get(distro or detect_distro() or "", {})
+    installer = family.get("install")
+
+    def command(component: str) -> str | None:
+        """The install command for a component, or None if this family has none."""
+        packages = family.get(component)
+        return f"{installer} {packages}" if installer and packages else None
+
+    yield from _atspi_hints(environment, command, toolkit_accessibility, a11y_bus)
     # X11Backend is the only backend that serves any of tier 6 -- it needs a
     # real X11 connection, which XWayland still carries even though the
     # session is otherwise native Wayland. On a session with no X11
@@ -797,14 +806,17 @@ def _linux_hints(
                 f"{installer} {clipboard_package}" if installer else None,
                 packages=clipboard_package,
             )
-    uinput_usable = environment.uinput_writable and environment.has_evdev
+    # Or python-xlib, which drives XTest in-process as xdotool does.
+    injects_in_process = (environment.uinput_writable and environment.has_evdev) or (
+        environment.has_xlib and environment.session_type is SessionType.X11
+    )
     # A family that names no input packages at all is saying this
     # distribution ships none -- measured on KaOS, which has neither
     # wtype, xdotool, ydotool nor evdev in any repository. The branches
     # below still name the right *tool* for the session, because that is
     # what a reader goes looking for, but offering an install command for a
     # package the repository has not got reads as authoritative and wastes
-    # their time. Distinguished from an *unrecognised* distribution, where
+    # their time. Distinguished from an *unrecognized* distribution, where
     # `family` is empty and there is simply nothing known either way.
     packages_no_input_tool = "input" in family and not family["input"]
     # ydotool is ranked last in tools.py precisely because it is
@@ -830,7 +842,7 @@ def _linux_hints(
         input_package = "wtype"
         ydotool_is_last_resort = False
     else:
-        # Same fallback as capture: on an unrecognised distribution
+        # Same fallback as capture: on an unrecognized distribution
         # there is no package name to give, but ydotool is still the
         # tool to go looking for -- naming it beats naming nothing.
         input_package = family.get("input") or "ydotool"
@@ -853,7 +865,7 @@ def _linux_hints(
         if ydotool_is_last_resort
         else input_package in environment.input_tools
     )
-    if not already_adequate and not uinput_usable:
+    if not already_adequate and not injects_in_process:
         input_command = (
             f"{installer} {input_package}"
             if installer and input_package and not packages_no_input_tool
@@ -935,11 +947,12 @@ def advice(
     toolkit_accessibility: bool | None = None,
     extension_state: str | None = None,
     hints: Iterable[Hint] | None = None,
+    a11y_bus: bool | None = None,
 ) -> str:
     """Render the hints as text, or say that nothing is missing.
 
-    `toolkit_accessibility` and `extension_state` are threaded through rather
-    than probed -- see hints_for.
+    `toolkit_accessibility`, `extension_state` and `a11y_bus` are threaded
+    through rather than probed -- see hints_for.
 
     `hints` hands over an already-computed `hints_for(...)` result and skips
     probing again. The bare `pyguitest` report gates its hints section on
@@ -960,6 +973,7 @@ def advice(
                 capabilities=capabilities,
                 toolkit_accessibility=toolkit_accessibility,
                 extension_state=extension_state,
+                a11y_bus=a11y_bus,
             )
         )
     )

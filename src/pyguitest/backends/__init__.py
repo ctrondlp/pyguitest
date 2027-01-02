@@ -222,7 +222,49 @@ def _build_named(environment, names, options):
     return built
 
 
-def _auto_build(name, factory, environment):
+def _auto_options(options):
+    """`options` for automatic composition, keyed by registered backend name.
+
+    With no backend named, `backend_options` can only be the keyed form:
+    there is no single backend for a flat dict to belong to. It used to be
+    dropped whole on this path -- `select` read it only when a backend was
+    named -- so `connect(backend_options={"atspi": {"call_timeout": 45}})`,
+    the call `docs/troubleshooting.md` prescribes, changed nothing and said
+    nothing. Each entry now reaches its backend's factory.
+
+    Two mistakes are refused rather than ignored. A key that is no
+    registered backend is a typo. A key naming an `opt_in` backend asks
+    for something automatic composition never builds -- that is what
+    opt-in means -- so the options could not take effect; such a backend
+    has to be named in `backend=`.
+
+    An entry for a backend that is registered but does not apply to this
+    desktop is not a mistake: one script runs on several desktops, and
+    `{"atspi": ...}` on Windows configures a member that session simply
+    does not have.
+    """
+    if not options:
+        return {}
+    registered = {name: opt_in for _, name, _, opt_in in _REGISTRY}
+    unknown = [key for key in options if key not in registered]
+    if unknown:
+        raise ValueError(
+            f"backend_options names {', '.join(map(repr, unknown))}, which "
+            f"{'is' if len(unknown) == 1 else 'are'} not a registered "
+            "backend. With no backend named, options are keyed by backend "
+            'name: {"atspi": {"call_timeout": 45}}'
+        )
+    opt_in = [key for key in options if registered[key]]
+    if opt_in:
+        raise ValueError(
+            f"backend_options names {', '.join(map(repr, opt_in))}, which "
+            "automatic composition never builds; name it in `backend=` to "
+            "opt in, alongside the others the session needs"
+        )
+    return {name: dict(value or {}) for name, value in options.items()}
+
+
+def _auto_build(name, factory, environment, options=None):
     """Build via `factory` for automatic composition, or None if it fails.
 
     The counterpart to `_build_named` not catching: this is the one place
@@ -243,7 +285,7 @@ def _auto_build(name, factory, environment):
     has no answer without it.
     """
     try:
-        built = factory(environment)
+        built = factory(environment, **(options or {}))
     except BackendUnavailable as exc:
         _logger.debug("backend %r declined: %s", name, exc)
         return None
@@ -271,10 +313,12 @@ def select(environment, name=None, options=None):
     A named backend that cannot build raises rather than being skipped --
     see `_build_named`. `options` is forwarded to the factories as keyword
     arguments: a flat dict for a single name, keyed by backend name for
-    several (see `_named_options`). Not every factory accepts extras --
-    passing options a factory has no parameter for is a TypeError, which is
-    the right outcome, since the alternative is silently ignoring what the
-    caller asked for.
+    several (see `_named_options`) and for automatic composition (see
+    `_auto_options`). Not every factory accepts extras -- passing options a
+    factory has no parameter for is a TypeError, which is the right
+    outcome, since the alternative is silently ignoring what the caller
+    asked for. `tests/test_backends.py` holds every registered factory to
+    that: none may take `**options` and drop what it does not recognize.
     """
     if isinstance(name, str):
         _logger.debug("connecting named backend %r", name)
@@ -301,10 +345,11 @@ def select(environment, name=None, options=None):
     # covers a desktop, and each contributes the capabilities the others
     # lack. An opt-in factory is skipped here specifically so a plain
     # connect() can never trigger its side effect unasked.
+    keyed = _auto_options(options)
     members = [
         b
         for b in (
-            _auto_build(name, f, environment)
+            _auto_build(name, f, environment, keyed.get(name))
             for _, name, f, opt_in in _REGISTRY
             if not opt_in
         )
@@ -324,13 +369,19 @@ def select(environment, name=None, options=None):
     return NullBackend(reason)
 
 
-def _atspi_factory(environment):
+def _atspi_factory(environment, call_timeout=None):
     """Build the AT-SPI backend, or None when dogtail is unavailable.
 
     AT-SPI leads: it needs neither geometry nor injection permission, and
     behaves identically under X11 and Wayland. Construction can still raise
     `BackendUnavailable` for a reason `available()` cannot see -- see
     `register`'s docstring on what happens to that.
+
+    `call_timeout` is `AtspiBackend`'s own budget for a single AT-SPI call,
+    reachable as `backend_options={"atspi": {"call_timeout": 45}}`. The
+    constructor documented that spelling while this factory took no
+    options at all, so it raised TypeError with `atspi` named and was
+    dropped unread without.
     """
     if not _atspi.available() and _atspi.a11y_bus_reachable():
         return None
@@ -342,7 +393,9 @@ def _atspi_factory(environment):
     # registry's generic "cannot drive this session"; constructing is what
     # raises it. Automatic composition is unaffected either way: _auto_build
     # folds a raise and a None together.
-    return _atspi.AtspiBackend(environment)
+    if call_timeout is None:
+        return _atspi.AtspiBackend(environment)
+    return _atspi.AtspiBackend(environment, call_timeout=call_timeout)
 
 
 register(_atspi_factory, "atspi", priority=90)
@@ -599,7 +652,7 @@ def _kscreen_size():
     rectangle from `kscreen-doctor --json`'s `pos`, `size` and `scale` --
     the same reader `screens()` and `desktop_region()` rest on, measured
     against KWin's own layout rounding (see kscreen.py). This used to
-    regex-scrape the colour-coded human listing of `kscreen-doctor -o`
+    regex-scrape the color-coded human listing of `kscreen-doctor -o`
     instead, on the belief the logical rect was printed nowhere else;
     kscreen.py has since traced the JSON's fields to the same quantities
     and does the arithmetic once. Two parallel readers of the same tool
@@ -1026,7 +1079,7 @@ register(_kscreen_factory, "kscreen", priority=56)
 register(_image_factory, "imagesearch", priority=55)
 
 
-def _x11_factory(environment, **options):
+def _x11_factory(environment, display_name=None):
     """X11: the only backend serving tier-6, and the only route to the BSDs.
 
     Registered below the Wayland-native backends so a Wayland session prefers
@@ -1041,15 +1094,29 @@ def _x11_factory(environment, **options):
     driving a server other than the ambient one -- a nested or virtual X
     server, or a recorder capturing one display while the session runs on
     another.
+
+    It is the only option, and a named parameter rather than `**options`
+    read with `.get`: that shape accepted anything, so `{"display": ":99"}`
+    -- one word off -- was discarded and the session quietly drove the
+    ambient `$DISPLAY` instead of the server asked for.
+
+    A caller who names a display is not asking about the ambient session,
+    so the session-type gate does not apply to them: a headless login has
+    no `$DISPLAY` and detects as neither X11 nor XWayland, and that is
+    exactly where a virtual X server gets driven. Whether the named
+    display answers is then the constructor's to report.
     """
     from ..session import SessionType
     from . import x11 as _x11
 
-    if environment.session_type not in (SessionType.X11, SessionType.XWAYLAND):
+    if display_name is None and environment.session_type not in (
+        SessionType.X11,
+        SessionType.XWAYLAND,
+    ):
         return None
     if not _x11.available():
         return None
-    return _x11.X11Backend(environment, display_name=options.get("display_name"))
+    return _x11.X11Backend(environment, display_name=display_name)
 
 
 register(_x11_factory, "x11", priority=40)
@@ -1139,7 +1206,7 @@ def _portalcapture_factory(environment, **options):
 register(_portalcapture_factory, "portalcapture", priority=58, opt_in=True)
 
 
-def _win32_factory(environment, **options):
+def _win32_factory(environment):
     """Build the in-process Windows backend, or None off Windows.
 
     `available()` is the whole gate, and it is False on every host without
@@ -1173,7 +1240,7 @@ def _win32_factory(environment, **options):
 register(_win32_factory, "win32", priority=70)
 
 
-def _uia_factory(environment, **options):
+def _uia_factory(environment):
     """Build the UI Automation element backend, or None where it is unreachable.
 
     `available()` is a type-library load, and it is False on every host without

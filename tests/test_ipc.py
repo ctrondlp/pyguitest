@@ -52,6 +52,23 @@ class TestSwayFraming(unittest.TestCase):
         self.addCleanup(self.server.close)
         self.addCleanup(self.ipc.close)
 
+    def test_a_title_that_is_not_utf8_does_not_cost_the_reply(self):
+        body = b'{"name": "caf\xe9"}'
+        self.server.sendall(MAGIC + HEADER.pack(len(body), ipc.GET_TREE) + body)
+        self.assertEqual(self.ipc.get_tree(), {"name": "caf\ufffd"})
+
+    def test_a_reply_that_is_not_json_is_an_oserror_every_time(self):
+        # It was recorded as a reply still to come, and the next one was
+        # thrown away in its place: that call then waited for its timeout.
+        body = b"not json"
+        self.server.sendall(MAGIC + HEADER.pack(len(body), ipc.GET_TREE) + body)
+        with self.assertRaises(OSError) as caught:
+            self.ipc.get_tree()
+        self.assertIn("not JSON", str(caught.exception))
+        self.server.sendall(frame({}, ipc.GET_TREE))
+        with self.assertRaises(OSError):
+            self.ipc.get_tree()
+
     def test_a_timed_out_requests_reply_is_not_handed_to_its_retry(self):
         """CodeRabbit caught this: type matching cannot skip a same-type frame.
 

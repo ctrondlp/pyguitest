@@ -128,12 +128,18 @@ class TestInspectCommand(unittest.TestCase):
         self.assertIn("New Document (Draft", str(caught.exception))
 
     def test_missing_capability_prints_advice_and_fails(self):
-        gui = _FakeGui(supports_element_tree=False)
+        # On stderr: `inspect --json > tree.json` must not fill the file with
+        # install advice.
+        for argv in (["inspect"], ["inspect", "--json"]):
+            with (
+                self.subTest(argv=argv),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                code, text = _run(argv, _FakeGui(supports_element_tree=False))
 
-        code, text = _run(["inspect"], gui)
-
-        self.assertEqual(code, 1)
-        self.assertTrue(text.strip())  # advice() produced something to read
+                self.assertEqual(code, 1)
+                self.assertEqual(text, "")
+                self.assertTrue(errors.getvalue().strip())
 
 
 if __name__ == "__main__":

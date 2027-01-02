@@ -53,8 +53,10 @@ Gio, so portal access needs no separate D-Bus library.
 
 ### Input via command-line tools, not bindings
 
-The Python libei bindings that exist are hobby projects, so there is no
-maintained library to adopt. `wdotool` is the right shape instead: it speaks
+When this was decided the Python libei bindings that existed were hobby
+projects, with no maintained library to adopt. That has changed: `python-libei`
+is maintained, and the opt-in `eiinput` backend uses it. The default is still a
+command-line tool, and `wdotool` is the right shape for it: it speaks
 libei through the RemoteDesktop portal with a wlr virtual-device fallback,
 which is exactly the mechanism ranking the audit arrived at — and using it
 costs no Python dependency.

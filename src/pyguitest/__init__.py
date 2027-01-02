@@ -33,6 +33,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -42,7 +43,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 from . import backends, compat, inspect, macapp, winapp
 from .app import Application
 from .backends import Element, GUIBackend, ImageMatch, NullBackend, Screen, Window
-from .backends.base import CLICK_ROUTES, matches_text
+from .backends.base import CLICK_ROUTES, matches_text, rect_contains
 from .backends.composite import CaptureFallbackWarning
 from .backends.cosmic import HandshakeRefusalWarning
 from .backends.input import KeymapWarning
@@ -99,7 +100,7 @@ _ROLE_NAMES = spellings(
 )
 """Every role name `Role` lists, in each spelling at-spi2 gives it."""
 
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 
 __all__ = [
     "connect",
@@ -173,7 +174,7 @@ def quote_for_type(text: str | None) -> str | None:
     *two* Returns per break (`"a\r\nb"` arrives as a, Enter, Enter, b) and
     a tab arrives as a focus change rather than as whitespace.
 
-    Normalise the line endings to LF before calling this, and note that
+    Normalize the line endings to LF before calling this, and note that
     type_text is not the way around it. Where a control character is a
     command rather than text -- `_CONTROL_VK` on win32, `_CONTROL_KEYSYMS`
     on x11 and the portal -- it sends `\r` and `\n` as Enter too, so CRLF
@@ -181,7 +182,7 @@ def quote_for_type(text: str | None) -> str | None:
     character it is (`CGEventKeyboardSetUnicodeString`), and what the
     target makes of a bare carriage return is then its decision rather
     than the package's. No route collapses a CRLF into one break;
-    normalising first is the fix.
+    normalizing first is the fix.
 
     The second, deliberately kept from upstream: `&` (AltGr) is not
     escaped, so a `&` in `text` is read as the modifier. `{&}` is the literal
@@ -280,6 +281,35 @@ checks the current state again. See `Session._in_event_slices`."""
 
 _PS_TIMEOUT = 5
 """Seconds to allow `ps`. Bounded because it backs a polling loop."""
+
+
+_MODIFIER_KEY = re.compile(
+    r"(?:KEY_)?(?:"
+    r"(?:control|ctrl|shift|alt|meta|super|hyper|logo|win)(?:_?[lr])?"
+    r"|(?:left|right)(?:ctrl|shift|alt|meta)"
+    r"|iso_level[35]_shift|mode_switch|altgr"
+    r"|caps_?lock|num_?lock|shift_lock"
+    # ydotool's names are evdev codes: both Ctrl, Shift, Alt and Meta keys,
+    # Caps Lock and Num Lock.
+    r"|29|97|42|54|56|100|125|126|58|69"
+    r")",
+    re.IGNORECASE,
+)
+"""A key name that changes the modifier state, in any transport's spelling."""
+
+_KWIN_MODIFIER_GAP = 0.03
+"""Seconds KWin is given to deliver a key before a modifier may follow it.
+
+With an input-method service running -- Plasma starts its on-screen
+keyboard as one -- KWin on Wayland hands each ordinary key to that process,
+which passes it on to the application, while a change of modifiers goes to
+the application directly. So a modifier sent straight after a key arrives
+first: `hello` followed by Ctrl was read as five Ctrl chords, and a Ctrl
+released straight after its key had already gone when the key arrived.
+Neither path acknowledges delivery, so there is nothing to wait on but
+time. Measured on KWin 6.6.4: wrong nearly every time with no gap, and
+never from 2 ms up. The rest is margin for a loaded machine.
+"""
 
 
 def _title_pattern(title: str | re.Pattern[str]) -> re.Pattern[str]:
@@ -421,7 +451,7 @@ def _process_table() -> dict[int, str]:
     running -- the token being searched for sat at the end of the line, past
     where the cut fell. The doubled flag is the BSD spelling for "as many
     columns as it takes", and it lifts the cap whatever the window says;
-    procps honours it too, so this is still one call covering every platform
+    procps honors it too, so this is still one call covering every platform
     that reaches it -- Linux takes the /proc route above and never gets
     here.
     """
@@ -441,6 +471,33 @@ def _process_table() -> dict[int, str]:
         if pid.isdigit():
             table[int(pid)] = args.strip()
     return table
+
+
+def _parent_pid(pid: int) -> int | None:
+    """`pid`'s parent, or None where it has gone or cannot be read."""
+    if _have_proc():
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                # After the last ")": the name in the parentheses is free text.
+                return int(handle.read().rpartition(b")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    result = _ps("-o", "ppid=", "-p", str(pid))
+    try:
+        return int(result.stdout) if result is not None else None
+    except ValueError:
+        return None
+
+
+def _own_lineage() -> set[int]:
+    """This process and everything that started it."""
+    pid: int | None = os.getppid()
+    lineage = {os.getpid()}
+    while pid and pid not in lineage:
+        lineage.add(pid)
+        # Windows has neither /proc nor ps, and reuses a dead parent's pid.
+        pid = None if _platform() == "win32" else _parent_pid(pid)
+    return lineage
 
 
 def _parse_cpu_time(text: str) -> tuple[float, float]:
@@ -760,7 +817,7 @@ def _process_cpu_seconds(pid: int) -> tuple[float, float] | None:
 def _natural_profile(fraction: float) -> float:
     """Minimum-jerk progress: a speed ramp, as a distance fraction.
 
-    f(u) = 10u^3 - 15u^4 + 6u^5 -- the polynomial minimising the integral of
+    f(u) = 10u^3 - 15u^4 + 6u^5 -- the polynomial minimizing the integral of
     squared jerk (Flash & Hogan, 1985), which is the standard description of
     one aimed movement. Its derivative is 30u^2(1-u)^2, so speed starts and
     ends at zero and peaks in the middle: the smooth ramp up and back down
@@ -901,7 +958,7 @@ hands alternate than when one hand does both keys, slower again when one
 *finger* does both, and fastest of all on a doubled letter, where the finger
 is already on the key (Salthouse, 1986, reviewing the digraph literature).
 The ratios are plausible rather than measured, and deliberately so: the
-caller normalises the whole set to the duration it asked for, so only their
+caller normalizes the whole set to the duration it asked for, so only their
 order and rough spacing survive into the rhythm. Getting the order right is
 what makes a word feel typed; getting 1.6 exactly right would change nothing
 a viewer could see.
@@ -917,7 +974,7 @@ _CONTEXT = {
 }
 """The pauses that come from the text rather than from the fingers.
 
-Also published behaviour, and the half of the rhythm a viewer actually reads:
+Also published behavior, and the half of the rhythm a viewer actually reads:
 typing is bursty, the bursts end at word and clause boundaries, and a
 sentence boundary is the longest pause in ordinary prose. `shift` is the
 coordination cost of a modifier, which is why a capital letter lands slightly
@@ -988,26 +1045,26 @@ _FINGERS = _finger_map()
 """char -> finger code, left hand negative, thumb 0. See _finger_map."""
 
 
-def _neighbour_map() -> dict[str, str]:
+def _neighbor_map() -> dict[str, str]:
     """Build the character -> keys-either-side table, once, at import.
 
-    The row neighbours, which is where a slip of one key goes. Row-adjacent
+    The row neighbors, which is where a slip of one key goes. Row-adjacent
     only: the keys above and below are a reach the hand does not make by
     accident nearly as often, and including them would make a modelled typo
-    less recognisable as one rather than more.
+    less recognizable as one rather than more.
     """
-    neighbours: dict[str, str] = {}
+    neighbors: dict[str, str] = {}
     for row in _KEY_ROWS:
         for column, char in enumerate(row):
             sides = row[max(0, column - 1) : column] + row[column + 1 : column + 2]
-            neighbours[char] = sides
+            neighbors[char] = sides
             if char.isalpha():
-                neighbours[char.upper()] = sides.upper()
-    return neighbours
+                neighbors[char.upper()] = sides.upper()
+    return neighbors
 
 
-_NEIGHBOURS = _neighbour_map()
-"""char -> the characters either side of it in its row. See _neighbour_map."""
+_NEIGHBORS = _neighbor_map()
+"""char -> the characters either side of it in its row. See _neighbor_map."""
 
 
 def _text_seed(text: str) -> int:
@@ -1084,7 +1141,7 @@ def _rate_swell(rng: random.Random, amount: float, count: int) -> list[float]:
     same ratio instead of taking a gap negative at the bottom of a deep
     swell.
 
-    The caller normalises these away in aggregate, which is the point: the
+    The caller normalizes these away in aggregate, which is the point: the
     *mean* rate stays the one that was asked for while the instantaneous rate
     moves around it.
     """
@@ -1135,7 +1192,7 @@ def _slip(char: str, rng: random.Random) -> str | None:
     letter, a newline -- so the caller types it correctly rather than
     substituting something arbitrary for it.
     """
-    options = _NEIGHBOURS.get(char)
+    options = _NEIGHBORS.get(char)
     if not options:
         return None
     # int(random() * n) rather than randrange(n): random() is the one stream
@@ -1311,6 +1368,14 @@ class Session:
         # the only one available. It tracks what was *sent*, so a hand on the
         # physical mouse invalidates it; pass start= when that is a risk.
         self._pointer: tuple[int, int] | None = None
+        # See _KWIN_MODIFIER_GAP. Zero on every other desktop, which
+        # delivers keys and modifiers by the one route, in order.
+        self._modifier_gap = (
+            _KWIN_MODIFIER_GAP
+            if environment.compositor is Compositor.KWIN and environment.wayland_display
+            else 0.0
+        )
+        self._key_sent_at: float | None = None
 
     @property
     def click_via(self) -> str:
@@ -1527,7 +1592,7 @@ class Session:
         window up, `terminate()` touching nothing) -- a stub cannot be
         told from a real program until it has already exited, so launch
         packaged applications by AUMID instead. `pyguitest.winapp`
-        carries the mechanism and two platform behaviours to know. A
+        carries the mechanism and two platform behaviors to know. A
         single-instance packaged app that is *already running* is
         reactivated rather than launched, and this API, unlike macOS's,
         cannot force a fresh instance -- so that case raises rather than
@@ -1620,7 +1685,7 @@ class Session:
         lifecycle calls on it. This one is for the command that finishes --
         a fixture script, a `git` call, a file conversion.
 
-        Same shell and `env=` behaviour as :meth:`start_app`: a string runs
+        Same shell and `env=` behavior as :meth:`start_app`: a string runs
         through the shell, and `env=` replaces rather than extends the
         environment. `**kwargs` go to `subprocess.run`.
         """
@@ -1651,6 +1716,35 @@ class Session:
         """Pause for `event_delay` after an input event."""
         if self.event_delay:
             time.sleep(self.event_delay)
+
+    def _send_key(self, send: Callable[[str], None], key: str) -> None:
+        """Press or release `key` through `send`, in order with what came before.
+
+        See `_KWIN_MODIFIER_GAP`: a modifier waits out whatever is left of
+        the gap since the last ordinary key, and nothing else waits at all.
+        """
+        if not self._modifier_gap:
+            send(key)
+            return
+        if _MODIFIER_KEY.fullmatch(key):
+            if self._key_sent_at is not None:
+                due = self._key_sent_at + self._modifier_gap
+                remaining = due - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+            send(key)
+            return
+        try:
+            send(key)
+        finally:
+            self._key_sent_at = time.monotonic()
+
+    def _type(self, text: str, delay: float, **kwargs: Any) -> None:
+        """Type `text` through the backend, as `_send_key` sends a key."""
+        try:
+            self.backend.type_text(text, delay=delay, **kwargs)
+        finally:
+            self._key_sent_at = time.monotonic()
 
     def move_mouse(self, x: int, y: int, screen: int = 0) -> None:
         """Move the pointer to an absolute position.
@@ -1734,7 +1828,7 @@ class Session:
         self._after_event()
 
     def _element_center(self, element: Element, verb: str) -> tuple[int, int]:
-        """The screen centre of an element's rectangle, read fresh each call.
+        """The screen center of an element's rectangle, read fresh each call.
 
         The shared core of the element-targeted pointer gestures: the
         element stays the locator -- its rectangle is read now rather than
@@ -2048,7 +2142,7 @@ class Session:
 
         By distance rather than per leg, so a route whose legs differ in
         length holds one speed throughout instead of crawling over the short
-        one -- speed is exactly what a flick or a gesture recogniser reads.
+        one -- speed is exactly what a flick or a gesture recognizer reads.
         The last point is always `end` exactly, whatever the arithmetic did
         on the way.
         """
@@ -2103,6 +2197,25 @@ class Session:
                 remaining = began + duration * index / len(path) - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
+
+    def _within_desktop(
+        self, point: tuple[int, int], target: tuple[int, int]
+    ) -> tuple[int, int]:
+        """`point`, moved onto the desktop where its bounds are known.
+
+        `target` is the point the caller really asked for; bounds that do not
+        contain that one are not this desktop's, and are left out of it.
+        """
+        region = self._desktop_region()
+        if region is None or not self.backend.desktop_region_spans_desktop:
+            return point
+        if not rect_contains(region, *target):
+            return point
+        left, top, width, height = region
+        return (
+            min(max(point[0], left), left + width - 1),
+            min(max(point[1], top), top + height - 1),
+        )
 
     def _natural_leg(
         self,
@@ -2171,7 +2284,7 @@ class Session:
         everything that watches the pointer on its way: drag-and-drop only
         arms once motion crosses a threshold with a button down, hover
         reveals and tooltips need enter/leave crossings, kinetic scrolling
-        and gesture recognisers read velocity off event timestamps, and hot
+        and gesture recognizers read velocity off event timestamps, and hot
         corners fire on approach rather than arrival.
 
         The route is straight unless `via` names waypoints, and the useful
@@ -2298,7 +2411,7 @@ class Session:
           constant speed reads as a script however good the click is.
 
         What "like a hand" means here is four things, each a published
-        behaviour rather than a taste:
+        behavior rather than a taste:
 
         * a **speed ramp** -- minimum-jerk, accelerating out of the start and
           decelerating into the target (see _natural_profile);
@@ -2307,7 +2420,7 @@ class Session:
           line would corner;
         * a **drift** -- `wobble` pixels of slow seeded sway across the path;
         * an **overshoot and correction** -- `overshoot` as a fraction of the
-          last leg, which is the most recognisable part of a fast aim.
+          last leg, which is the most recognizable part of a fast aim.
 
         `via` are waypoints, as in glide(), with one difference: this lands on
         each of them, where glide passes through at whatever distance-spacing
@@ -2405,6 +2518,9 @@ class Session:
                     round(b[0] + (b[0] - a[0]) * overshoot),
                     round(b[1] + (b[1] - a[1]) * overshoot),
                 )
+                # A target near an edge would be overshot off the desktop,
+                # where some transports refuse a point.
+                aim = self._within_desktop(aim, b)
                 aimed_past = aim if aim != b else None
             path.extend(self._natural_leg(a, aim, shares[index], arc, wobble, rng))
         if aimed_past is not None:
@@ -2559,7 +2675,7 @@ class Session:
         action needs a transport that delivers holds immediately:
         connect(backend="pointer") serves both halves.
         """
-        self.backend.press_key(key)
+        self._send_key(self.backend.press_key, key)
         self._after_event()
 
     def release_key(self, key: str) -> None:
@@ -2572,7 +2688,7 @@ class Session:
         press_key with this under try/finally, or let send_keys do the
         pairing.
         """
-        self.backend.release_key(key)
+        self._send_key(self.backend.release_key, key)
         self._after_event()
 
     def tap_key(self, key: str) -> None:
@@ -2608,6 +2724,12 @@ class Session:
         see send_keys; for text containing its `^%+#&{}~` metacharacters,
         see quote_for_type.
 
+        `event_delay` is charged once, after the text. The last keys may still
+        be on their way when this returns, and an accessible call does not
+        queue behind them: with no delay, an `Element.focus()` straight after
+        moved focus before the text had arrived, measured on GNOME, KWin and
+        Hyprland.
+
         `**kwargs` reach the backend: `allow_keymap_unsafe=False` refuses to
         type through a scancode-injecting backend (uinput, ydotool) that
         cannot know the active layout, rather than typing the wrong
@@ -2626,7 +2748,8 @@ class Session:
         the active layout decide what actually arrives.
         """
         delay = self.key_delay if delay is None else delay
-        self.backend.type_text(text, delay=delay, **kwargs)
+        self._type(text, delay, **kwargs)
+        self._after_event()
 
     def _check_natural_typing(
         self,
@@ -2724,7 +2847,7 @@ class Session:
           screen recording, a film or TV insert -- where perfectly even
           keystrokes read as a script however good the text is.
 
-        Five things make it look typed, and each is a published behaviour
+        Five things make it look typed, and each is a published behavior
         rather than a taste:
 
         * a **rate** -- `wpm` in words per minute, five characters to the
@@ -2739,9 +2862,9 @@ class Session:
         * a **jitter** -- lognormal scatter on each individual gap
           (_keystroke_jitter);
         * **typos and corrections** -- `typos` as a per-character
-          probability of hitting a neighbouring key, noticing, pressing
+          probability of hitting a neighboring key, noticing, pressing
           Backspace and typing the right one. The counterpart of
-          move_mouse_naturally's overshoot, and the most recognisable human
+          move_mouse_naturally's overshoot, and the most recognizable human
           artifact there is.
 
         **`typos` defaults to 0.0, and that asymmetry with `overshoot` is
@@ -2870,7 +2993,7 @@ class Session:
             # per keystroke, and this method's schedule is already the timing.
             if stroke.correction:
                 try:
-                    self.backend.press_key(backspace)
+                    self._send_key(self.backend.press_key, backspace)
                 except BaseException:
                     # Same shape as drag's unwind, for the same reasons: a
                     # press can fail *after* its key-down went out (x11
@@ -2883,11 +3006,11 @@ class Session:
                     # first. A release for a press that never emitted is a
                     # no-op at the server, so the pairing costs nothing.
                     with contextlib.suppress(Exception):
-                        self.backend.release_key(backspace)
+                        self._send_key(self.backend.release_key, backspace)
                     raise
-                self.backend.release_key(backspace)
+                self._send_key(self.backend.release_key, backspace)
             else:
-                self.backend.type_text(stroke.char, delay=0.0, **kwargs)
+                self._type(stroke.char, 0.0, **kwargs)
 
     def send_keys(self, keys: str) -> None:
         r"""Send literal text and key combinations in one string.
@@ -2925,7 +3048,10 @@ class Session:
         `{PAUSE n}` waits n milliseconds, and **the number is required**:
         `{PAUSE}` and `{PAUSE TAB}` both raise ValueError rather than
         silently waiting for nothing. `{PAUSE 0}` is a legal no-op. PAUSE
-        may share a brace with keys, as in `{TAB PAUSE 100}`.
+        may share a brace with keys, as in `{TAB PAUSE 100}`. The word is
+        taken whatever its case, so the Pause *key* is spelled `{PAU}` --
+        `^({PAU})` for Ctrl+Pause -- since `{Pause}` can only ever mean the
+        wait.
 
         A repeat count works on any key or literal character -- `{a 3}`
         types `aaa` -- and must be positive: `{a 0}` and `{a -1}` both
@@ -2986,7 +3112,7 @@ class Session:
         different exception from a failure the string causes. The notation
         itself did not. One spelling family stayed the win32 backend's own,
         though: Win32::GuiTest's long key names (`{ENTER}`, `{BACKSPACE}`)
-        are honoured as second names there and nowhere else, so the
+        are honored as second names there and nowhere else, so the
         three-letter abbreviations (`{ENT}`, `{BAC}`) are the spellings a
         string that has to run everywhere uses.
         """
@@ -3132,7 +3258,12 @@ class Session:
             raise WindowNotFound(f"no window matching {wanted}")
         return found[-1]
 
-    def window_element(self, title: str | re.Pattern[str]) -> Element:
+    def window_element(
+        self,
+        title: str | re.Pattern[str],
+        timeout: float = 0.0,
+        interval: float = 0.1,
+    ) -> Element:
         """The accessible Element for the window matching `title`.
 
         Scopes an element search to one window via `within=`:
@@ -3148,6 +3279,10 @@ class Session:
         Distinct from find_window, which returns a Window -- the backend-
         agnostic handle used for geometry and placement, not element search.
         Raises WindowNotFound if nothing matches, matching find_window.
+
+        It looks once. Pass `timeout` to keep looking for that many seconds,
+        for a window that is still opening, or one that is about to change
+        its title because of the click before this.
 
         A same-named decoration proxy is preferred against by process, where
         one can be identified. Found live on a real GNOME/Mutter desktop: an
@@ -3167,6 +3302,25 @@ class Session:
         the same way an accessible name does) -- so a desktop with no such
         proxy, or a backend with no window list at all, sees no change.
         """
+        found: list[Element] = []
+
+        def look() -> bool:
+            with contextlib.suppress(WindowNotFound):
+                found.append(self._window_element(title))
+            return bool(found)
+
+        if timeout > 0:
+            self.wait_until(look, timeout=timeout, interval=interval)
+            if not found:
+                raise WindowNotFound(
+                    f"no window with a title matching {title!r} "
+                    f"appeared within {timeout:g}s"
+                )
+            return found[0]
+        return self._window_element(title)
+
+    def _window_element(self, title: str | re.Pattern[str]) -> Element:
+        """One look for `window_element`."""
         pattern = _title_pattern(title)
         pid = self._owning_pid(title)
         # The window's own element sits near the root on every backend -- a
@@ -3444,6 +3598,7 @@ class Session:
         *,
         app_id: str | Sequence[str] | None = None,
         pid: int | None = None,
+        interval: float = 0.5,
     ) -> Window:
         """wait_for_window, but raises WindowNotFound instead of returning None.
 
@@ -3451,7 +3606,8 @@ class Session:
         docstring): a script that already knows the window it wants exist is
         an error, not a branch to handle, is the common case a generated
         replay is written against. See find_windows for how `title`/
-        `app_id`/`pid` combine and what `title` accepts.
+        `app_id`/`pid` combine and what `title` accepts, and wait_for_window
+        for `interval`.
 
         `timeout=None` is the default here, and it means **wait for as long
         as it takes**, not "use a default deadline" -- matching the `wait_*`
@@ -3470,7 +3626,9 @@ class Session:
         the desktop, dismissed the menu, and left the clicks that followed
         landing on nothing -- found live on MATE.
         """
-        window = self.wait_for_window(title, timeout=timeout, app_id=app_id, pid=pid)
+        window = self.wait_for_window(
+            title, timeout=timeout, interval=interval, app_id=app_id, pid=pid
+        )
         if window is None:
             wanted = ", ".join(
                 f"{k}={v!r}"
@@ -3641,13 +3799,20 @@ class Session:
 
     def wait_for_element(
         self,
-        role: str | None = None,
-        name: str | None = None,
+        role: str | Sequence[str] | None = None,
+        name: str | re.Pattern[str] | None = None,
         within: Element | None = None,
         timeout: float | None = None,
         interval: float = 0.5,
+        *,
+        enabled: bool | None = None,
+        visible: bool | None = None,
+        description: str | re.Pattern[str] | None = None,
+        predicate: Callable[[Element], bool] | None = None,
     ) -> Element | None:
-        """Block until an element matching role/name appears.
+        """Block until an element matching every given filter appears.
+
+        Filters mean what elements()'s do.
 
         Poll-based only -- unlike wait_for_window, no backend currently
         offers element-level change events, so there is no event-driven
@@ -3659,20 +3824,35 @@ class Session:
 
         def first_match() -> Element | None:
             """The first element matching the filters, or None."""
-            found = self.elements(role=role, name=name, within=within)
+            found = self.elements(
+                role=role,
+                name=name,
+                within=within,
+                enabled=enabled,
+                visible=visible,
+                description=description,
+                predicate=predicate,
+            )
             return found[0] if found else None
 
         return self._poll_until(first_match, timeout, interval)
 
     def wait_until_gone(
         self,
-        role: str | None = None,
-        name: str | None = None,
+        role: str | Sequence[str] | None = None,
+        name: str | re.Pattern[str] | None = None,
         within: Element | None = None,
         timeout: float | None = None,
         interval: float = 0.5,
+        *,
+        enabled: bool | None = None,
+        description: str | re.Pattern[str] | None = None,
+        predicate: Callable[[Element], bool] | None = None,
     ) -> bool:
-        """Block until no element matches role/name/within, or timeout.
+        """Block until no element matches every given filter, or timeout.
+
+        Filters mean what elements()'s do. There is no `visible` one: a match
+        that has stopped showing counts as gone, as below.
 
         Mirrors wait_window_close for elements -- waiting for a "Saving..."
         toast or a modal's spinner to disappear. Returns True once the
@@ -3721,7 +3901,14 @@ class Session:
 
         def gone() -> bool | None:
             """True once nothing *visible* matches, None while something does."""
-            found = self.elements(role=role, name=name, within=within)
+            found = self.elements(
+                role=role,
+                name=name,
+                within=within,
+                enabled=enabled,
+                description=description,
+                predicate=predicate,
+            )
             still_here = []
             for element in found:
                 try:
@@ -3741,11 +3928,16 @@ class Session:
 
     def expect_element(
         self,
-        role: str | None = None,
-        name: str | None = None,
+        role: str | Sequence[str] | None = None,
+        name: str | re.Pattern[str] | None = None,
         within: Element | None = None,
         timeout: float | None = None,
         interval: float = 0.5,
+        *,
+        enabled: bool | None = None,
+        visible: bool | None = None,
+        description: str | re.Pattern[str] | None = None,
+        predicate: Callable[[Element], bool] | None = None,
     ) -> Element:
         """wait_for_element, but raises ElementNotFound instead of returning None.
 
@@ -3753,6 +3945,8 @@ class Session:
         same reason expect_window exists next to wait_for_window: a script
         written against a specific recorded element treats its absence as
         the failure, not a branch to handle.
+        Filters mean what elements()'s do.
+
         `timeout=None` is the default here, and it means **wait for as long
         as it takes**, not "use a default deadline". That is deliberate --
         it matches the `wait_*` family this wraps -- but it differs from the
@@ -3763,11 +3957,27 @@ class Session:
         seconds. Pass a timeout in any suite that must not hang.
         """
         element = self.wait_for_element(
-            role=role, name=name, within=within, timeout=timeout, interval=interval
+            role=role,
+            name=name,
+            within=within,
+            timeout=timeout,
+            interval=interval,
+            enabled=enabled,
+            visible=visible,
+            description=description,
+            predicate=predicate,
         )
         if element is not None:
             return element
-        wanted = self._locator_text(role=role, name=name, within=within)
+        wanted = self._locator_text(
+            role=role,
+            name=name,
+            within=within,
+            enabled=enabled,
+            visible=visible,
+            description=description,
+            predicate=predicate,
+        )
         if timeout is not None:
             raise ElementNotFound(
                 f"no element with {wanted} appeared within {timeout:g}s"
@@ -4061,6 +4271,7 @@ class Session:
         self,
         role: str | None = None,
         name: str | None = None,
+        *,
         timeout: float = 5.0,
         within: Element | None = None,
     ) -> None:
@@ -4219,7 +4430,8 @@ class Session:
 
         `name` is `.search()`ed against the full command line, the same way
         Session.find_window matches window titles. Returns the matched
-        process's pid, or None on timeout.
+        process's pid, or None on timeout. This process, and the ones that
+        started it, never match: `python test_editor.py` names the editor too.
 
         Reads /proc where it is available and `ps axo pid= -o args= -ww`
         otherwise, so this works on FreeBSD (no /proc unless linprocfs is
@@ -4265,11 +4477,12 @@ class Session:
         # out on the one that does. A compiled re.Pattern is still used
         # as-is, for callers who want real regex power.
         pattern = _title_pattern(name)
+        lineage = _own_lineage()
 
         def first_match() -> int | None:
             """The pid of the first process whose command line matches."""
             for pid, cmdline in _process_table().items():
-                if pattern.search(cmdline):
+                if pid not in lineage and pattern.search(cmdline):
                     return pid
             return None
 
@@ -4532,7 +4745,7 @@ class Session:
         Raises ImageNotFound if no match clears `threshold`. With no
         `threshold`, the single best match is always returned, however poor.
 
-        The search compares colour: alpha is not part of a match, so a
+        The search compares color: alpha is not part of a match, so a
         template's transparency -- or the alpha channel a capture carries,
         which every macOS one does -- cannot turn an identical template into a
         miss.
@@ -4957,8 +5170,14 @@ class Session:
         focused = self.focused()
         return focused is not None and focused.role not in Role.WINDOW_ROLES
 
-    def _focus_scope(self) -> Element | None:
-        """The accessible subtree of the active window's application, or None.
+    def _focus_scope(self) -> tuple[Element | None, bool]:
+        """The active window's application, and whether it did not answer.
+
+        The first half is that application's accessible subtree, or None. The
+        second is True only where the application is missing from the tree for
+        not answering: it exited while the tree was being read, which its window
+        being gone shows, or it is hung on a backend that lists only the ones
+        that answered (`application_answers`; macOS).
 
         Keyboard focus is inside the active toplevel by definition, so that
         application's subtree is the only part of the tree worth walking for
@@ -4967,7 +5186,7 @@ class Session:
         window is matched to its application by pid, the one identifier both
         halves publish.
 
-        None wherever the question cannot be answered -- no active window, no
+        No subtree wherever the question cannot be answered -- no active window, no
         pid on it, a backend that does not list windows at all -- and every
         caller treats that as "search everything instead" rather than as a
         failure, so a backend that cannot help here costs correctness nothing.
@@ -4978,12 +5197,13 @@ class Session:
         # optional capability and would otherwise have published WINDOW_STATE
         # as something focused() cannot work without.
         if not self.supports(Capability.WINDOW_STATE):
-            return None
+            return None, False
         try:
             window = self.active_window()
             if window is None or window.pid is None:
-                return None
-            applications = self.root_element().children
+                return None, False
+            root = self.root_element()
+            applications = root.children
         except Exception:  # noqa: BLE001 - see below; any failure means "search everything"
             # Broad on purpose. Neither of these calls is confined to this
             # package's own exceptions: `AtspiBackend.active_window` reads
@@ -4996,7 +5216,7 @@ class Session:
             # instead -- and would make focused() fail for a reason having
             # nothing to do with focus. Same rule, same reason, as the pid read
             # below and as element_at's per-application guard.
-            return None
+            return None, False
         for application in applications:
             # Skipped rather than fatal, the same rule element_at applies to
             # the same hazard: an application that exits between listing the
@@ -5006,10 +5226,16 @@ class Session:
             # the hot path of anything watching a desktop over time.
             try:
                 if application.pid == window.pid:
-                    return application
+                    return application, False
             except Exception:  # noqa: BLE001,S112 - a node that died mid-walk
                 continue
-        return None
+        answers = getattr(getattr(root, "_backend", None), "application_answers", None)
+        if answers is not None and not answers(window.pid):
+            return None, True
+        try:
+            return None, window not in self.windows()
+        except Exception:  # noqa: BLE001 - see above; no list says nothing
+            return None, False
 
     @staticmethod
     def _focused_widget(found: Sequence[Element]) -> Element | None:
@@ -5026,7 +5252,7 @@ class Session:
 
         So a widget outranks a toplevel. Where only a toplevel claims focus
         the toplevel is still the answer, because that *is* the unsupported
-        desktop focus_tracking_works() exists to recognise.
+        desktop focus_tracking_works() exists to recognize.
         """
         for element in found:
             if element.role not in Role.WINDOW_ROLES:
@@ -5043,6 +5269,10 @@ class Session:
         toplevel (or None) rather than a widget -- focus_tracking_works() is
         the check for that, and is worth asking first.
 
+        Raises PyGUITestError where the active window's application does not
+        answer, because it is hung or has just exited. Focus is in it and
+        cannot be read, which is not the same as nothing having focus.
+
         See _focused_widget for why a widget is preferred over a toplevel
         claiming the same state, and _focus_scope for why the search is
         scoped before it is broadened.
@@ -5056,11 +5286,23 @@ class Session:
         # *before* depending on focus, so it must not itself raise.
         if not self.supports(Capability.ELEMENT_TREE):
             return None
-        scope = self._focus_scope()
+        scope, unanswered = self._focus_scope()
         if scope is not None:
             within = self.elements(predicate=lambda e: e.focused, within=scope)
             if within:
                 return self._focused_widget(within)
+            # A tree walk skips what it cannot read, so a hung application
+            # finds nothing exactly as one with nothing focused does. Searching
+            # on from there named whatever else on the desktop still claimed
+            # the state: measured with the active application stopped, a file
+            # manager's icon view on Cinnamon and a list in another
+            # application on macOS.
+            unanswered = not scope.alive
+        if unanswered:
+            raise PyGUITestError(
+                "could not read where keyboard focus is: the active window's "
+                "application did not answer -- it is hung, or has just exited"
+            )
         return self._focused_widget(self.elements(predicate=lambda e: e.focused))
 
     def assert_focused(
@@ -5109,22 +5351,20 @@ class Session:
                 "order is (role, name), so pass a name as name="
             )
 
-        def is_focused_and_matches(e: Element) -> bool:
-            """Whether the element has focus and satisfies the caller's predicate."""
-            return e.focused and (predicate is None or predicate(e))
-
-        found = self.elements(
-            role=role,
-            name=name,
-            enabled=enabled,
-            visible=visible,
-            description=description,
-            predicate=is_focused_and_matches,
+        found = self._focused_match(
+            role, name, enabled, visible, description, predicate
         )
-        if found:
-            return found[0]
-        actual = self.focused()
-        got = f"{actual.role!r} {actual.name!r}" if actual is not None else "nothing"
+        if found is not None:
+            return found
+        try:
+            actual = self.focused()
+            got = (
+                f"{actual.role!r} {actual.name!r}" if actual is not None else "nothing"
+            )
+        except PyGUITestError as exc:
+            # The mismatch is the failure being reported; what has focus
+            # instead is only there to explain it.
+            got = f"unreadable ({exc})"
         wanted = (
             ", ".join(
                 part
@@ -5164,6 +5404,31 @@ class Session:
             )
         raise FocusMismatch(message)
 
+    def _focused_match(
+        self,
+        role: str | None,
+        name: str | re.Pattern[str] | None,
+        enabled: bool | None,
+        visible: bool | None,
+        description: str | re.Pattern[str] | None,
+        predicate: Callable[[Element], bool] | None,
+    ) -> Element | None:
+        """The element that has focus and passes every filter, or None."""
+
+        def is_focused_and_matches(e: Element) -> bool:
+            """Whether the element has focus and satisfies the caller's predicate."""
+            return e.focused and (predicate is None or predicate(e))
+
+        found = self.elements(
+            role=role,
+            name=name,
+            enabled=enabled,
+            visible=visible,
+            description=description,
+            predicate=is_focused_and_matches,
+        )
+        return found[0] if found else None
+
     def expect_focused(
         self,
         role: str | None = None,
@@ -5177,9 +5442,8 @@ class Session:
     ) -> Element:
         """assert_focused, polled until `timeout`; the focused Element back.
 
-        The polling twin every other state assertion here already had --
-        expect_checked next to assert_checked, expect_enabled, expect_value
-        -- and focus was the one that did not, which is why callers wrote
+        `expect_checked`, `expect_enabled` and `expect_value` poll for their
+        state, and focus was the one with no call that did, so callers wrote
         `wait_until(lambda: gui.focused().name == want)` by hand. That
         hand-rolled form asks a materially different and weaker question,
         and the difference is not academic: `focused()` returns ONE element
@@ -5208,33 +5472,33 @@ class Session:
             gui.text_field("Name").click()
             gui.expect_focused(name="Name", role=Role.ENTRY)
         """
+        if isinstance(role, re.Pattern):
+            # assert_focused owns the message for an order mixed up.
+            return self.assert_focused(role=role)
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                return self.assert_focused(
-                    name=name,
-                    role=role,
-                    enabled=enabled,
-                    visible=visible,
-                    description=description,
-                    predicate=predicate,
-                )
-            except FocusMismatch:
-                # Re-raised once the deadline passes, rather than a message
-                # of this method's own: assert_focused's text names both
-                # what was wanted and what actually holds focus, which is
-                # the whole of what a caller needs here too.
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise
+        while time.monotonic() < deadline:
+            found = self._focused_match(
+                role, name, enabled, visible, description, predicate
+            )
+            if found is not None:
+                return found
             # Never sleep past the deadline. An `interval` longer than the
             # `timeout` would otherwise make the deadline advisory: with
             # timeout=0.05 and interval=1 this slept a full second and then
             # accepted focus that arrived nearly a second late, so a caller
             # that deliberately asked for a tight deadline got a loose one.
-            # Clamping keeps the last check at the deadline, and leaves
-            # timeout=0 as one check and no sleep.
-            time.sleep(min(interval, remaining))
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+        # The last look is assert_focused's own, for its message: what was
+        # wanted and what holds focus instead. Asked once, because finding the
+        # second costs a search of the whole window.
+        return self.assert_focused(
+            name=name,
+            role=role,
+            enabled=enabled,
+            visible=visible,
+            description=description,
+            predicate=predicate,
+        )
 
     def assert_tab_order(
         self,
@@ -5269,18 +5533,26 @@ class Session:
     def _settle_focus_on(
         self, name: str, timeout: float | None, interval: float
     ) -> None:
-        """Wait for `name` to become focused, then confirm it landed.
+        """Wait for `name` to become focused, or raise FocusMismatch.
 
-        assert_focused makes the actual pass/fail decision and builds the
-        message either way, so it is built in exactly one place regardless
-        of whether the wait below succeeded or timed out.
+        `expect_focused`, which is the call this package tells callers to
+        use for exactly this and which this method predated. What stood
+        here was the hand-rolled form that call's docstring warns about:
+        `focused()` compared by name, which reads ONE element out of
+        everything claiming the focused state. On a session that leaves
+        stale focused states behind -- twelve at once were measured on
+        one -- that comparison is False for a control that does have
+        focus, so every step of a tab order waited out its whole timeout
+        before `assert_focused` then passed it.
+
+        `timeout=None` keeps meaning "no deadline", as it does for the
+        `wait_*` family this signature was modelled on.
         """
-        self.wait_until(
-            lambda: (f := self.focused()) is not None and f.name == name,
-            timeout=timeout,
+        self.expect_focused(
+            name=name,
+            timeout=math.inf if timeout is None else timeout,
             interval=interval,
         )
-        self.assert_focused(name=name)
 
     # -- accessibility regressions -----------------------------------------
 
@@ -5372,7 +5644,7 @@ class Session:
     # label, not its variable name or its tooltip.
 
     def button(self, name: str, within: Element | None = None) -> Element:
-        """Return the push button labelled `name`.
+        """Return the push button labeled `name`.
 
         Push buttons only, including one that opens a menu. A toolbar item, a
         tab, or a menu entry that looks like a button to a user usually
@@ -5559,7 +5831,7 @@ class Session:
         the argument -- x11 accepts it and never reads it, win32 says so in
         its own docstring, input/eiinput/uinput do the same -- and macquartz
         raises `CapabilityUnsupported` for any non-zero value rather than
-        accept one it cannot honour. So `move_mouse(100, 100, screen=1)`
+        accept one it cannot honor. So `move_mouse(100, 100, screen=1)`
         moves the pointer to (100, 100) of the shared space, which is the
         primary output, on Linux and Windows, and refuses on macOS. To aim at
         a second monitor, add that monitor's origin to the coordinates
@@ -5625,9 +5897,17 @@ class Session:
         and wait_window_close() are the polling forms.
 
         "Showing" is about map state, not visibility to a human: a window
-        fully covered by another still answers True.
+        fully covered by another still answers True. One that has closed
+        answers False: it is not showing.
         """
-        return self.backend.is_window_viewable(window)
+        try:
+            return self.backend.is_window_viewable(window)
+        except WindowNotFound:
+            issuer = getattr(window, "backend", None)
+            ours = (self.backend, *getattr(self.backend, "members", ()))
+            if issuer is not None and not any(issuer is b for b in ours):
+                raise  # another session's window, which is a caller's mistake
+            return False
 
     def window_at(self, x: int, y: int, screen: int = 0) -> Window | None:
         """The topmost window covering a screen coordinate, or None.
@@ -5635,9 +5915,9 @@ class Session:
         The authoritative answer to "what will a click here actually hit",
         and worth asking before a coordinate click rather than after. A
         control's reported rectangle can lie outside its own window --
-        scrolled below the fold, say -- and clicking its centre then hits
+        scrolled below the fold, say -- and clicking its center then hits
         whatever else owns that point: confirmed live on macOS, where a
-        widget's centre landed on the Dock, launched an unrelated
+        widget's center landed on the Dock, launched an unrelated
         application and handed it the keyboard focus for the rest of the
         run. element_at() is the finer-grained form of the same check.
 
@@ -5964,7 +6244,7 @@ class Session:
         """Whether a pointer click on `element` would land on it.
 
         `click(via="pointer")`, `double_click()` and `drag_element` aim at the
-        centre of the element's rectangle and send the event whatever is
+        center of the element's rectangle and send the event whatever is
         there. An element keeps its rectangle while it is scrolled out of
         view or has another window over it, and the click then goes to the
         status bar, the taskbar or the other application, without an error.
@@ -5976,7 +6256,7 @@ class Session:
             else:
                 save.click(via="action")  # needs no position
 
-        True where the element under that centre is this one or something
+        True where the element under that center is this one or something
         inside it: a combo box shows its current item there, a table a cell.
         False where the point belongs to anything else or to nothing, and
         where the element has no rectangle. It is a reading of this moment,
@@ -6058,8 +6338,9 @@ class Session:
         haystack: str,
         template: str,
         region: Sequence[float] | None = None,
-        metric: str = "RMSE",
+        *,
         threshold: float | None = None,
+        metric: str = "RMSE",
     ) -> ImageMatch | None:
         """Find `template` within the already-captured image `haystack`.
 
@@ -6087,7 +6368,7 @@ class Session:
         independent: writing the clipboard never touches PRIMARY or the
         other way round. See `get_clipboard` on `primary=`.
 
-        Text only -- there is no API here for images or other flavours, and
+        Text only -- there is no API here for images or other flavors, and
         setting text clears whatever richer content the selection held.
 
         On X11 a selection is owned by a live process rather than stored by
@@ -6374,13 +6655,31 @@ def _element_fields(element: Element | None) -> dict[str, Any] | None:
     return inspect._node_fields(element)
 
 
+def _is_not_a_failure(exception: BaseException) -> bool:
+    """Whether `exception` leaves a block for a reason other than failing.
+
+    The two skip exceptions are looked up rather than imported: one can only
+    have been raised by a module that is already loaded.
+    """
+    if isinstance(exception, (KeyboardInterrupt, GeneratorExit)):
+        return True
+    for module, name in (
+        ("unittest.case", "SkipTest"),
+        ("_pytest.outcomes", "Skipped"),
+    ):
+        skip = getattr(sys.modules.get(module), name, None)
+        if skip is not None and isinstance(exception, skip):
+            return True
+    return False
+
+
 class _CaptureOnFailure:
     """The context manager Session.capture_on_failure returns.
 
     A class rather than @contextmanager because the failure path has to
     inspect the exception, attach to it, and then decline to suppress it --
     which a generator-based manager expresses awkwardly, and which is the
-    entire behaviour here.
+    entire behavior here.
     """
 
     def __init__(
@@ -6473,8 +6772,13 @@ class _CaptureOnFailure:
         exception: BaseException | None,
         traceback: TracebackType | None,
     ) -> Literal[False]:
-        """Attach the artifacts to the exception, then let it propagate."""
-        if exception is None:
+        """Attach the artifacts to the exception, then let it propagate.
+
+        A skipped test and a Ctrl+C pass through untouched: neither is a
+        failure, and someone who pressed Ctrl+C is not waiting for four
+        artifacts to be collected first.
+        """
+        if exception is None or _is_not_a_failure(exception):
             return False
         failure_object: Any = exception
         # One token per bundle, so the four artifacts share a prefix and a
@@ -6574,7 +6878,24 @@ def connect(
     and `backend_options` is keyed by backend name because a flat dict could
     not say who an option was for. Reading a value back off one member goes
     through `member()`, since `session.backend` is then the composite.
+
+    With no `backend` named, `backend_options` is keyed by backend name in
+    the same way, and adjusts a member of the automatic selection without
+    replacing it:
+
+        gui = connect(backend_options={"atspi": {"call_timeout": 45}})
+
+    Options for a backend this desktop does not use are ignored, so one call
+    can serve several platforms. A name that is no backend raises
+    `ValueError`, and so does an opt-in backend, which only `backend=` can
+    select. An option the backend does not take raises `TypeError`.
     """
     environment = detect() if environment is None else environment
     chosen = backends.select(environment, backend, backend_options)
-    return Session(chosen, environment, **kwargs)
+    try:
+        return Session(chosen, environment, **kwargs)
+    except BaseException:
+        # Nobody else holds it yet: a misspelled keyword would otherwise
+        # leave a uinput device or a portal session open.
+        chosen.close()
+        raise

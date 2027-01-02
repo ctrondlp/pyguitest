@@ -36,6 +36,9 @@ What follows is in the order it happened, which is the right order for
 reading how something was found and the wrong one for asking "has my desktop
 been tried at all". The same record sorted that way instead:
 
+- **Input and window state the desktop changes underneath a session** —
+  [before and after](#input-and-window-state-the-desktop-changes-underneath-a-session-2027-01-01)
+  on KWin, three X11 window managers, Windows 10, macOS, COSMIC and GNOME.
 - **A fix is where the next defect lives** — [the second round on one pull
   request](#a-review-round-whose-own-subject-was-the-round-before-it-2026-12-09):
   three `wait_for_window` rechecks added to make a wait honest could each
@@ -8172,3 +8175,83 @@ does. Unit-tested with a control: against the pre-fix reading the new cases
 answer 2560x1440 for a 1280x720 layout and 1920x1080 for a turned 720x1280
 one, while the pre-existing scale-1 test passes either way — which is
 precisely how the defect survived.
+
+## Input and window state the desktop changes underneath a session (2027-01-01)
+
+Each row was run before and after the change, on the same live session, with
+the application's own state as the witness rather than this package's answer.
+
+| Desktop | What was done | Before | After |
+|---|---|---|---|
+| KWin, `eiinput` | Shift held, then `!`, `a`, `b` | `!ab` | `!AB` |
+| KWin, `eiinput` | compositor ends the session, then typing | returns normally, nothing typed | `CapabilityUnsupported` naming the disconnect |
+| KWin, `eiinput` | keypad digits, Num Lock off | — | digits typed, Num Lock still off |
+| xfwm4, marco, Muffin | Caps Lock on, `type_text("Hello")` | `hELLO` | `Hello`, lock still on |
+| xfwm4, marco | `activate_window` on a minimized window | "window is gone" | refused, naming the restore |
+| Muffin | the same | returns normally, still minimized | refused, naming the restore |
+| xfwm4, compositing off | capture a covered window | black where covered | `CaptureRegionUnsupported` |
+| Windows 10 | `minimize_window(w, False)` on a maximized window | no longer maximized | unchanged |
+| Windows 10 | `maximize_window(w, False)` on a minimized one | restored, maximized, and raised | stays minimized, restores un-maximized |
+| macOS 26.7 | `scroll(dx=3)`, origin at 1000 | 970 | 1030 |
+| macOS 26.7 | `choose("Gamma")` on a native pop-up | still "Alpha" | "Gamma" |
+| macOS 26.7 | `.visible` in a minimized window | True | False, and True once restored |
+| COSMIC | window closed during its capture | bare `OSError` | `WindowNotFound`; the next capture works |
+| GNOME, macOS | capture a closed window | generic error | `WindowNotFound` |
+| macOS 26.7 | `click()` a button that opens a modal alert | raised after 1.5 s, alert open | returns, alert open |
+| macOS 26.7 | the same, application stopped or gone | raised | still raised |
+| Windows 10 | `screenshot()` while another desktop is showing, then after | raised, and raised from then on | raised, then works |
+| Windows 10, macOS | `expand()` on a push button | `CapabilityUnsupported` | `ElementNotActionable` |
+| Muffin, xfwm4, macOS | `focused()`, active application stopped | Muffin, macOS: a widget in another application | `PyGUITestError` |
+| Windows 10 | `focused()`, application ended during the read | a text area in another window | `PyGUITestError` |
+| KWin, `eiinput` | a letter, then a modifier chord with no pause between | nearly every one wrong | none wrong in 120 |
+| Hyprland, `wtype` | Shift alone with a letter, a digit, Tab | unshifted | shifted, as on COSMIC |
+| GTK 3, WinForms, WPF, Qt multi-line | `set_text("hello")`, then type `X` | `Xhello` | `helloX`, as Qt single-line and AppKit already gave |
+| macOS 26.7 | `role` of a password field, native and Qt | `entry` | `password text` |
+| GNOME, no compositor help | `window_at` over a window on another workspace | that window | the one on screen, or None |
+| GNOME | `pyguitest doctor` with a dead accessibility bus | nothing missing | names the bus |
+| KWin, Muffin; Qt and GTK 3 | `choose()` a name an editable combo box does not have | written in as a new value | `ElementNotFound`, value unchanged |
+
+**A hung application reads as an empty one.** Every backend's tree walk skips
+what it cannot read, so a search of a stopped application finds nothing and
+says nothing. Muffin's file manager and another macOS application both still
+claimed focus, and `focused()` answered with them. Typing a password into such
+an application while recording put it in the script; driven again the same way,
+it is withheld. The refusal does not reach a desktop that is merely idle:
+`focused()` was asked with a window holding nothing but a label active, in Qt
+and GTK on KWin, GNOME, Muffin and xfwm4, in Qt on Windows and in AppKit on
+macOS, and answered without raising on all of them. One limit was measured on
+xfwm4: the accessibility bus drops an application that stays hung, after
+something over twenty seconds, and from then on it looks like one that never published
+anything.
+
+The Windows screen was made unreadable by switching to a second desktop, which
+refuses `BitBlt` as a UAC prompt does, rather than by raising a prompt.
+
+**KWin replaces the absolute pointer when a display wakes.** The event
+stream showed the device removed, a new one added, then resumed. A client that
+ignores it keeps sending through a device that no longer exists.
+
+**KWin delivers a modifier ahead of the key before it.** With no gap between
+them, the modifier overtook the letter almost every time. From 2 ms up it
+never did, including straight after a change of focus, and a click after typing
+was never early. The wait is 30 ms, and only a modifier that follows an
+ordinary key pays it.
+
+**Text typed and then left behind.** `type_text` followed at once by focusing
+another field put the last characters in the second field: 30 of 40 tries on
+Hyprland, 7 of 40 on KWin and all 40 on GNOME. With `event_delay=0.05` there
+were none on any of them. `type_text` did not pay that delay before, whatever
+it was set to.
+
+**Three platform answers that do not mean what they say.** On macOS the
+`AXScroll...ByPage` actions scroll a page and then return "attribute
+unsupported" (-25205). On Windows a maximized window that is then minimized
+answers `IsZoomed` False, and only its placement flags remember. And on X11
+without a compositing manager a covered window's pixels read back black with
+no error.
+
+**Not measured.** COSMIC refuses to switch off its only output, so recovery
+from an unplugged screen there rests on unit tests. The keyboard-layout routes were checked against
+libxkbcommon's own state machine, over every keysym of each layout in the
+test, rather than typed into an application on each. Pause and resume were
+driven through fakes, since no compositor here pauses a device on request.

@@ -211,7 +211,7 @@ class PyguitestService {
         // Whether ListWindows answers in stacking order, asked of the
         // RUNNING instance because nothing else can say: the files on disk
         // are not the loaded code (a replaced extension loads at the next
-        // login), and the sort landed without a version-name change. False
+        // login). False
         // on a Mutter without sort_windows_by_stacking(), where ListWindows
         // falls back to internal order; an extension too old to have this
         // method answers the same question by not being callable. The
@@ -709,9 +709,14 @@ class PyguitestService {
         const windows = typeof global.display.sort_windows_by_stacking === 'function'
             ? global.display.sort_windows_by_stacking(all)
             : all; // older Mutter: unordered, so the answer may be arbitrary
+        const workspace = global.workspace_manager.get_active_workspace();
         for (let i = windows.length - 1; i >= 0; i--) {
             const window = windows[i];
             if (window.is_override_redirect() || window.minimized)
+                continue;
+            // Listed whatever workspace it is on, and a window on another one
+            // is not under the pointer.
+            if (!window.located_on_workspace(workspace))
                 continue;
             const rect = window.get_frame_rect();
             if (
@@ -740,6 +745,7 @@ const REQUIRED_WINDOW_METHODS = [
     'get_title',
     'has_focus',
     'is_override_redirect',
+    'located_on_workspace',
     'maximize',
     'minimize',
     'move_resize_frame',

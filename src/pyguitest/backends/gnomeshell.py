@@ -8,11 +8,10 @@ can move, resize or minimize a window without XWayland. A GNOME Shell
 extension is the only remaining path: it runs inside the shell process, which
 already has direct Meta.Window access, and exposes what it needs over D-Bus.
 
-Written but not run against a live GNOME Shell -- see the extension's own
-file for exactly what is and is not verified. This backend's own D-Bus calls
-are ordinary PyGObject/Gio, the same mechanism the atspi extra's PyGObject
-dependency already provides; nothing new to install for this specifically,
-but the extension itself needs installing and enabling by hand -- see
+Run against live GNOME Shell sessions; docs/validation.md has what was
+measured. This backend's own D-Bus calls are ordinary PyGObject/Gio, the same
+mechanism the atspi extra uses, so there is nothing new to install for them;
+the extension itself needs installing and enabling by hand -- see
 gnome-shell-extension/README.md.
 """
 
@@ -20,7 +19,6 @@ from __future__ import annotations
 
 import math
 import os
-import tempfile
 import time
 
 from ..capabilities import Capability, CapabilitySet
@@ -32,7 +30,7 @@ from ..errors import (
 )
 from . import displayconfig
 from . import portalrequest as _portalrequest
-from .base import GUIBackend, Screen, Window, focused_last
+from .base import GUIBackend, Screen, Window, capture_path, focused_last
 from .windows import WindowEvent
 
 __all__ = ["GnomeShellBackend", "available"]
@@ -403,7 +401,7 @@ class GnomeShellBackend(GUIBackend):
         height.
 
         Origin (0, 0) rather than the smallest monitor corner, because
-        Mutter normalises the layout to that corner -- the same property
+        Mutter normalizes the layout to that corner -- the same property
         `displayconfig.layout_size`, which owns this arithmetic, measures
         from. None wherever that cannot be read (no PyGObject, no session
         bus, a reply this cannot unpack), which leaves the identity reading
@@ -436,7 +434,7 @@ class GnomeShellBackend(GUIBackend):
 
         wm_class -- the tenth field -- is appended, not inserted, exactly so
         this can tell an old extension from a new one by tuple length
-        instead of breaking on a signature it does not recognise: a Python
+        instead of breaking on a signature it does not recognize: a Python
         built for the wm_class field still reads title/pid/geometry
         correctly from an extension that predates it, just with app_id
         empty, the same "unknown" every other backend reports for a window
@@ -483,8 +481,7 @@ class GnomeShellBackend(GUIBackend):
 
         Asked of the running instance, once, because nothing else can say:
         the files on disk are not the loaded code (a replaced extension
-        loads at the next login), and the sort landed without a
-        version-name change. An extension without the `ListsByStacking`
+        loads at the next login). An extension without the `ListsByStacking`
         method is one without the sort -- both arrived together -- and its
         refusal answers the question the same way a False does.
         """
@@ -524,7 +521,7 @@ class GnomeShellBackend(GUIBackend):
         A generator function, so the signal match is added on the first
         `next()` -- the same point every other backend's `window_events`
         opens its own subscription, which is what lets
-        `Session.window_events` document one behaviour without naming a
+        `Session.window_events` document one behavior without naming a
         platform. Deliberately *not* eager: a D-Bus match and a GLib loop
         are real resources, so an iterator a caller took and abandoned
         would hold them until it was collected, and the capability refusal
@@ -912,15 +909,14 @@ class GnomeShellBackend(GUIBackend):
                 "region here would be window-relative, while every other "
                 "backend reads one as screen-absolute"
             )
-        if path is None:
-            descriptor, path = tempfile.mkstemp(suffix=".png")
-            os.close(descriptor)
-        path = os.path.abspath(path)
         handle = self._handle(window)
-        ok, note = self._call("CaptureWindow", "(us)", (handle, path))
-        if not ok:
-            raise PyGUITestError(f"capturing window {handle!r} failed: {note}")
-        return path
+        with capture_path(path) as target:
+            target = os.path.abspath(target)
+            ok, note = self._call("CaptureWindow", "(us)", (handle, target))
+            if not ok:
+                self._find(window)  # raises WindowNotFound if it is gone
+                raise PyGUITestError(f"capturing window {handle!r} failed: {note}")
+        return target
 
     def window_at(self, x, y, screen=0):
         """The topmost window covering a screen coordinate, or None."""

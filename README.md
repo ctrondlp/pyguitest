@@ -130,7 +130,7 @@ pip install "pyguitest[macos]"     # + elements, windows and input, through PyOb
 ```
 
 macOS asks for privacy grants (Accessibility, Screen Recording) in System
-Settings, and input is opt-in — see
+Settings — see
 [On macOS](https://github.com/ctrondlp/pyguitest/blob/main/docs/install.md#on-macos).
 
 Or from a checkout, if you are working from the source tree:
@@ -422,6 +422,8 @@ flags works unchanged.
   desktop, and what has not
 - [docs/glossary.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/glossary.md) — the vocabulary, defined once:
   element vs window, injection vs capture, backend, capability, session types
+- [docs/security.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/security.md) — what privilege each way of
+  sending input needs, what it can reach, and what a recording holds
 - [docs/ai-assistants.md](https://github.com/ctrondlp/pyguitest/blob/main/docs/ai-assistants.md) — rules for a coding
   assistant generating pyguitest code
 - [testable-guis.md][testable-guis] — how to build a GUI that can be tested

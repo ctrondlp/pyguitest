@@ -33,7 +33,7 @@ not read straight off.
 member already reports (Mutter's logical layout factor) rather than the
 DPI-over-96 `Screen.scale` is defined as. On this output the EDID physical
 size reads 0x0mm, so a DPI cannot be computed from it at all. Reporting the
-compositor's factor matches the dominant existing behaviour and is the
+compositor's factor matches the dominant existing behavior and is the
 number a caller reasoning about a scaled session needs; the wider question
 of `Screen.scale` carrying different quantities per backend is not settled
 here.
@@ -71,7 +71,7 @@ def _coordinate(raw: object) -> int:
     A missing or non-numeric `pos` is an output KWin has not placed yet
     rather than one at the corner, but there is no third answer to give
     from here: `desktop_region` merges origins with extents and cannot
-    carry an unknown. 0 is the assumption the layout is normalised, which
+    carry an unknown. 0 is the assumption the layout is normalized, which
     is what every single-output desktop reports anyway, and it keeps one
     unplaced output from moving the whole rectangle.
     """

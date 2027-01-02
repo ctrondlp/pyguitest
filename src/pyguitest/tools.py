@@ -246,6 +246,7 @@ class ExternalTool:
                 stdin=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=_VERSION_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired):

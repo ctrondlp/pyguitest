@@ -76,6 +76,17 @@ class TestAppIdTarget(unittest.TestCase):
         self.assertIsNone(winapp.app_id_target(["calc.exe"]))
         self.assertIsNone(winapp.app_id_target(["notepad.exe", "file.txt"]))
 
+    def test_a_path_object_is_a_command_part_like_any_other(self):
+        # Popen takes path-likes, so start_app does. Measured on a live
+        # desktop: `[Path(sys.executable), "-c", "pass"]` raised
+        # AttributeError here, on `first.lower()`.
+        from pathlib import Path
+
+        self.assertIsNone(winapp.app_id_target([Path("python.exe"), "-c", "pass"]))
+        with mock.patch.object(winapp.shutil, "which", return_value=None):
+            target = winapp.app_id_target([AUMID, Path("report.txt")])
+        self.assertEqual(target, (AUMID, ["report.txt"]))
+
     def test_the_hash_must_be_exactly_thirteen_characters(self):
         short = "Microsoft.WindowsCalculator_8wekyb3d8bbw!App"
         long = "Microsoft.WindowsCalculator_8wekyb3d8bbwez!App"

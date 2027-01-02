@@ -177,25 +177,42 @@ class TestThePublicKeyVocabulary(unittest.TestCase):
         self.assertEqual(key_name_for_virtual_key(VK["VK_OEM_MINUS"]), "minus")
 
     def test_a_code_this_package_cannot_name_answers_nothing(self):
-        # VK_KANA (0x15) is a real Windows virtual key with no keysym
-        # counterpart here, and an empty answer is how a caller finds that out
+        # VK_PACKET (0xE7) is a real Windows virtual key with no keysym
+        # counterpart, and an empty answer is how a caller finds that out
         # rather than being handed a name that would not replay.
-        self.assertEqual(key_names_for_virtual_key(0x15), ())
-        self.assertIsNone(key_name_for_virtual_key(0x15))
+        self.assertEqual(key_names_for_virtual_key(0xE7), ())
+        self.assertIsNone(key_name_for_virtual_key(0xE7))
 
-    def test_the_five_codes_with_two_names_answer_both_canonical_first(self):
+    def test_the_codes_with_two_names_answer_both_canonical_first(self):
         for code, expected in (
             (VK["VK_RETURN"], ("return", "kp_enter")),
             (VK["VK_LWIN"], ("meta_l", "super_l")),
             (VK["VK_RWIN"], ("meta_r", "super_r")),
             (VK["VK_CANCEL"], ("cancel", "break")),
             (VK["VK_RMENU"], ("alt_r", "iso_level3_shift")),
+            (VK["VK_PRIOR"], ("prior", "page_up", "kp_prior", "kp_page_up")),
+            (VK["VK_NEXT"], ("next", "page_down", "kp_next", "kp_page_down")),
+            (VK["VK_HOME"], ("home", "kp_home")),
+            (VK["VK_END"], ("end", "kp_end")),
+            (VK["VK_LEFT"], ("left", "kp_left")),
+            (VK["VK_RIGHT"], ("right", "kp_right")),
+            (VK["VK_UP"], ("up", "kp_up")),
+            (VK["VK_DOWN"], ("down", "kp_down")),
+            (VK["VK_INSERT"], ("insert", "kp_insert")),
+            (VK["VK_DELETE"], ("delete", "kp_delete")),
+            (VK["VK_CLEAR"], ("clear", "kp_begin")),
+            (VK["VK_TAB"], ("tab", "iso_left_tab")),
+            (VK["VK_OEM_PLUS"], ("equal", "kp_equal")),
+            (VK["VK_SNAPSHOT"], ("print", "sys_req")),
+            (VK["VK_HANGUL"], ("hangul", "hiragana_katakana")),
+            (VK["VK_HANJA"], ("hangul_hanja", "kanji", "zenkaku_hankaku")),
+            (VK["VK_CONVERT"], ("henkan", "henkan_mode")),
         ):
             with self.subTest(code=code):
                 self.assertEqual(key_names_for_virtual_key(code), expected)
 
     def test_the_pairs_written_down_are_every_pair_in_the_table(self):
-        # The five above are only honest if they are all of them. `VK_RWIN` was
+        # The pairs above are only honest if they are all of them. `VK_RWIN` was
         # in the table, in neither this list nor the prose that counts it --
         # and every other assertion here still passed, because a test can only
         # find the pairs somebody remembered to write down.
@@ -205,11 +222,28 @@ class TestThePublicKeyVocabulary(unittest.TestCase):
         self.assertEqual(
             with_two_names,
             {
+                VK["VK_HOME"],
+                VK["VK_END"],
+                VK["VK_LEFT"],
+                VK["VK_RIGHT"],
+                VK["VK_UP"],
+                VK["VK_DOWN"],
+                VK["VK_INSERT"],
+                VK["VK_DELETE"],
+                VK["VK_CLEAR"],
+                VK["VK_TAB"],
+                VK["VK_OEM_PLUS"],
                 VK["VK_RETURN"],
                 VK["VK_LWIN"],
                 VK["VK_RWIN"],
                 VK["VK_CANCEL"],
                 VK["VK_RMENU"],
+                VK["VK_PRIOR"],
+                VK["VK_NEXT"],
+                VK["VK_SNAPSHOT"],
+                VK["VK_HANGUL"],
+                VK["VK_HANJA"],
+                VK["VK_CONVERT"],
             },
         )
 
@@ -423,12 +457,12 @@ class TestRegistration(unittest.TestCase):
 
     def fresh_registry(self):
         """`available()` as a process that has only imported the package sees it."""
-        root = Path(__file__).resolve().parents[1]
+        source = Path(_winapi.__file__).resolve().parents[2]
         result = subprocess.run(
             [sys.executable, "-c", _PROBE],
             capture_output=True,
             text=True,
-            env={**os.environ, "PYTHONPATH": str(root / "src")},
+            env={**os.environ, "PYTHONPATH": str(source)},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return [name for name in result.stdout.strip().split(",") if name]

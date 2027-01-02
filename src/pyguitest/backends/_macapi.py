@@ -177,7 +177,7 @@ def screen_recording_allowed() -> bool:
     """`kTCCServiceScreenCapture`, which window and screen pixels come from.
 
     Its own service, preflighted separately from Accessibility throughout: a
-    capture backend honours this answer and nothing else, and the AX
+    capture backend honors this answer and nothing else, and the AX
     backend's reduced capability set keeps `SCREEN_CAPTURE` for exactly this
     reason -- a denied Accessibility grant says nothing about it.
     """

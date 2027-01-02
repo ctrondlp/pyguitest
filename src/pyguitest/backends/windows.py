@@ -175,11 +175,12 @@ class SwayBackend(_WindowBackend):
     def _window(self, node):
         """Build a Window from a sway tree node."""
         return Window(
-            handle=node["id"],
+            handle=node.get("id"),
             backend=self,
             title=node.get("name") or "",
             app_id=node.get("app_id")
-            or node.get("window_properties", {}).get("class", ""),
+            or (node.get("window_properties") or {}).get("class")
+            or "",
             pid=node.get("pid"),
         )
 
@@ -373,7 +374,7 @@ class SwayBackend(_WindowBackend):
         Despite the name, sway's `kill` is the graceful route: it sends the
         surface an xdg toplevel close event rather than touching the
         process, so an application with unsaved work answers with its own
-        "Save changes?" dialog -- the behaviour `close_window` promises.
+        "Save changes?" dialog -- the behavior `close_window` promises.
         """
         self.require(Capability.WINDOW_CLOSE)
         return self._command(window, "kill")
@@ -429,7 +430,7 @@ class SwayBackend(_WindowBackend):
         A generator function, so the subscription opens on the first
         `next()` -- the same point every other backend's `window_events`
         opens its own, which is what lets `Session.window_events` document
-        one behaviour without naming a platform. Deliberately *not* eager:
+        one behavior without naming a platform. Deliberately *not* eager:
         the subscription is a real resource (a second IPC socket, see
         `_subscription_transport`), so an iterator a caller took and
         abandoned would hold one until it was collected, and the capability
@@ -506,13 +507,7 @@ class SwayBackend(_WindowBackend):
                     container = payload.get("container") or {}
                     yield WindowEvent(
                         change=payload.get("change", ""),
-                        window=Window(
-                            handle=container.get("id"),
-                            backend=self,
-                            title=container.get("name") or "",
-                            app_id=container.get("app_id") or "",
-                            pid=container.get("pid"),
-                        ),
+                        window=self._window(container),
                     )
             finally:
                 # The payloads first, and explicitly: they own the
@@ -606,7 +601,7 @@ class SwayBackend(_WindowBackend):
         `rect` is logical on both axes and in both halves, which is
         measured rather than assumed: on a two-output headless session,
         scaling one output to 2 took its `rect` from 1280x720 to 640x360
-        and left its neighbour's origin at the neighbour's own logical
+        and left its neighbor's origin at the neighbor's own logical
         width. So nothing is divided here, unlike `kscreen` and
         `hyprland`, whose sizes arrive in physical pixels.
 
@@ -642,7 +637,7 @@ class SwayBackend(_WindowBackend):
         this backend's own `geometry()` has always read window rectangles
         out of the same space.
 
-        **sway does not normalise its layout to the corner**, which is why
+        **sway does not normalize its layout to the corner**, which is why
         `layout_region` takes the smallest origin rather than assuming
         (0, 0). Measured on a two-output headless session: moving one
         output to `position -1000 -50` reported `x: -1000, y: -50` and
@@ -858,8 +853,14 @@ class HyprlandBackend(_WindowBackend):
         with 27 interactions that never reported: `activate_window` was
         answering with an error string instead of focusing, so no window had
         focus and every injected key went nowhere.
+
+        The window is looked for first, because not every dispatcher says
+        when it is missing: a focus does, and a close answers "ok".
         """
-        target = f"address:{self._handle(window)}"
+        handle = self._handle(window)
+        if not any(c.get("address") == handle for c in self.transport.clients()):
+            raise WindowNotFound(f"no window at address {handle!r}")
+        target = f"address:{handle}"
         legacy = f"{command} {params}{target}"
         if self._lua_dispatch is None:
             reply = self.transport.dispatch(legacy)
@@ -1098,7 +1099,7 @@ class HyprlandBackend(_WindowBackend):
         `_monitor_rects`. A rectangle built from a logical origin and a
         physical extent overstates the desktop by the scale, and overstates
         it *asymmetrically* on a multi-monitor layout, since each origin
-        already accounts for its neighbours' logical widths.
+        already accounts for its neighbors' logical widths.
         """
         self.require(Capability.SCREEN_INFO)
         return layout_region(
@@ -1139,7 +1140,7 @@ _NIRI_MISSING_WINDOW = ("no such window", "no window", "not found", "does not ex
 Matched as substrings of the daemon's own message rather than against an
 error code, because niri's Reply carries prose on that arm -- the same
 way `_LUA_DISPATCH_REFUSALS` above reads Hyprland's reply and
-`SwayBackend._error_for` reads sway's. A refusal this does not recognise
+`SwayBackend._error_for` reads sway's. A refusal this does not recognize
 stays a typed `PyGUITestError`, so nothing is silently read as a stale
 handle.
 """
@@ -2168,8 +2169,17 @@ class KdotoolBackend(_WindowBackend):
         )
 
     def _act(self, window, command, *args):
-        """Run a kdotool command against one window."""
-        return self._runner(["kdotool", command, self._handle(window), *args])
+        """Run a kdotool command against one window.
+
+        Asks for the window first, because kdotool exits 0 in silence for one
+        that has closed: every one of these returned normally having done
+        nothing. Before rather than after, since `windowclose` working is
+        also a window that is gone.
+        """
+        handle = self._handle(window)
+        if not (self._runner(["kdotool", "getwindowgeometry", handle]) or "").strip():
+            raise WindowNotFound(f"no window with id {handle!r}; it has closed")
+        return self._runner(["kdotool", command, handle, *args])
 
     def activate_window(self, window):
         """Raise and focus a window."""

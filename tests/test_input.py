@@ -5,13 +5,15 @@ flags, and the rest is honesty: an adapter that cannot do something has to
 say so rather than appear to have tried.
 """
 
+import string
+import subprocess
 import unittest
 import warnings
 from unittest import mock
 
 import pyguitest
 from pyguitest import tools
-from pyguitest.backends.input import KeymapWarning, ToolInputBackend
+from pyguitest.backends.input import _WTYPE_SHIFTED, KeymapWarning, ToolInputBackend
 from pyguitest.capabilities import Capability
 from pyguitest.errors import BackendUnavailable, CapabilityUnsupported, PyGUITestError
 
@@ -87,6 +89,17 @@ class TestCommandConstruction(unittest.TestCase):
         gui = self._backend("ydotool")
         with self.assertRaises(CapabilityUnsupported):
             gui.press_button(4)
+
+    def test_ydotool_refuses_text_it_would_leave_out(self):
+        gui = self._backend("ydotool")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for text in ("caf\u00e9", "\u20ac5"):
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    gui.type_text(text)
+            self.assertEqual(self.runner.calls, [])
+            gui.type_text("".join(map(chr, range(32, 127))) + "\n\t")
+        self.assertEqual(len(self.runner.calls), 1)
 
     def test_ydotool_absolute_motion(self):
         gui = self._backend("ydotool")
@@ -267,6 +280,74 @@ class TestWtypeModifierBatching(unittest.TestCase):
                 ]
             ],
         )  # fmt: skip
+
+    def _keys(self, press):
+        gui = self._backend()
+        press(gui)
+        (argv,) = self.runner.calls
+        return argv[1 : -len(self.LAST)]
+
+    def test_shift_on_its_own_sends_what_the_key_types_with_it(self):
+        # wtype's keymap has one symbol a key, so Shift alone changed nothing:
+        # `+(x)` typed "x" and `+(1)` typed "1" on Hyprland.
+        for key, symbol in (("x", "U0058"), ("1", "exclam"), ("Tab", "ISO_Left_Tab")):
+            for shift in ("Shift_L", "Shift_R"):
+                with self.subTest(key=key, shift=shift):
+
+                    def chord(gui, key=key, shift=shift):
+                        gui.press_key(shift)
+                        gui.press_key(key)
+                        gui.release_key(key)
+                        gui.release_key(shift)
+
+                    self.assertEqual(
+                        self._keys(chord),
+                        ["-M", "shift", "-P", symbol, "-p", symbol, "-m", "shift"],
+                    )
+
+    def test_a_key_is_released_under_the_name_it_was_pressed_by(self):
+        def rolled(gui):
+            gui.press_key("Shift_L")
+            gui.press_key("x")
+            gui.release_key("Shift_L")
+            gui.release_key("x")
+
+        self.assertEqual(
+            self._keys(rolled),
+            ["-M", "shift", "-P", "U0058", "-m", "shift", "-p", "U0058"],
+        )
+
+    def test_a_key_shift_does_not_change_keeps_its_name(self):
+        def chord(gui):
+            gui.press_key("Shift_L")
+            gui.press_key("Left")
+            gui.release_key("Left")
+            gui.release_key("Shift_L")
+
+        self.assertEqual(
+            self._keys(chord),
+            ["-M", "shift", "-P", "Left", "-p", "Left", "-m", "shift"],
+        )
+
+    def test_every_character_send_keys_can_shift_comes_out_as_itself(self):
+        # The names X11's keysymdef.h gives these characters, and code points
+        # for the capitals: wtype reads "X" as "x".
+        names = {
+            "!": "exclam", "@": "at", "#": "numbersign", "$": "dollar",
+            "%": "percent", "^": "asciicircum", "&": "ampersand",
+            "*": "asterisk", "(": "parenleft", ")": "parenright",
+            "_": "underscore", "+": "plus", "{": "braceleft",
+            "}": "braceright", "|": "bar", ":": "colon", '"': "quotedbl",
+            "<": "less", ">": "greater", "?": "question", "~": "asciitilde",
+            **{letter: f"U{ord(letter):04X}" for letter in string.ascii_uppercase},
+        }  # fmt: skip
+        gui = self._backend()
+        shifted = {}
+        for char in map(chr, range(32, 127)):
+            key, needs_shift = gui.resolve_char_key(char)
+            if needs_shift:
+                shifted[char] = _WTYPE_SHIFTED[key]
+        self.assertEqual(shifted, names)
 
     def test_type_text_while_a_modifier_is_held_is_refused_not_silent(self):
         # press_key("Control_L"); type_text("a"); release_key("Control_L")
@@ -587,6 +668,26 @@ class TestFailurePropagation(unittest.TestCase):
             self.assertIn("no output", str(ctx.exception))
         finally:
             subprocess.run = original
+
+
+class TestAnUnknownKeyName(unittest.TestCase):
+    """The caller's mistake, raised as `ValueError` like every other backend."""
+
+    def _run(self, tool, returncode, stderr):
+        done = subprocess.CompletedProcess([], returncode, "", stderr)
+        gui = ToolInputBackend(BY_NAME[tool])
+        with mock.patch("pyguitest.backends.input.subprocess.run", return_value=done):
+            gui.press_key("Nonsense")
+            gui.release_key("Nonsense")
+
+    def test_xdotool_ignores_it_and_exits_0(self):
+        said = "(symbol) No such key name 'Nonsense'. Ignoring it.\n"
+        with self.assertRaisesRegex(ValueError, "Nonsense"):
+            self._run("xdotool", 0, said)
+
+    def test_wtype_fails(self):
+        with self.assertRaisesRegex(ValueError, "Nonsense"):
+            self._run("wtype", 1, "Unknown key 'Nonsense'\n")
 
 
 if __name__ == "__main__":

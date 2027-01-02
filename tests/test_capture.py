@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from pyguitest import tools
+from pyguitest.backends import capture as capture_module
 from pyguitest.backends.base import (
     GUIBackend,
     check_region,
@@ -1196,6 +1197,68 @@ class TestTheMacWindowRoute(unittest.TestCase):
                 capture_window_id(48, SHOT)
         self.assertIn("screencapture", str(caught.exception))
         self.assertIn("empty", str(caught.exception))
+
+
+class TestACaptureThatFailsIsTypedForTheComposite(unittest.TestCase):
+    """What `_grab` does next is decided by the exception's type."""
+
+    def _gui(self, runner):
+        return ToolCaptureBackend(BY_NAME["gnome-screenshot"], runner=runner)
+
+    def _without_a_crop_tool(self, argv):
+        if argv[0] in ("magick", "convert"):
+            return capture_module._run_tool(["pyguitest-no-such-crop-tool"])
+        _write_fake_image(argv)
+        return argv
+
+    def test_a_missing_crop_tool_refuses_the_region_and_not_the_backend(self):
+        # It was a bare FileNotFoundError, which ended the whole composite
+        # capture rather than moving on to the next member.
+        gui = self._gui(self._without_a_crop_tool)
+        with self.assertRaises(CaptureRegionUnsupported) as caught:
+            gui.capture(path=SHOT, region=REGION)
+        self.assertIn("could not be run", str(caught.exception))
+        self.assertEqual(gui.capture(path=SHOT), SHOT)
+
+    def test_a_crop_that_hangs_is_still_remembered(self):
+        def runner(argv):
+            if argv[0] in ("magick", "convert"):
+                raise PyGUITestError("hung") from subprocess.TimeoutExpired(argv, 15)
+            _write_fake_image(argv)
+            return argv
+
+        with self.assertRaises(PyGUITestError) as caught:
+            self._gui(runner).capture(path=SHOT, region=REGION)
+        self.assertNotIsInstance(caught.exception, CaptureRegionUnsupported)
+
+    def test_a_capture_tool_that_cannot_be_run_is_a_pyguitest_error(self):
+        with self.assertRaises(PyGUITestError) as caught:
+            capture_module._run_tool(["pyguitest-no-such-tool"])
+        self.assertIn("pyguitest-no-such-tool", str(caught.exception))
+
+    def _files_left_by(self, call):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(tempfile, "tempdir", folder):
+                with self.assertRaises(PyGUITestError):
+                    call()
+            return os.listdir(folder)
+
+    def test_a_failed_capture_leaves_no_temporary_behind(self):
+        def runner(argv):
+            raise PyGUITestError("no")
+
+        gui = self._gui(runner)
+        self.assertEqual(self._files_left_by(gui.capture), [])
+        self.assertEqual(self._files_left_by(lambda: gui.capture(region=REGION)), [])
+
+    def test_a_path_the_caller_named_is_never_removed(self):
+        def runner(argv):
+            raise PyGUITestError("no")
+
+        with tempfile.NamedTemporaryFile(suffix=".png") as named:
+            with self.assertRaises(PyGUITestError):
+                self._gui(runner).capture(path=named.name)
+            self.assertTrue(os.path.exists(named.name))
 
 
 if __name__ == "__main__":

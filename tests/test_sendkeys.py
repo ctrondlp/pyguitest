@@ -5,12 +5,14 @@ grammar itself -- modifiers, grouping, {} aliases, repeats, PAUSE -- is
 backend-independent logic sitting on top of press_key/release_key/wait.
 """
 
+import dataclasses
 import unittest
 from unittest import mock
 
 import pyguitest
 from pyguitest.backends.base import GUIBackend
 from pyguitest.capabilities import Capability, CapabilitySet
+from pyguitest.session import Compositor
 
 
 class RecordingBackend(GUIBackend):
@@ -41,8 +43,13 @@ class RecordingBackend(GUIBackend):
 
 
 def session():
-    """A Session over a fresh RecordingBackend."""
-    return pyguitest.Session(RecordingBackend(), pyguitest.detect())
+    """A Session over a fresh RecordingBackend.
+
+    Never on KWin, wherever the suite runs: there `send_keys` waits before a
+    modifier, and these tests count the sleeps.
+    """
+    environment = dataclasses.replace(pyguitest.detect(), compositor=Compositor.OTHER)
+    return pyguitest.Session(RecordingBackend(), environment)
 
 
 def tap(name):

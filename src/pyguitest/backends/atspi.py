@@ -38,6 +38,7 @@ from ..errors import (
     ElementNotActionable,
     ElementNotFound,
     PyGUITestError,
+    WindowNotFound,
 )
 from ..roles import Role, canonical_role, spellings
 from ..session import SessionType
@@ -445,7 +446,7 @@ def _x11_bus_applies() -> bool:
     an XWayland desktop sets both and never reads the property, and anything
     that unsets `WAYLAND_DISPLAY` -- the recorder's `scoped_environment`,
     a hand-run `env -u` -- swings libatspi onto a property nothing clears.
-    Taken from libatspi's source rather than inferred from behaviour.
+    Taken from libatspi's source rather than inferred from behavior.
 
     Which display that is comes from `_x11_display()`, not from `DISPLAY`
     alone: libatspi asks `spi_display_name()`, which prefers
@@ -1449,7 +1450,7 @@ class Element(SharedElement):
         Measured on a Debian 13 GNOME/Wayland session driving an XWayland
         client, `x11+atspi` composed and every pointer capability reported:
 
-            gui.move_mouse(centre); gui.click()   -> the dialog opened
+            gui.move_mouse(center); gui.click()   -> the dialog opened
             gui.click_element(element)            -> the dialog opened
             element.click(via="pointer")          -> nothing happened at all
 
@@ -1550,7 +1551,7 @@ class Element(SharedElement):
                 _BACKEND_NAME,
                 "this element refused keyboard focus -- it publishes no "
                 "AT-SPI Component interface, or its toolkit declined to take "
-                "focus; `focusable` is the question asked first",
+                "focus; clicking it is the other way in",
             )
 
     def set_text(self, text):
@@ -1571,9 +1572,18 @@ class Element(SharedElement):
                 _BACKEND_NAME,
                 "this element would not take text through the accessible "
                 "interface -- it publishes no AT-SPI EditableText, or is "
-                "read-only; `editable` is the question asked first, and "
-                "`Session.type_text` sends real keys instead",
+                "read-only; `Session.type_text` sends real keys instead",
             )
+        # GTK leaves the caret at the start, and so does Qt in a multi-line
+        # field, where Qt's single-line one leaves it at the end. Suppressed
+        # because the text did land: a field with no Text interface has no
+        # caret to place.
+        with contextlib.suppress(Exception):
+            _element_call("set_text", self._caret_to_end)
+
+    def _caret_to_end(self):
+        """Put the caret after the last character."""
+        self.node.set_caret_offset(self.node.get_character_count())
 
     def do_action(self, name):
         """Perform a named accessible action, such as "click" or "activate".
@@ -1725,11 +1735,22 @@ class Element(SharedElement):
             # that path was reached by injection rather than found in the
             # field.)
             is_entry = _build_predicate(Role.ENTRY, None, None, None, None, None)
-            for child in self.node.children:
-                if is_entry(child):
-                    child.text = option
-                    return True
-            return False
+            entry = next((c for c in self.node.children if is_entry(c)), None)
+            if entry is None:
+                return False
+            # The entry takes any text, so a misspelled option was written in
+            # as a new value here while Windows and macOS said it was missing.
+            # Where the box publishes no options yet there is nothing to
+            # check against.
+            offered = [o.name for o in self.options()]
+            if offered and option not in offered:
+                raise ElementNotFound(
+                    f"no option named {option!r} is in {self!r}; it offers "
+                    f"{', '.join(repr(name) for name in offered)}. To type a "
+                    "value of your own, use set_text() on the box's entry"
+                )
+            entry.text = option
+            return True
 
         if not _run_bounded(_DEFAULT_CALL_TIMEOUT, _pick):
             try:
@@ -2806,7 +2827,7 @@ class AtspiBackend(GUIBackend):
         single underlying AT-SPI call before treating it as hung rather than
         slow and raising `BackendCallTimeout` -- `find_elements`, `extents`,
         `element_at`, `windows`, `active_window`, `activate_window`,
-        `is_window_viewable` and `geometry` all honour it. See that error's
+        `is_window_viewable` and `geometry` all honor it. See that error's
         and `_run_bounded`'s own docstrings for why this exists and why it
         is a worker-thread join rather than a `signal.alarm`. Settable per
         session via `connect(backend_options={"atspi": {"call_timeout": ...}})`.
@@ -4187,7 +4208,7 @@ class AtspiBackend(GUIBackend):
         Measured on a GTK3 notebook: the page tab reports (133, 141, 54,
         30), its content filler (113, 175, 494, 312), and the `Save` button
         inside that (113, 217, 494, 34). Asked about the button's own
-        centre, the tab list answered `None` and the page tab answered the
+        center, the tab list answered `None` and the page tab answered the
         filler correctly -- so one step through the tab is all that is
         missing.
 
@@ -4644,7 +4665,8 @@ class AtspiBackend(GUIBackend):
     def active_window(self):
         """The focused window, or None."""
         self.require(Capability.WINDOW_STATE)
-        for window in self.windows():
+        # Topmost first, which is where the focused one is.
+        for window in reversed(self.windows()):
             # `get_state_set` first, `getState` second: dogtail 2.1.0 no
             # longer carries the camelCase alias this used to call, and the
             # handle is a dogtail-extended `Atspi.Accessible` rather than a
@@ -4666,7 +4688,16 @@ class AtspiBackend(GUIBackend):
             # raised CapabilityUnsupported from inside a capability the
             # backend had already advertised. `state_set` is on every
             # dogtail generation and needs neither.
-            names = _run_bounded(self._call_timeout, _node_state_names, window.handle)
+            try:
+                names = _run_bounded(
+                    self._call_timeout, _node_state_names, window.handle
+                )
+            except BackendCallTimeout:
+                raise
+            except Exception:
+                if self._node_still_answers(window.handle):
+                    raise
+                continue  # closed since the list was read
             if "ACTIVE" in names:
                 return window
         return None
@@ -4685,7 +4716,20 @@ class AtspiBackend(GUIBackend):
         # really the same dogtail Node, which nothing here has a static type
         # for since dogtail is an optional runtime import.
         node: Any = window.handle if isinstance(window, Window) else window.node
-        return bool(_run_bounded(self._call_timeout, lambda: node.showing))
+        with self._closed_window_is_not_found(node):
+            return bool(_run_bounded(self._call_timeout, lambda: node.showing))
+
+    @contextlib.contextmanager
+    def _closed_window_is_not_found(self, node):
+        """Turn whatever a closed window's node raises into `WindowNotFound`."""
+        try:
+            yield
+        except BackendCallTimeout:
+            raise
+        except Exception as exc:
+            if self._node_still_answers(node):
+                raise
+            raise WindowNotFound(f"window is gone: {exc}") from exc
 
     def _pyatspi(self, capability):
         """The pyatspi module, or a typed error naming what wanted it.
@@ -4740,7 +4784,7 @@ class AtspiBackend(GUIBackend):
         on every desktop in the fleet's matrix is the compositor backend or
         `x11`. Verified rather than withheld outright because the lever is
         the toolkit's, and a toolkit and manager this has not met may well
-        honour it; withholding everywhere would be a claim about desktops
+        honor it; withholding everywhere would be a claim about desktops
         nobody has measured.
         """
         self.require(Capability.WINDOW_ACTIVATE)
@@ -4756,7 +4800,8 @@ class AtspiBackend(GUIBackend):
         # verified on a grabFocus that changed nothing.
         was_active = None if self._activation_verified else self._already_active(window)
         establishes_a_transition = was_active is False
-        _run_bounded(self._call_timeout, window.handle.grabFocus)
+        with self._closed_window_is_not_found(window.handle):
+            _run_bounded(self._call_timeout, window.handle.grabFocus)
         if self._activation_verified or not establishes_a_transition:
             return
         deadline = time.monotonic() + _ACTIVATION_SETTLE

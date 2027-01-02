@@ -30,7 +30,7 @@ _BIT_DEPTH = 8
 
 # Filter type 0 ("None") per scanline: store the bytes as they are. The other
 # four filters exist to help compression on photographic data and cost a pass
-# over every row to choose between; a screenshot is mostly flat colour, which
+# over every row to choose between; a screenshot is mostly flat color, which
 # zlib already handles well, so the extra passes would buy little.
 _FILTER_NONE = 0
 

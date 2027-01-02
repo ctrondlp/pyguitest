@@ -29,7 +29,7 @@ KEY_LEFTSHIFT = 42
 KEY_RIGHTALT = 100
 
 
-def _real_keymap_text(layout):
+def _real_keymap_text(layout, variant=None):
     """Compile a real keymap for `layout` via xkeyboard-config, or None."""
     try:
         lib = ctypes.CDLL("libxkbcommon.so.0")
@@ -57,7 +57,9 @@ def _real_keymap_text(layout):
     context = lib.xkb_context_new(0)
     if not context:
         return None
-    names = Names(None, None, layout.encode(), None, None)
+    names = Names(
+        None, None, layout.encode(), variant.encode() if variant else None, None
+    )
     keymap = lib.xkb_keymap_new_from_names(context, ctypes.byref(names), 0)
     if not keymap:
         return None
@@ -419,6 +421,213 @@ class TestNeededMods(unittest.TestCase):
         # A set bit at an unnamed index names nothing (same as before -- an
         # unnamed modifier cannot be expressed as a name anyway).
         self.assertEqual(xkb.Keymap._needed_mods(mod_names, 1 << 2), ())
+
+
+class _Simulator:
+    """libxkbcommon's own state machine, driven directly.
+
+    Independent of `xkb.Keymap` on purpose: it is what says which keysym a
+    key produces with a given set of keys held, so a route `Keymap` resolved
+    can be checked against the library rather than against `Keymap`.
+    """
+
+    DOWN, UP = 1, 0
+    LOCKED = 4
+
+    def __init__(self, text):
+        lib = ctypes.CDLL("libxkbcommon.so.0")
+        pointer, u32 = ctypes.c_void_p, ctypes.c_uint32
+        lib.xkb_context_new.restype = pointer
+        lib.xkb_keymap_new_from_string.argtypes = [
+            pointer,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.xkb_keymap_new_from_string.restype = pointer
+        lib.xkb_state_new.argtypes = [pointer]
+        lib.xkb_state_new.restype = pointer
+        lib.xkb_state_unref.argtypes = [pointer]
+        lib.xkb_state_update_key.argtypes = [pointer, u32, ctypes.c_int]
+        lib.xkb_state_key_get_syms.argtypes = [
+            pointer,
+            u32,
+            ctypes.POINTER(ctypes.POINTER(u32)),
+        ]
+        lib.xkb_state_serialize_mods.argtypes = [pointer, ctypes.c_int]
+        lib.xkb_state_serialize_mods.restype = u32
+        self.lib = lib
+        self.keymap = lib.xkb_keymap_new_from_string(
+            lib.xkb_context_new(0), text.encode(), 1, 0
+        )
+
+    def state(self):
+        return self.lib.xkb_state_new(self.keymap)
+
+    def key(self, state, evdev, direction):
+        self.lib.xkb_state_update_key(state, evdev + xkb.EVDEV_OFFSET, direction)
+
+    def syms(self, state, evdev):
+        out = ctypes.POINTER(ctypes.c_uint32)()
+        count = self.lib.xkb_state_key_get_syms(
+            state, evdev + xkb.EVDEV_OFFSET, ctypes.byref(out)
+        )
+        return [out[i] for i in range(count)]
+
+    def locked(self, state):
+        return self.lib.xkb_state_serialize_mods(state, self.LOCKED)
+
+    def produced(self, evdev, modifiers):
+        """The keysyms `evdev` yields with `modifiers` held, from a fresh state."""
+        state = self.state()
+        try:
+            for modifier in modifiers:
+                self.key(state, modifier, self.DOWN)
+            return self.syms(state, evdev)
+        finally:
+            self.lib.xkb_state_unref(state)
+
+
+class TestEveryResolvedRouteProducesItsKeysym(unittest.TestCase):
+    """What `Keymap` says to press is what libxkbcommon says it types.
+
+    Compared across layouts rather than pinned on the one that was noticed.
+    Both defects this answers were invisible on `us`, `de` and `fr`: the
+    modifier name table was wrong only where a layout puts a level behind
+    something other than AltGr (73 keysyms on `ca(multix)` resolved to a
+    route that typed another character or none), and the one-route index
+    failed only where the first key carrying a keysym held it behind a
+    modifier (123 keysyms on the Neo family, `Tab` and the arrows among
+    them, answered None).
+    """
+
+    LAYOUTS = (
+        ("us", None),
+        ("us", "intl"),
+        ("us", "dvorak"),
+        ("de", None),
+        ("de", "neo"),
+        ("de", "neo_qwertz"),
+        ("de", "bone"),
+        ("fr", None),
+        ("ca", "multix"),
+        ("ch", "fr"),
+        ("es", None),
+        ("gb", None),
+        ("ru", None),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        if not xkb.available():
+            raise unittest.SkipTest("libxkbcommon.so.0 is not available")
+        cls.texts = {}
+        for layout, variant in cls.LAYOUTS:
+            text = _real_keymap_text(layout, variant)
+            if text is not None:
+                cls.texts[(layout, variant)] = text
+        if ("us", None) not in cls.texts:
+            raise unittest.SkipTest("could not compile a real keymap")
+
+    def _each(self):
+        for names, text in self.texts.items():
+            keymap = xkb.Keymap(text)
+            self.addCleanup(keymap.close)
+            yield names, keymap, _Simulator(text)
+
+    def test_every_keysym_on_the_layout_resolves_to_a_route_that_types_it(self):
+        for names, keymap, simulator in self._each():
+            wrong, unreachable = [], []
+            for keysym in keymap._routes:
+                found = keymap._resolve(keysym)
+                if found is None:
+                    unreachable.append(hex(keysym))
+                    continue
+                keycode, modifiers = found
+                if keysym not in simulator.produced(keycode, modifiers):
+                    wrong.append((hex(keysym), keycode, modifiers))
+            with self.subTest(layout=names):
+                self.assertEqual(wrong, [])
+                self.assertEqual(unreachable, [])
+
+    def test_the_fifth_level_is_reached_through_its_own_modifier(self):
+        text = self.texts.get(("ca", "multix"))
+        if text is None:
+            self.skipTest("no ca(multix) in this xkeyboard-config")
+        keymap = xkb.Keymap(text)
+        self.addCleanup(keymap.close)
+        simulator = _Simulator(text)
+        for char in "\u00f8\u0153":  # o-slash and the oe ligature
+            with self.subTest(char=char):
+                keycode, modifiers = keymap.for_char(char)
+                self.assertNotEqual(modifiers, (KEY_RIGHTALT,))
+                self.assertIn(
+                    keymap.keysym_for_char(char),
+                    simulator.produced(keycode, modifiers),
+                )
+
+    def test_the_plain_key_is_found_past_a_modified_one_on_neo(self):
+        text = self.texts.get(("de", "neo"))
+        if text is None:
+            self.skipTest("no de(neo) in this xkeyboard-config")
+        keymap = xkb.Keymap(text)
+        self.addCleanup(keymap.close)
+        for name, evdev in (("Tab", 15), ("Left", 105), ("Home", 102)):
+            with self.subTest(key=name):
+                self.assertEqual(keymap.for_name(name), (evdev, ()))
+        for char in ",.":
+            with self.subTest(char=char):
+                self.assertIsNotNone(keymap.for_char(char))
+
+    def test_the_simplest_route_wins(self):
+        # A digit is on the top row with nothing held, and also on the
+        # keypad behind Num Lock; a capital is behind Shift, and also
+        # behind Caps Lock.
+        keymap = xkb.Keymap(self.texts[("us", None)])
+        self.addCleanup(keymap.close)
+        self.assertEqual(keymap.for_char("7"), (8, ()))
+        self.assertEqual(keymap.for_char("A"), (KEY_A, (KEY_LEFTSHIFT,)))
+
+    def test_a_lock_key_is_held_only_where_nothing_else_reaches_the_level(self):
+        for names, keymap, _simulator in self._each():
+            locks = keymap.lock_keys
+            with self.subTest(layout=names):
+                if names == ("us", None):
+                    # Not every layout: Neo has neither key locking.
+                    self.assertIn(69, locks)  # KEY_NUMLOCK
+                    self.assertIn(58, locks)  # KEY_CAPSLOCK
+                self.assertNotIn(KEY_LEFTSHIFT, locks)
+                for char in "aA1!":
+                    found = keymap.for_char(char)
+                    if found is not None:
+                        self.assertFalse(locks & set(found[1]))
+
+    def test_the_tap_after_a_held_lock_key_restores_the_lock_either_way(self):
+        # The promise `lock_keys` makes, checked against the state machine
+        # from both starting points: hold the lock key around the key, then
+        # tap it once more.
+        text = self.texts[("us", None)]
+        keymap = xkb.Keymap(text)
+        self.addCleanup(keymap.close)
+        simulator = _Simulator(text)
+        keycode, modifiers = keymap.for_name("KP_7")
+        (lock,) = modifiers
+        self.assertIn(lock, keymap.lock_keys)
+        for initially_on in (False, True):
+            state = simulator.state()
+            self.addCleanup(simulator.lib.xkb_state_unref, state)
+            if initially_on:
+                simulator.key(state, lock, simulator.DOWN)
+                simulator.key(state, lock, simulator.UP)
+            before = simulator.locked(state)
+            simulator.key(state, lock, simulator.DOWN)
+            typed = simulator.syms(state, keycode)
+            simulator.key(state, lock, simulator.UP)
+            simulator.key(state, lock, simulator.DOWN)
+            simulator.key(state, lock, simulator.UP)
+            with self.subTest(num_lock_was_on=initially_on):
+                self.assertEqual(typed, [keymap.keysym_for_name("KP_7")])
+                self.assertEqual(simulator.locked(state), before)
 
 
 if __name__ == "__main__":

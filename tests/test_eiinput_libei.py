@@ -105,7 +105,26 @@ class LibeiIntegrationTestCase(unittest.TestCase):
                     client_device = sender_event.device
 
         self.assertIsNotNone(client_device, "device never reached DEVICE_RESUMED")
+        # The server has to outlive this method. It was a local, so it was
+        # collected on return and the connection closed behind it -- and
+        # every call the test then made went to a dead socket, which the
+        # backend used to accept in silence. The test passed for as long as
+        # the backend did not notice a disconnect; see `_received`.
+        self._server = server
         return sender, client_device
+
+    def _received(self, sender):
+        """What the server has been sent so far, as event-type names."""
+        seen = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([self._server.fd], [], [], 0.2)
+            if not ready:
+                break
+            self._server.dispatch()
+            seen.extend(event.event_type.name for event in self._server.events)
+        sender.dispatch()
+        return seen
 
 
 @unittest.skipIf(ei is None, "python-libei is not installed")
@@ -117,14 +136,50 @@ class TestPointerMotionRoundTrips(LibeiIntegrationTestCase):
             ei.DeviceCapability.SCROLL,
         )
         sender, device = self._connected_sender(caps)
-        try:
-            gui = LibeiBackend(sender=sender, device=device)
-            gui.move_mouse(123, 45)
-            gui.press_button(1)
-            gui.release_button(1)
-            gui.scroll(dx=0, dy=3)
-        finally:
-            sender.dispatch()
+        gui = LibeiBackend(sender=sender, device=device)
+        gui.move_mouse(123, 45)
+        gui.press_button(1)
+        gui.release_button(1)
+        gui.scroll(dx=0, dy=3)
+        received = self._received(sender)
+        # The round trip the class name promises: each call arrived.
+        self.assertEqual(received.count("DEVICE_START_EMULATING"), 1)
+        self.assertEqual(received.count("POINTER_MOTION_ABSOLUTE"), 1)
+        self.assertEqual(received.count("BUTTON_BUTTON"), 2)
+        self.assertEqual(received.count("SCROLL_DISCRETE"), 1)
+
+    def test_a_server_that_goes_away_is_refused_by_name(self):
+        # The real wire's version of the fakes in test_eiinput.py: what
+        # libei reports when the compositor ends the connection, and that
+        # the backend stops claiming what it can no longer do.
+        from pyguitest.capabilities import Capability
+        from pyguitest.errors import CapabilityUnsupported
+
+        caps = (
+            ei.DeviceCapability.POINTER_ABSOLUTE,
+            ei.DeviceCapability.BUTTON,
+            ei.DeviceCapability.SCROLL,
+        )
+        sender, device = self._connected_sender(caps)
+        gui = LibeiBackend(sender=sender, device=device)
+        gui.move_mouse(1, 2)
+        self.assertIn("POINTER_MOTION_ABSOLUTE", self._received(sender))
+        self._server = None  # collected: the socket closes
+        import gc
+
+        gc.collect()
+        deadline = time.monotonic() + 5.0
+        raised = None
+        while raised is None and time.monotonic() < deadline:
+            try:
+                gui.move_mouse(3, 4)
+            except CapabilityUnsupported as exc:
+                raised = exc
+            else:
+                time.sleep(0.05)
+        self.assertIsNotNone(raised, "the disconnect was never noticed")
+        self.assertIn("ended the libei connection", str(raised))
+        self.assertNotIn(Capability.POINTER_MOVE, gui.capabilities)
 
 
 if __name__ == "__main__":

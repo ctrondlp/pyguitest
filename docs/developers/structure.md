@@ -9,7 +9,7 @@ pyguitest/
 ├── LICENSE                     GPL-2.0-or-later
 ├── pyproject.toml              packaging, ruff and pytest config
 ├── .pre-commit-config.yaml     ruff lint + format on commit
-├── .github/workflows/ci.yml    tests on 3.10-3.14, lint, types, D-Bus,
+├── .github/workflows/ci.yml    tests on 3.10-3.15, lint, types, D-Bus,
 │                               windows-latest and macos-latest jobs, a
 │                               headless GNOME compositor job on main, and
 │                               FreeBSD in a VM nightly
@@ -114,7 +114,7 @@ pyguitest/
 
 | | |
 |---|---|
-| PEP 8 | `ruff check` — `E W F I D B UP C4 SIM RET ARG` |
+| PEP 8 | `ruff check` — the rule families selected in `pyproject.toml` |
 | PEP 257 | every public class and function has a docstring |
 | PEP 484 | the public API is annotated; `mypy` is clean |
 | PEP 561 | `py.typed` ships, so editors see the annotations |

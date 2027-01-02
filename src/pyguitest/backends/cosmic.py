@@ -39,7 +39,6 @@ import os
 import select
 import socket
 import struct
-import tempfile
 import time
 import warnings
 from collections.abc import Iterator
@@ -57,6 +56,7 @@ from ..png import write_rgb
 from .base import (
     Screen,
     Window,
+    capture_path,
     check_region,
     fit_region,
     focused_last,
@@ -94,6 +94,7 @@ _SYNC = 0
 _GET_REGISTRY = 1
 _REGISTRY_BIND = 0
 _REGISTRY_GLOBAL = 0
+_REGISTRY_GLOBAL_REMOVE = 1
 _CALLBACK_DONE = 0
 
 # -- ext_foreign_toplevel_list_v1 ------------------------------------------
@@ -102,6 +103,7 @@ _CALLBACK_DONE = 0
 
 _EFL_TOPLEVEL = 0
 _EFL_FINISHED = 1
+_EFH_DESTROY = 0
 _EFH_CLOSED = 0
 _EFH_DONE = 1
 _EFH_TITLE = 2
@@ -111,6 +113,7 @@ _EFH_IDENTIFIER = 4
 # -- zcosmic_toplevel_info_v1 / zcosmic_toplevel_handle_v1 -----------------
 
 _ZTI_GET_COSMIC_TOPLEVEL = 1
+_ZTH_DESTROY = 0
 _ZTH_OUTPUT_ENTER = 4
 _ZTH_OUTPUT_LEAVE = 5
 _ZTH_STATE = 8
@@ -168,7 +171,7 @@ _ZXDG_OUT_LOGICAL_SIZE = 1
 _ZXDG_OUT_VERSION = 3
 """The xdg_output version this client binds.
 
-v2 adds name/description and v3 deprecates `done` in favour of
+v2 adds name/description and v3 deprecates `done` in favor of
 wl_output.done; neither matters here, since only logical_size is read and
 `_roundtrip` already waits for the whole burst. Bound at the highest so a
 compositor offering less is still served by `min(..., advertised)`.
@@ -218,7 +221,7 @@ _BUFFER_DESTROY = 0
 
 # The 8-bit shm formats COSMIC advertises, both BGR order: the low byte is R,
 # so a pixel is [R, G, B, A/X] in memory. The 10-bit variants ('AB30'/'XB30')
-# are skipped in favour of these; either 8-bit one decodes identically.
+# are skipped in favor of these; either 8-bit one decodes identically.
 _SHM_8BIT_FORMATS = frozenset({0x34324241, 0x34324258})  # ABGR8888, XBGR8888
 
 _REFRESH_DRAIN = 0.2
@@ -268,7 +271,7 @@ def _bgr_rows(raw: bytes, width: int, height: int) -> Iterator[bytes]:
     COSMIC's 8-bit shm formats store each pixel as [R, G, B, A/X], so a
     stride-3 scanline is the buffer's bytes 0, 1 and 2 of every 4. Slicing
     rather than a per-pixel loop keeps a 4K capture from spending a second in
-    Python on the colour shuffle.
+    Python on the color shuffle.
     """
     stride = width * 4
     for y in range(height):
@@ -567,6 +570,14 @@ class _Output:
         return float(max(self.scale, 1))
 
 
+class _CaptureEnded(OSError):
+    """The compositor ended one capture; the connection is still good.
+
+    An `OSError` so it stays what this connection raises, and its own type
+    because what was being captured going away is not the mechanism failing.
+    """
+
+
 class _CosmicConnection:
     """A minimal synchronous Wayland client for COSMIC's toplevel globals.
 
@@ -586,6 +597,13 @@ class _CosmicConnection:
         # zxdg_output_v1 id -> the wl_output id it describes, so a
         # logical_size event reaches the right _Output.
         self._xdg_outputs: dict[int, int] = {}
+        self._xdg_manager = 0
+        # Registry name -> wl_output id: a removal names only the former.
+        self._output_names: dict[int, int] = {}
+        # Set once the handshake has bound the outputs it found; one
+        # advertised after that has just been plugged in.
+        self._outputs_bound = False
+        self._output_arrived = False
         self._registry = 0
         self._info = 0
         self._manager = 0
@@ -706,20 +724,38 @@ class _CosmicConnection:
         coordinates absolute.
         """
         for name, (interface, advertised) in list(self._globals.items()):
-            if interface != "wl_output":
-                continue
-            object_id = self._allocate("wl_output")
-            self._send(
-                self._registry,
-                _REGISTRY_BIND,
-                [
-                    ("u", name),
-                    ("s", "wl_output"),
-                    ("u", min(_WOUT_VERSION, advertised)),
-                    ("n", object_id),
-                ],
-            )
-            self._outputs[object_id] = _Output()
+            if interface == "wl_output":
+                self._bind_output(name, advertised)
+        self._outputs_bound = True
+
+    def _bind_output(self, name: int, advertised: int) -> int:
+        """Bind the wl_output advertised as `name`, and return its object id."""
+        object_id = self._allocate("wl_output")
+        self._send(
+            self._registry,
+            _REGISTRY_BIND,
+            [
+                ("u", name),
+                ("s", "wl_output"),
+                ("u", min(_WOUT_VERSION, advertised)),
+                ("n", object_id),
+            ],
+        )
+        self._outputs[object_id] = _Output()
+        self._output_names[name] = object_id
+        return object_id
+
+    def _output_gone(self, name: int) -> None:
+        """Forget the output that was advertised as `name`, if it was one."""
+        object_id = self._output_names.pop(name, None)
+        if object_id is None:
+            return
+        del self._outputs[object_id]
+        for xdg_id, output_id in list(self._xdg_outputs.items()):
+            if output_id == object_id:
+                del self._xdg_outputs[xdg_id]
+        for toplevel in self._toplevels.values():
+            toplevel.outputs.discard(object_id)
 
     def _bind_xdg_outputs(self) -> None:
         """Ask for each bound output's logical size, where the protocol exists.
@@ -731,17 +767,21 @@ class _CosmicConnection:
         every COSMIC release before this did, and is still correct at an
         integer scale.
         """
-        manager = self._bind("zxdg_output_manager_v1", _ZXDG_OUT_VERSION)
-        if not manager:
-            return
+        self._xdg_manager = self._bind("zxdg_output_manager_v1", _ZXDG_OUT_VERSION)
         for output_id in list(self._outputs):
-            xdg_id = self._allocate("zxdg_output_v1")
-            self._send(
-                manager,
-                _ZXDG_OM_GET_XDG_OUTPUT,
-                [("n", xdg_id), ("o", output_id)],
-            )
-            self._xdg_outputs[xdg_id] = output_id
+            self._bind_xdg_output(output_id)
+
+    def _bind_xdg_output(self, output_id: int) -> None:
+        """Ask for one bound output's logical size, where that can be asked."""
+        if not self._xdg_manager:
+            return
+        xdg_id = self._allocate("zxdg_output_v1")
+        self._send(
+            self._xdg_manager,
+            _ZXDG_OM_GET_XDG_OUTPUT,
+            [("n", xdg_id), ("o", output_id)],
+        )
+        self._xdg_outputs[xdg_id] = output_id
 
     def _handshake(self, outputs_only: bool = False) -> None:
         self._registry = self._allocate("wl_registry")
@@ -807,6 +847,7 @@ class _CosmicConnection:
         `get_cosmic_toplevel`, so a request pass is followed by a bounded wait
         for the properties to land.
         """
+        self._drop_closed()
         requested = False
         for _ in range(4):
             self._roundtrip()
@@ -815,6 +856,12 @@ class _CosmicConnection:
                 for handle, toplevel in self._toplevels.items()
                 if toplevel.cosmic is None and not toplevel.closed
             ]
+            if self._output_arrived:
+                # Bound while that round trip was being read, so what
+                # describes it is still to come.
+                self._output_arrived = False
+                if not pending:
+                    continue
             if not pending:
                 break
             requested = True
@@ -829,6 +876,23 @@ class _CosmicConnection:
                 )
         if requested:
             self._wait_for_properties()
+
+    def _drop_closed(self) -> None:
+        """Destroy the handles of windows that have closed.
+
+        Both sides keep a closed window's objects until this client destroys
+        them, so a long session grew by two for every window it ever saw. One
+        an unread event still names is left for the next pass.
+        """
+        unread = {handle for _, handle in self._events}
+        for handle, toplevel in list(self._toplevels.items()):
+            if not toplevel.closed or handle in unread:
+                continue
+            if toplevel.cosmic is not None:
+                self._cosmic_handle.pop(toplevel.cosmic, None)
+                self._send(toplevel.cosmic, _ZTH_DESTROY, [])
+            self._send(handle, _EFH_DESTROY, [])
+            del self._toplevels[handle]
 
     def _wait_for_properties(self) -> None:
         """Wait (bounded) for the refresh cycle to deliver state and geometry.
@@ -916,6 +980,13 @@ class _CosmicConnection:
                 interface = reader.string()
                 version = reader.uint()
                 self._globals[name] = (interface, version)
+                if interface == "wl_output" and self._outputs_bound:
+                    self._bind_xdg_output(self._bind_output(name, version))
+                    self._output_arrived = True
+            elif opcode == _REGISTRY_GLOBAL_REMOVE:
+                name = _Reader(payload).uint()
+                self._globals.pop(name, None)
+                self._output_gone(name)
             return
         if object_id == self._list:
             self._handle_list(opcode, payload)
@@ -1146,7 +1217,7 @@ class _CosmicConnection:
                     elif opcode == _CCS_DONE:
                         break
                     elif opcode == _CCS_STOPPED:
-                        raise OSError(
+                        raise _CaptureEnded(
                             "COSMIC ended the capture session before offering "
                             "a buffer format; the window or output being "
                             "captured most likely went away"
@@ -1198,7 +1269,7 @@ class _CosmicConnection:
                         if opcode == _CCF_READY:
                             break
                         if opcode == _CCF_FAILED:
-                            raise OSError(
+                            raise _CaptureEnded(
                                 "COSMIC capture failed "
                                 f"(reason {_Reader(payload).uint()})"
                             )
@@ -1209,7 +1280,7 @@ class _CosmicConnection:
                         # this surfaces. Answering the session event too
                         # costs nothing and keeps the one ordering where it
                         # arrives alone from becoming another socket timeout.
-                        raise OSError(
+                        raise _CaptureEnded(
                             "COSMIC ended the capture session while the frame "
                             "was being captured; the window or output being "
                             "captured most likely went away"
@@ -1334,11 +1405,11 @@ class CosmicBackend(_WindowBackend):
         (0, 0): those origins are `wl_output.geometry`'s, which
         `_handle_xdg_output` records as agreeing with
         `xdg_output.logical_position`, and nothing in the protocol promises
-        the layout is normalised to the corner the way Mutter's is. On the
+        the layout is normalized to the corner the way Mutter's is. On the
         ordinary single-output desktop both readings are the same number.
         (The merge itself is `base.layout_region`, shared with the four
         backends that have since joined this one there -- sway proved the
-        un-normalised case on a real layout, where COSMIC's protocol only
+        un-normalized case on a real layout, where COSMIC's protocol only
         declines to promise it.)
 
         None when no output has been advertised -- there is no rectangle to
@@ -1662,7 +1733,7 @@ class CosmicBackend(_WindowBackend):
         pixel of the other. The fraction is gone by the time this runs, so a
         one-pixel straddle and a one-pixel covering overhang are the same
         integer rectangle -- the indistinguishability `fit_region` documents,
-        here against a neighbour that has content rather than a screen edge
+        here against a neighbor that has content rather than a screen edge
         that does not. It is bounded to that one pixel, and is the same
         tradeoff the single-output edge case already makes.
 
@@ -1703,6 +1774,27 @@ class CosmicBackend(_WindowBackend):
             )
         return None
 
+    def _frame(self, create_source, target, window=None):
+        """One frame of `target`, with each failure as the type `_grab` needs.
+
+        The connection reports everything as an `OSError`, which neither a
+        caller nor `CompositeBackend._grab` expects, so one ended the whole
+        capture instead of moving on to the next member. A source that went
+        away mid-capture says nothing about the next capture, so it is not
+        an error that retires this backend for the session; a connection that
+        broke or stopped answering is.
+        """
+        try:
+            try:
+                return self._conn._capture_frame(create_source(target))
+            except _CaptureEnded as exc:
+                if window is not None:
+                    self._conn._roundtrip()
+                    self._toplevel(window)  # raises WindowNotFound if gone
+                raise CaptureRegionUnsupported(str(exc)) from exc
+        except OSError as exc:
+            raise PyGUITestError(f"COSMIC screen capture failed: {exc}") from exc
+
     def capture(self, window=None, path=None, region=None):
         """Screenshot the desktop, one window, or one rectangle.
 
@@ -1730,8 +1822,9 @@ class CosmicBackend(_WindowBackend):
         if window is not None:
             handle = self._handle(window)
             self._toplevel(window)  # raises WindowNotFound if it is gone
-            source = self._conn._create_toplevel_source(handle)
-            width, height, raw = self._conn._capture_frame(source)
+            width, height, raw = self._frame(
+                self._conn._create_toplevel_source, handle, window
+            )
         else:
             if region is not None:
                 match = self._output_for_region(region)
@@ -1776,8 +1869,9 @@ class CosmicBackend(_WindowBackend):
                 output_id, region = match
             else:
                 output_id = next(iter(self._conn._outputs))
-            source = self._conn._create_output_source(output_id)
-            width, height, raw = self._conn._capture_frame(source)
+            width, height, raw = self._frame(
+                self._conn._create_output_source, output_id
+            )
             if region is not None:
                 # The region is logical, the buffer physical: scale both the
                 # offsets and the extent onto the buffer's grid, or a scaled
@@ -1834,11 +1928,9 @@ class CosmicBackend(_WindowBackend):
                     raw, width, height, left, top, right - left, bottom - top
                 )
                 width, height = right - left, bottom - top
-        if path is None:
-            descriptor, path = tempfile.mkstemp(suffix=".png")
-            os.close(descriptor)
-        write_rgb(path, width, height, _bgr_rows(raw, width, height))
-        return path
+        with capture_path(path) as out:
+            write_rgb(out, width, height, _bgr_rows(raw, width, height))
+            return out
 
 
 class HandshakeRefusalWarning(UserWarning):
@@ -1966,7 +2058,7 @@ def connect_cosmic() -> CosmicBackend | None:
         # Under warnings-as-errors (pytest's filterwarnings = error, the
         # usual regime in the suites this library serves) the warn itself
         # raises; swallowing exactly that keeps the probe's never-crash
-        # contract, which outranks the diagnostic -- the pre-fix behaviour
+        # contract, which outranks the diagnostic -- the pre-fix behavior
         # was connect() dying on a refusal, and an error filter must not
         # quietly bring it back.
         with contextlib.suppress(HandshakeRefusalWarning):

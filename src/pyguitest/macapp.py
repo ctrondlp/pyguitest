@@ -141,7 +141,10 @@ def bundle_target(
     """
     if not _DARWIN or isinstance(command, str) or not command:
         return None
-    first, *rest = command
+    # `os.fspath`, because Popen takes path-like arguments and so does
+    # `start_app`: the `"/" not in first` test below is a TypeError on a
+    # `Path`, raised before anything was launched.
+    first, *rest = (os.fspath(part) for part in command)
     # Path() first, string tests second: a trailing slash from tab
     # completion ("TextEdit.app/") and a case variant (".APP", real on
     # APFS's default-insensitive volumes) both name the same bundle, and
@@ -408,7 +411,7 @@ def launch_bundle(
 
     Always a *new* application instance (`createsNewApplicationInstance`),
     because `start_app`'s contract is a process the caller owns: the
-    default LaunchServices behaviour reuses a running instance, which
+    default LaunchServices behavior reuses a running instance, which
     reactivates someone else's window and hands back a process this
     caller must not stop. (The command-line spelling of the same trap is
     `open -a` versus `open -n -a`.)

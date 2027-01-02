@@ -268,7 +268,7 @@ class CapabilitySet(frozenset):
         return "\n".join(lines)
 
     def __repr__(self) -> str:
-        """The member names, in a form that can be pasted back into code."""
+        """The member names, sorted, for reading in a log or a failure message."""
         return f"CapabilitySet({{{', '.join(sorted(c.name for c in self))}}})"
 
     # frozenset's set operators return a plain frozenset even on a

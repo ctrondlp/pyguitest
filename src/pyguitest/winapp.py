@@ -100,7 +100,11 @@ def app_id_target(command: str | Sequence[str]) -> tuple[str, list[str]] | None:
     """
     if not _WINDOWS or isinstance(command, str) or not command:
         return None
-    first, *rest = command
+    # `os.fspath`, because Popen takes path-like arguments and so does
+    # `start_app`: `[Path(sys.executable), "-c", ...]` is an ordinary
+    # command, and testing it with `str` methods raised AttributeError
+    # before anything was launched -- measured on a live desktop.
+    first, *rest = (os.fspath(part) for part in command)
     if first.lower().startswith(_SHELL_PREFIX):
         app_id = first[len(_SHELL_PREFIX) :]
         return (app_id, list(rest)) if app_id else None
@@ -147,7 +151,7 @@ class PackagedAppProcess:
     """A `Popen` look-alike over a packaged application's process handle.
 
     The same role `macapp.BundleProcess` plays for launchd-owned macOS
-    applications, with one honest difference in the caller's favour:
+    applications, with one honest difference in the caller's favor:
     Windows hands out real process handles for non-children, so
     `returncode` is the application's **actual** exit code read with
     `GetExitCodeProcess`, and `wait()` blocks on the handle rather than
@@ -155,7 +159,7 @@ class PackagedAppProcess:
     to a process DCOM activated.
 
     `terminate()` and `kill()` are both `TerminateProcess`, which is
-    exactly `subprocess.Popen`'s own documented behaviour on Windows — no
+    exactly `subprocess.Popen`'s own documented behavior on Windows — no
     save-your-state courtesy exists to offer.
     """
 

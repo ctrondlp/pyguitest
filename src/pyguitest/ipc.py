@@ -236,7 +236,19 @@ class SwaySocket:
                     f"({type(exc).__name__})"
                 )
             raise
-        return message_type, json.loads(body or b"null")
+        try:
+            # "replace", because a window title is whatever bytes its
+            # application set, and one title that is not UTF-8 must not cost
+            # the whole window list.
+            return message_type, json.loads(body.decode("utf-8", "replace") or "null")
+        except ValueError as exc:
+            # Consumed whole, so the framing is intact, but the callers record
+            # a reply they did not get as still to come and would throw the
+            # next one away for it.
+            self._desynced = f"a reply was not JSON ({exc})"
+            raise OSError(
+                f"the compositor sent a reply that is not JSON: {exc}"
+            ) from exc
 
     def _keep_event(self, body):
         """Hold an event frame for the subscription, or drop it.
@@ -601,6 +613,7 @@ class SwayCLI:
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=DEFAULT_TIMEOUT,
             )
         except subprocess.TimeoutExpired as exc:
@@ -636,6 +649,7 @@ class SwayCLI:
             stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
+            errors="replace",
         )
         # stdout=PIPE guarantees a pipe, but Popen's own type only promises
         # one when text/bytes mode is known statically, which it is not
@@ -729,11 +743,11 @@ class SwayCLI:
         caller that has no time left to wait for it, and say so in the
         currency a bounded caller already handles.
 
-        So on this fallback path a budget that is spent is honoured
+        So on this fallback path a budget that is spent is honored
         exactly and a budget that is merely *short* is not: a swaymsg
         begun with a millisecond left still runs under DEFAULT_TIMEOUT.
         The socket transport, which is what a real sway session uses,
-        honours both.
+        honors both.
         """
         if deadline is not None and deadline - time.monotonic() <= 0:
             raise TimeoutError("the wait's budget was spent before swaymsg ran")
@@ -905,7 +919,7 @@ class HyprlandSocket:
                 if not chunk:
                     break
                 chunks.append(chunk)
-        return b"".join(chunks).decode()
+        return b"".join(chunks).decode("utf-8", "replace")
 
     def json(self, command):
         """Run a command in JSON mode and parse the reply."""
@@ -1303,7 +1317,7 @@ def _size_change(value):
     """One niri enum argument in the CLI's own spelling.
 
     Raises rather than guessing at a variant this does not know: an
-    unrecognised one would otherwise be stringified into an argument niri
+    unrecognized one would otherwise be stringified into an argument niri
     rejects, which is exactly the failure this function exists to end.
     """
     if len(value) == 1:

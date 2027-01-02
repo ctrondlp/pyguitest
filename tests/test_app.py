@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 import pyguitest
 from pyguitest import Application
@@ -183,6 +184,16 @@ class TestAProcessThatCannotBeStopped(unittest.TestCase):
         self.assertIsNone(app.stop(timeout=0.2))
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(process.signalled, ["terminate", "kill"])
+
+    def test_a_refused_signal_is_reported_and_not_raised(self):
+        process, app = self.application()
+        refused = mock.Mock(side_effect=PermissionError(1, "not permitted"))
+        with (
+            mock.patch.object(process, "terminate", refused),
+            mock.patch.object(process, "kill", refused),
+        ):
+            self.assertIsNone(app.stop(timeout=0.1))
+        self.assertEqual(refused.call_count, 2)
 
     def test_restart_refuses_rather_than_orphaning_the_old_process(self):
         """Launching a second instance would leave the first unreachable."""

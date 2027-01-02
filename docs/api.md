@@ -270,7 +270,7 @@ Not everything here refuses a miss, though, and what does not needs the check th
 
 | Call | Needs | What it does |
 |------|-------|--------------|
-| [`button(name: str, within: Element \| None = None)`](#button) | [`ELEMENT_TREE`](#cap-element_tree) | Return the push button labelled `name`. |
+| [`button(name: str, within: Element \| None = None)`](#button) | [`ELEMENT_TREE`](#cap-element_tree) | Return the push button labeled `name`. |
 | [`text_field(name: str, within: Element \| None = None)`](#text_field) | [`ELEMENT_TREE`](#cap-element_tree) | Return the text box named `name`. |
 | [`dropdown(name: str, within: Element \| None = None)`](#dropdown) | [`ELEMENT_TREE`](#cap-element_tree) | Return the combo box named `name`. |
 | [`checkbox(name: str, within: Element \| None = None)`](#checkbox) | [`ELEMENT_TREE`](#cap-element_tree) | Return the check box named `name`. |
@@ -279,9 +279,9 @@ Not everything here refuses a miss, though, and what does not needs the check th
 | [`element(...)`](#element) | [`ELEMENT_TREE`](#cap-element_tree) | Return the first element matching every given filter. |
 | [`elements(...)`](#session-elements) | [`ELEMENT_TREE`](#cap-element_tree) | Return every accessible element matching every given filter. |
 | [`root_element()`](#root_element) | [`ELEMENT_TREE`](#cap-element_tree) | The accessible-tree root. The replacement for the X11 window tree. |
-| [`window_element(title: str \| re.Pattern[str])`](#window_element) | [`ELEMENT_TREE`](#cap-element_tree) — uses [`WINDOW_LIST`](#cap-window_list) if present | The accessible Element for the window matching `title`. |
-| [`focused()`](#focused) | uses [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_STATE`](#cap-window_state) if present | The accessible element that currently has keyboard focus, or None. |
-| [`focus_tracking_works()`](#focus_tracking_works) | uses [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_STATE`](#cap-window_state) if present | Whether this desktop actually publishes per-widget keyboard focus. |
+| [`window_element(title: str \| re.Pattern[str], timeout: float = 0.0, interval: float = 0.1)`](#window_element) | [`ELEMENT_TREE`](#cap-element_tree) — uses [`WINDOW_LIST`](#cap-window_list) if present | The accessible Element for the window matching `title`. |
+| [`focused()`](#focused) | [`WINDOW_LIST`](#cap-window_list) — uses [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_STATE`](#cap-window_state) if present | The accessible element that currently has keyboard focus, or None. |
+| [`focus_tracking_works()`](#focus_tracking_works) | [`WINDOW_LIST`](#cap-window_list) — uses [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_STATE`](#cap-window_state) if present | Whether this desktop actually publishes per-widget keyboard focus. |
 | [`element_at(x: int, y: int, *, pid: int \| None = None)`](#element_at) | [`ELEMENT_GEOMETRY`](#cap-element_geometry) | The deepest accessible element at a screen coordinate, or None. |
 | [`pointer_reaches(element: Element)`](#pointer_reaches) | [`ELEMENT_GEOMETRY`](#cap-element_geometry) — uses [`WINDOW_AT_POINT`](#cap-window_at_point) if present | Whether a pointer click on `element` would land on it. |
 | [`extents(element: Element)`](#extents) | [`ELEMENT_GEOMETRY`](#cap-element_geometry) | `element`'s (x, y, width, height) in screen coordinates. |
@@ -571,7 +571,7 @@ unfiltered walk crosses every application on the desktop.
 ### `window_element`
 
 ```python
-window_element(title: str | re.Pattern[str])
+window_element(title: str | re.Pattern[str], timeout: float = 0.0, interval: float = 0.1)
 ```
 
 **Parameters**
@@ -579,6 +579,8 @@ window_element(title: str | re.Pattern[str])
 | Parameter | Type | Default |
 |-----------|------|---------|
 | `title` | `str \| re.Pattern[str]` | **required** |
+| `timeout` | `float` | `0.0` |
+| `interval` | `float` | `0.1` |
 
 **Returns** `Element`
 
@@ -597,6 +599,10 @@ a compiled regex (matched with `.search()`) -- see find_windows.
 Distinct from find_window, which returns a Window -- the backend-
 agnostic handle used for geometry and placement, not element search.
 Raises WindowNotFound if nothing matches, matching find_window.
+
+It looks once. Pass `timeout` to keep looking for that many seconds,
+for a window that is still opening, or one that is about to change
+its title because of the click before this.
 
 A same-named decoration proxy is preferred against by process, where
 one can be identified. Found live on a real GNOME/Mutter desktop: an
@@ -630,6 +636,10 @@ which application the tree happens to enumerate first. On a desktop
 that does not publish per-widget focus this returns the shell's own
 toplevel (or None) rather than a widget -- focus_tracking_works() is
 the check for that, and is worth asking first.
+
+Raises PyGUITestError where the active window's application does not
+answer, because it is hung or has just exited. Focus is in it and
+cannot be read, which is not the same as nothing having focus.
 
 See _focused_widget for why a widget is preferred over a toplevel
 claiming the same state, and _focus_scope for why the search is
@@ -731,7 +741,7 @@ pointer_reaches(element: Element)
 **Returns** `bool`
 
 `click(via="pointer")`, `double_click()` and `drag_element` aim at the
-centre of the element's rectangle and send the event whatever is
+center of the element's rectangle and send the event whatever is
 there. An element keeps its rectangle while it is scrolled out of
 view or has another window over it, and the click then goes to the
 status bar, the taskbar or the other application, without an error.
@@ -745,7 +755,7 @@ else:
     save.click(via="action")  # needs no position
 ```
 
-True where the element under that centre is this one or something
+True where the element under that center is this one or something
 inside it: a combo box shows its current item there, a table a cell.
 False where the point belongs to anything else or to nothing, and
 where the element has no rectangle. It is a reading of this moment,
@@ -972,7 +982,7 @@ Coordinates are absolute screen pixels, and `screen=` selects the monitor. Prefe
 |------|-------|--------------|
 | [`move_mouse(x: int, y: int, screen: int = 0)`](#move_mouse) | [`POINTER_MOVE`](#cap-pointer_move) | Move the pointer to an absolute position. |
 | [`glide(x, y, ...)`](#glide) | [`POINTER_MOVE`](#cap-pointer_move) — uses [`POINTER_QUERY`](#cap-pointer_query) if present | Move the pointer to (x, y) as a stream of events, not a jump. |
-| [`move_mouse_naturally(x, y, ...)`](#move_mouse_naturally) | [`POINTER_MOVE`](#cap-pointer_move) — uses [`POINTER_QUERY`](#cap-pointer_query) if present | Move the pointer the way a hand does, not the way a line does. |
+| [`move_mouse_naturally(x, y, ...)`](#move_mouse_naturally) | [`POINTER_MOVE`](#cap-pointer_move) — uses [`POINTER_QUERY`](#cap-pointer_query), [`SCREEN_INFO`](#cap-screen_info) if present | Move the pointer the way a hand does, not the way a line does. |
 | [`click(button: int = 1)`](#click) | [`POINTER_BUTTON`](#cap-pointer_button) | Press and release a mouse button. Replaces ClickMouseButton. |
 | [`press_button(button: int)`](#press_button) | [`POINTER_BUTTON`](#cap-pointer_button) | Press a mouse button. 1 is left, 2 middle, 3 right. |
 | [`release_button(button: int)`](#release_button) | [`POINTER_BUTTON`](#cap-pointer_button) | Release a mouse button. |
@@ -1036,7 +1046,7 @@ move_mouse() teleports, which is enough to click with and wrong for
 everything that watches the pointer on its way: drag-and-drop only
 arms once motion crosses a threshold with a button down, hover
 reveals and tooltips need enter/leave crossings, kinetic scrolling
-and gesture recognisers read velocity off event timestamps, and hot
+and gesture recognizers read velocity off event timestamps, and hot
 corners fire on approach rather than arrival.
 
 The route is straight unless `via` names waypoints, and the useful
@@ -1130,7 +1140,7 @@ exception, for the two cases where that reasoning does not hold:
   constant speed reads as a script however good the click is.
 
 What "like a hand" means here is four things, each a published
-behaviour rather than a taste:
+behavior rather than a taste:
 
 * a **speed ramp** -- minimum-jerk, accelerating out of the start and
   decelerating into the target (see _natural_profile);
@@ -1139,7 +1149,7 @@ behaviour rather than a taste:
   line would corner;
 * a **drift** -- `wobble` pixels of slow seeded sway across the path;
 * an **overshoot and correction** -- `overshoot` as a fraction of the
-  last leg, which is the most recognisable part of a fast aim.
+  last leg, which is the most recognizable part of a fast aim.
 
 `via` are waypoints, as in glide(), with one difference: this lands on
 each of them, where glide passes through at whatever distance-spacing
@@ -1563,9 +1573,9 @@ negotiated privately between client and compositor.
 | [`type_text(text: str, delay: float \| None = None, **kwargs: Any)`](#type_text) | [`TEXT_ENTRY`](#cap-text_entry) | Type `text`, using the session's `key_delay` unless overridden. |
 | [`type_text_naturally(text, ...)`](#type_text_naturally) | [`TEXT_ENTRY`](#cap-text_entry) — [`KEY_EVENT`](#cap-key_event) only with `typos` | Type `text` the way a hand does, not the way a loop does. |
 | [`send_keys(keys: str)`](#send_keys) | [`KEY_EVENT`](#cap-key_event) | Send literal text and key combinations in one string. |
-| [`press_key(key: str)`](#press_key) | [`KEY_EVENT`](#cap-key_event) | Press a key by name, without releasing it. |
-| [`release_key(key: str)`](#release_key) | [`KEY_EVENT`](#cap-key_event) | Release a key by name. |
-| [`tap_key(key: str)`](#tap_key) | [`KEY_EVENT`](#cap-key_event) | Press and release a key. Replaces PressReleaseKey. |
+| [`press_key(key: str)`](#press_key) |  | Press a key by name, without releasing it. |
+| [`release_key(key: str)`](#release_key) |  | Release a key by name. |
+| [`tap_key(key: str)`](#tap_key) |  | Press and release a key. Replaces PressReleaseKey. |
 | [`press_tab(reverse: bool = False)`](#press_tab) | [`KEY_EVENT`](#cap-key_event) | Press Tab (or Shift+Tab if `reverse`), advancing keyboard focus. |
 | [`is_key_pressed(key: str)`](#is_key_pressed) | [`INPUT_STATE_QUERY`](#cap-input_state_query) | Whether a key is currently held down. Replaces IsKeyPressed. |
 
@@ -1598,6 +1608,12 @@ focus -- "the right app is frontmost" is not the same as "keys land
 there". For literal text mixed with key combinations in one string,
 see send_keys; for text containing its `^%+#&{}~` metacharacters,
 see quote_for_type.
+
+`event_delay` is charged once, after the text. The last keys may still
+be on their way when this returns, and an accessible call does not
+queue behind them: with no delay, an `Element.focus()` straight after
+moved focus before the text had arrived, measured on GNOME, KWin and
+Hyprland.
 
 `**kwargs` reach the backend: `allow_keymap_unsafe=False` refuses to
 type through a scancode-injecting backend (uinput, ydotool) that
@@ -1668,7 +1684,7 @@ of the question rather than noise in it:
   screen recording, a film or TV insert -- where perfectly even
   keystrokes read as a script however good the text is.
 
-Five things make it look typed, and each is a published behaviour
+Five things make it look typed, and each is a published behavior
 rather than a taste:
 
 * a **rate** -- `wpm` in words per minute, five characters to the
@@ -1683,9 +1699,9 @@ rather than a taste:
 * a **jitter** -- lognormal scatter on each individual gap
   (_keystroke_jitter);
 * **typos and corrections** -- `typos` as a per-character
-  probability of hitting a neighbouring key, noticing, pressing
+  probability of hitting a neighboring key, noticing, pressing
   Backspace and typing the right one. The counterpart of
-  move_mouse_naturally's overshoot, and the most recognisable human
+  move_mouse_naturally's overshoot, and the most recognizable human
   artifact there is.
 
 **`typos` defaults to 0.0, and that asymmetry with `overshoot` is
@@ -1812,7 +1828,10 @@ demonstrated it, since nothing sits between the two `)`.
 `{PAUSE n}` waits n milliseconds, and **the number is required**:
 `{PAUSE}` and `{PAUSE TAB}` both raise ValueError rather than
 silently waiting for nothing. `{PAUSE 0}` is a legal no-op. PAUSE
-may share a brace with keys, as in `{TAB PAUSE 100}`.
+may share a brace with keys, as in `{TAB PAUSE 100}`. The word is
+taken whatever its case, so the Pause *key* is spelled `{PAU}` --
+`^({PAU})` for Ctrl+Pause -- since `{Pause}` can only ever mean the
+wait.
 
 A repeat count works on any key or literal character -- `{a 3}`
 types `aaa` -- and must be positive: `{a 0}` and `{a -1}` both
@@ -1873,7 +1892,7 @@ only what its own `(` added, and a failure the desktop causes being a
 different exception from a failure the string causes. The notation
 itself did not. One spelling family stayed the win32 backend's own,
 though: Win32::GuiTest's long key names (`{ENTER}`, `{BACKSPACE}`)
-are honoured as second names there and nowhere else, so the
+are honored as second names there and nowhere else, so the
 three-letter abbreviations (`{ENT}`, `{BAC}`) are the spellings a
 string that has to run everywhere uses.
 
@@ -2205,9 +2224,9 @@ window_at(x: int, y: int, screen: int = 0)
 The authoritative answer to "what will a click here actually hit",
 and worth asking before a coordinate click rather than after. A
 control's reported rectangle can lie outside its own window --
-scrolled below the fold, say -- and clicking its centre then hits
+scrolled below the fold, say -- and clicking its center then hits
 whatever else owns that point: confirmed live on macOS, where a
-widget's centre landed on the Dock, launched an unrelated
+widget's center landed on the Dock, launched an unrelated
 application and handed it the keyboard focus for the rest of the
 run. element_at() is the finer-grained form of the same check.
 
@@ -2514,7 +2533,8 @@ A one-shot state read, deliberately not a wait: wait_for_window()
 and wait_window_close() are the polling forms.
 
 "Showing" is about map state, not visibility to a human: a window
-fully covered by another still answers True.
+fully covered by another still answers True. One that has closed
+answers False: it is not showing.
 
 ### `refresh_window`
 
@@ -2681,7 +2701,7 @@ coordinates as already absolute in one desktop-wide space and ignores
 the argument -- x11 accepts it and never reads it, win32 says so in
 its own docstring, input/eiinput/uinput do the same -- and macquartz
 raises `CapabilityUnsupported` for any non-zero value rather than
-accept one it cannot honour. So `move_mouse(100, 100, screen=1)`
+accept one it cannot honor. So `move_mouse(100, 100, screen=1)`
 moves the pointer to (100, 100) of the shared space, which is the
 primary output, on Linux and Windows, and refuses on macOS. To aim at
 a second monitor, add that monitor's origin to the coordinates
@@ -2844,8 +2864,9 @@ locate(
     haystack: str,
     template: str,
     region: Sequence[float] | None = None,
-    metric: str = RMSE,
+    *,
     threshold: float | None = None,
+    metric: str = RMSE,
 )
 ```
 
@@ -2856,8 +2877,8 @@ locate(
 | `haystack` | `str` | **required** |
 | `template` | `str` | **required** |
 | `region` | `Sequence[float] \| None` | `None` |
-| `metric` | `str` | `'RMSE'` |
 | `threshold` | `float \| None` | `None` |
+| `metric` | `str` | `'RMSE'` |
 
 **Returns** `ImageMatch | None`
 
@@ -2922,7 +2943,7 @@ either way, since the search is cropped to the window first.
 Raises ImageNotFound if no match clears `threshold`. With no
 `threshold`, the single best match is always returned, however poor.
 
-The search compares colour: alpha is not part of a match, so a
+The search compares color: alpha is not part of a match, so a
 template's transparency -- or the alpha channel a capture carries,
 which every macOS one does -- cannot turn an identical template into a
 miss.
@@ -2992,7 +3013,7 @@ Replaces rather than appends, and the two selections are
 independent: writing the clipboard never touches PRIMARY or the
 other way round. See `get_clipboard` on `primary=`.
 
-Text only -- there is no API here for images or other flavours, and
+Text only -- there is no API here for images or other flavors, and
 setting text clears whatever richer content the selection held.
 
 On X11 a selection is owned by a live process rather than stored by
@@ -3096,7 +3117,7 @@ Calculator and exits (measured: `is_running()` False with the
 window up, `terminate()` touching nothing) -- a stub cannot be
 told from a real program until it has already exited, so launch
 packaged applications by AUMID instead. `pyguitest.winapp`
-carries the mechanism and two platform behaviours to know. A
+carries the mechanism and two platform behaviors to know. A
 single-instance packaged app that is *already running* is
 reactivated rather than launched, and this API, unlike macOS's,
 cannot force a fresh instance -- so that case raises rather than
@@ -3135,7 +3156,7 @@ non-blocking launch, and it hands back an `Application` with the
 lifecycle calls on it. This one is for the command that finishes --
 a fixture script, a `git` call, a file conversion.
 
-Same shell and `env=` behaviour as :meth:`start_app`: a string runs
+Same shell and `env=` behavior as :meth:`start_app`: a string runs
 through the shell, and `env=` replaces rather than extends the
 environment. `**kwargs` go to `subprocess.run`.
 
@@ -3150,8 +3171,8 @@ Which one you want follows from what you are waiting for, and the index below is
 | [`wait(seconds: float)`](#wait) |  | Sleep for `seconds`. Replaces WaitSeconds. |
 | [`sync(timeout: float = 1.0)`](#sync) | [`INPUT_SYNC`](#cap-input_sync) | Block until the compositor has consumed the input sent so far. |
 | [`wait_until(predicate: Callable[[], bool], timeout: float \| None = None, interval: float = 0.5)`](#wait_until) |  | Block until predicate() is truthy, or timeout elapses. |
-| [`wait_for_element(...)`](#wait_for_element) | [`ELEMENT_TREE`](#cap-element_tree) | Block until an element matching role/name appears. |
-| [`wait_until_gone(...)`](#wait_until_gone) | [`ELEMENT_TREE`](#cap-element_tree) | Block until no element matches role/name/within, or timeout. |
+| [`wait_for_element(...)`](#wait_for_element) | [`ELEMENT_TREE`](#cap-element_tree) | Block until an element matching every given filter appears. |
+| [`wait_until_gone(...)`](#wait_until_gone) | [`ELEMENT_TREE`](#cap-element_tree) | Block until no element matches every given filter, or timeout. |
 | [`wait_for_window(...)`](#wait_for_window) | [`WINDOW_LIST`](#cap-window_list) — uses [`WINDOW_EVENTS`](#cap-window_events) if present | Block until a window matching `title`, `app_id`, and/or `pid`. |
 | [`wait_window_close(window: Window, timeout: float \| None = None, interval: float = 0.5)`](#wait_window_close) | [`WINDOW_LIST`](#cap-window_list) — uses [`WINDOW_EVENTS`](#cap-window_events) if present | Block until `window` (from find_window or wait_for_window) closes. |
 | [`wait_for_process(name: str \| re.Pattern[str], timeout: float \| None = None, interval: float = 0.5)`](#wait_for_process) |  | Block until a process matching `name` is running, or timeout. |
@@ -3248,11 +3269,16 @@ wait_for_window/wait_window_close.
 
 ```python
 wait_for_element(
-    role: str | None = None,
-    name: str | None = None,
+    role: str | Sequence[str] | None = None,
+    name: str | re.Pattern[str] | None = None,
     within: Element | None = None,
     timeout: float | None = None,
     interval: float = 0.5,
+    *,
+    enabled: bool | None = None,
+    visible: bool | None = None,
+    description: str | re.Pattern[str] | None = None,
+    predicate: Callable[[Element], bool] | None = None,
 )
 ```
 
@@ -3260,13 +3286,19 @@ wait_for_element(
 
 | Parameter | Type | Default |
 |-----------|------|---------|
-| `role` | `str \| None` | `None` |
-| `name` | `str \| None` | `None` |
+| `role` | `str \| Sequence[str] \| None` | `None` |
+| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `within` | `Element \| None` | `None` |
 | `timeout` | `float \| None` | `None` |
 | `interval` | `float` | `0.5` |
+| `enabled` | `bool \| None` | `None` |
+| `visible` | `bool \| None` | `None` |
+| `description` | `str \| re.Pattern[str] \| None` | `None` |
+| `predicate` | `Callable[[Element], bool] \| None` | `None` |
 
 **Returns** `Element | None`
+
+Filters mean what elements()'s do.
 
 Poll-based only -- unlike wait_for_window, no backend currently
 offers element-level change events, so there is no event-driven
@@ -3279,11 +3311,15 @@ wait_for_window uses.
 
 ```python
 wait_until_gone(
-    role: str | None = None,
-    name: str | None = None,
+    role: str | Sequence[str] | None = None,
+    name: str | re.Pattern[str] | None = None,
     within: Element | None = None,
     timeout: float | None = None,
     interval: float = 0.5,
+    *,
+    enabled: bool | None = None,
+    description: str | re.Pattern[str] | None = None,
+    predicate: Callable[[Element], bool] | None = None,
 )
 ```
 
@@ -3291,13 +3327,19 @@ wait_until_gone(
 
 | Parameter | Type | Default |
 |-----------|------|---------|
-| `role` | `str \| None` | `None` |
-| `name` | `str \| None` | `None` |
+| `role` | `str \| Sequence[str] \| None` | `None` |
+| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `within` | `Element \| None` | `None` |
 | `timeout` | `float \| None` | `None` |
 | `interval` | `float` | `0.5` |
+| `enabled` | `bool \| None` | `None` |
+| `description` | `str \| re.Pattern[str] \| None` | `None` |
+| `predicate` | `Callable[[Element], bool] \| None` | `None` |
 
 **Returns** `bool`
+
+Filters mean what elements()'s do. There is no `visible` one: a match
+that has stopped showing counts as gone, as below.
 
 Mirrors wait_window_close for elements -- waiting for a "Saving..."
 toast or a modal's spinner to disappear. Returns True once the
@@ -3449,7 +3491,8 @@ wait_for_process(name: str | re.Pattern[str], timeout: float | None = None, inte
 
 `name` is `.search()`ed against the full command line, the same way
 Session.find_window matches window titles. Returns the matched
-process's pid, or None on timeout.
+process's pid, or None on timeout. This process, and the ones that
+started it, never match: `python test_editor.py` names the editor too.
 
 Reads /proc where it is available and `ps axo pid= -o args= -ww`
 otherwise, so this works on FreeBSD (no /proc unless linprocfs is
@@ -3650,17 +3693,22 @@ These are also the half of the pair that **lets time pass**: an `expect_*` answe
 | [`expect_enabled(...)`](#expect_enabled) | [`ELEMENT_TREE`](#cap-element_tree) | Fail unless the named element's enabled state is `enabled`. |
 | [`expect_disabled(...)`](#expect_disabled) | [`ELEMENT_TREE`](#cap-element_tree) | Fail unless the named element is disabled (greyed out). |
 | [`expect_showing(...)`](#expect_showing) | [`ELEMENT_TREE`](#cap-element_tree) | Fail unless the named element is present and visible. |
-| [`expect_focused(...)`](#expect_focused) | [`ELEMENT_TREE`](#cap-element_tree) — uses [`WINDOW_STATE`](#cap-window_state) if present | assert_focused, polled until `timeout`; the focused Element back. |
+| [`expect_focused(...)`](#expect_focused) | [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_LIST`](#cap-window_list) — uses [`WINDOW_STATE`](#cap-window_state) if present | assert_focused, polled until `timeout`; the focused Element back. |
 
 ### `expect_element`
 
 ```python
 expect_element(
-    role: str | None = None,
-    name: str | None = None,
+    role: str | Sequence[str] | None = None,
+    name: str | re.Pattern[str] | None = None,
     within: Element | None = None,
     timeout: float | None = None,
     interval: float = 0.5,
+    *,
+    enabled: bool | None = None,
+    visible: bool | None = None,
+    description: str | re.Pattern[str] | None = None,
+    predicate: Callable[[Element], bool] | None = None,
 )
 ```
 
@@ -3668,11 +3716,15 @@ expect_element(
 
 | Parameter | Type | Default |
 |-----------|------|---------|
-| `role` | `str \| None` | `None` |
-| `name` | `str \| None` | `None` |
+| `role` | `str \| Sequence[str] \| None` | `None` |
+| `name` | `str \| re.Pattern[str] \| None` | `None` |
 | `within` | `Element \| None` | `None` |
 | `timeout` | `float \| None` | `None` |
 | `interval` | `float` | `0.5` |
+| `enabled` | `bool \| None` | `None` |
+| `visible` | `bool \| None` | `None` |
+| `description` | `str \| re.Pattern[str] \| None` | `None` |
+| `predicate` | `Callable[[Element], bool] \| None` | `None` |
 
 **Returns** `Element`
 
@@ -3680,6 +3732,8 @@ The raising sibling wait_for_element deliberately lacks, for the
 same reason expect_window exists next to wait_for_window: a script
 written against a specific recorded element treats its absence as
 the failure, not a branch to handle.
+Filters mean what elements()'s do.
+
 `timeout=None` is the default here, and it means **wait for as long
 as it takes**, not "use a default deadline". That is deliberate --
 it matches the `wait_*` family this wraps -- but it differs from the
@@ -3698,6 +3752,7 @@ expect_window(
     *,
     app_id: str | Sequence[str] | None = None,
     pid: int | None = None,
+    interval: float = 0.5,
 )
 ```
 
@@ -3709,6 +3764,7 @@ expect_window(
 | `timeout` | `float \| None` | `None` |
 | `app_id` | `str \| Sequence[str] \| None` | `None` |
 | `pid` | `int \| None` | `None` |
+| `interval` | `float` | `0.5` |
 
 **Returns** `Window`
 
@@ -3716,7 +3772,8 @@ The raising sibling wait_for_window deliberately lacks (see its
 docstring): a script that already knows the window it wants exist is
 an error, not a branch to handle, is the common case a generated
 replay is written against. See find_windows for how `title`/
-`app_id`/`pid` combine and what `title` accepts.
+`app_id`/`pid` combine and what `title` accepts, and wait_for_window
+for `interval`.
 
 `timeout=None` is the default here, and it means **wait for as long
 as it takes**, not "use a default deadline" -- matching the `wait_*`
@@ -3965,6 +4022,7 @@ there for the two-phase waiting and the platform-leniency note.
 expect_showing(
     role: str | None = None,
     name: str | None = None,
+    *,
     timeout: float = 5.0,
     within: Element | None = None,
 )
@@ -4021,9 +4079,8 @@ expect_focused(
 
 **Returns** `Element`
 
-The polling twin every other state assertion here already had --
-expect_checked next to assert_checked, expect_enabled, expect_value
--- and focus was the one that did not, which is why callers wrote
+`expect_checked`, `expect_enabled` and `expect_value` poll for their
+state, and focus was the one with no call that did, so callers wrote
 `wait_until(lambda: gui.focused().name == want)` by hand. That
 hand-rolled form asks a materially different and weaker question,
 and the difference is not academic: `focused()` returns ONE element
@@ -4060,9 +4117,9 @@ Raise on failure with a message naming what was actually found, for use directly
 
 | Call | Needs | What it does |
 |------|-------|--------------|
-| [`assert_focused(...)`](#assert_focused) | [`ELEMENT_TREE`](#cap-element_tree) — uses [`WINDOW_STATE`](#cap-window_state) if present | Raise FocusMismatch unless the focus matches every given filter. |
+| [`assert_focused(...)`](#assert_focused) | [`ELEMENT_TREE`](#cap-element_tree), [`WINDOW_LIST`](#cap-window_list) — uses [`WINDOW_STATE`](#cap-window_state) if present | Raise FocusMismatch unless the focus matches every given filter. |
 | [`assert_clipboard(expected: str, primary: bool = False)`](#assert_clipboard) | [`CLIPBOARD`](#cap-clipboard) | Raise ClipboardMismatch unless the clipboard holds `expected`. |
-| [`assert_tab_order(names: Sequence[str], timeout: float \| None = 1.0, interval: float = 0.05)`](#assert_tab_order) | [`ELEMENT_TREE`](#cap-element_tree), [`KEY_EVENT`](#cap-key_event) — uses [`WINDOW_STATE`](#cap-window_state) if present | Raise FocusMismatch unless Tab visits `names` in order. |
+| [`assert_tab_order(names: Sequence[str], timeout: float \| None = 1.0, interval: float = 0.05)`](#assert_tab_order) | [`ELEMENT_TREE`](#cap-element_tree), [`KEY_EVENT`](#cap-key_event), [`WINDOW_LIST`](#cap-window_list) — uses [`WINDOW_STATE`](#cap-window_state) if present | Raise FocusMismatch unless Tab visits `names` in order. |
 | [`assert_accessible(within: Element \| None = None, roles: Sequence[str] \| None = None)`](#assert_accessible) | [`ELEMENT_TREE`](#cap-element_tree) | Raise AccessibilityViolation if names are missing or ambiguous. |
 | [`assert_no_missing_accessible_names(within: Element \| None = None, roles: Sequence[str] \| None = None)`](#assert_no_missing_accessible_names) | [`ELEMENT_TREE`](#cap-element_tree) | Raise AccessibilityViolation for any unnamed control. |
 | [`assert_no_duplicate_accessible_names(within: Element \| None = None, roles: Sequence[str] \| None = None)`](#assert_no_duplicate_accessible_names) | [`ELEMENT_TREE`](#cap-element_tree) | Raise AccessibilityViolation if one role reuses a name. |
@@ -4416,7 +4473,9 @@ differ underneath: Windows and macOS open the popup first, because a
 combo box's items often do not exist in the tree until it is open,
 and then look for the item inside the control and beside the whole
 window in turn -- the two kinds of combo box put it in different
-places. When the text does not match, `options()` is what to print.
+places. An option the box does not have raises `ElementNotFound`,
+editable or not, and `options()` is what to print. To put a value of
+your own in an editable box, use `set_text` on its entry.
 
 #### `click`
 
@@ -4455,8 +4514,8 @@ ladder. `None` means "use the session's `click_via`".
 #### `collapse`
 
 A no-op where `expanded` already reads False, for the reason `expand`
-gives. On Windows and macOS an element with nothing to collapse
-raises `CapabilityUnsupported` rather than doing nothing silently.
+gives. An element with nothing to collapse raises
+`ElementNotActionable`.
 
 #### `description`
 
@@ -4524,7 +4583,8 @@ is `Session.wait_until(lambda: save.enabled)`, not a single read.
 
 A no-op where `expanded` already reads True, since the underlying
 action toggles on at least one platform -- calling this twice must
-not collapse what the first call opened.
+not collapse what the first call opened. An element with nothing to
+open raises `ElementNotActionable`.
 
 #### `expandable`
 
@@ -4702,6 +4762,10 @@ per-keystroke validation are never exercised. That is the right call
 when the value is the point, and the wrong one when the application's
 key handling is what is under test -- `Session.type_text` is that.
 
+The caret is left after the last character, so a `type_text` that
+follows continues the text. The element is not focused, and a toolkit
+may select the whole text when it is, as GTK does.
+
 On Windows and macOS a control with no way in -- a read-only label, a
 document, something that merely looks like a field -- raises
 `CapabilityUnsupported`, because "there is no route" is the useful
@@ -4728,7 +4792,7 @@ A float where the control publishes a value, None where it does not,
 on every backend. Linux used to answer dogtail's raw `False` for
 anything with no Value interface, which made `value is not None`
 true for a push button there and false for one everywhere else; it
-is coerced now, so the annotation and the behaviour agree.
+is coerced now, so the annotation and the behavior agree.
 
 One platform difference survives, because it is the toolkit's data
 rather than this package's shape: **macOS reports a number for a
@@ -5118,7 +5182,7 @@ What the current login actually offers.
 | `has_dogtail: bool` | Whether `dogtail` is importable. Not used for anything here; probed because its presence means the accessibility stack is installed and configured, which is a useful thing to know when `has_atspi` is False. |
 | `has_evdev: bool` | Whether `evdev` is importable, which the uinput input path needs. |
 | `has_input_group: bool` | Whether this user belongs to the group that owns the input device nodes. The fix for a False `uinput_writable` is usually adding the user to it, so the two are reported side by side. |
-| `has_libei: bool` | Whether `python-libei` is importable, and with it the `eiinput` backend -- the only input path a native Wayland session grants without root. |
+| `has_libei: bool` | Whether both `python-libei` and the libei library it loads are installed, and with them the `eiinput` backend -- the only input path a native Wayland session grants without root. |
 | `has_listen_event: bool` | Whether this process holds the Input Monitoring grant (`kTCCServiceListenEvent`). Nothing in this package consumes it yet; it is probed and reported because which grant an event tap needs is the one TCC question ADR 004 leaves open, and the first machine that prints it settles it. |
 | `has_portal: bool` | Whether an `xdg-desktop-portal` implementation is on the session bus, which is how a sandboxed or Wayland session reaches screenshots, clipboard and input capture. |
 | `has_post_event: bool` | Whether this process holds the PostEvent grant (`kTCCServicePostEvent`), which is what `CGEventPost` requires -- not Accessibility, which System Settings happens to file under the same pane. Denied, posted events are dropped with no error. |
@@ -5132,7 +5196,7 @@ What the current login actually offers.
 | `has_uinput: bool` | Whether the kernel's `/dev/uinput` device node exists at all. Present is not usable: see `uinput_writable`. |
 | `has_wgc: bool` | Whether Windows.Graphics.Capture exists on this build. That the API is there, not that any particular window may be captured: a protected or DRM-protected one refuses, which is a per-window question. |
 | `has_xlib: bool` | Whether `python-xlib` is importable, which the `x11` backend needs. |
-| `has_xtest: bool` | Whether the X server carries the XTEST extension, which is how the `x11` backend injects input. |
+| `has_xtest: bool` | Whether the libXtst library is installed. Reported because X input is often discussed in terms of it; the `x11` backend does not use it, and asks the X server for the XTEST extension itself when it connects. |
 | `input_transport` | What will actually inject input here, whether or not it is a tool. |
 | `is_elevated: bool` | Whether this process runs at high integrity. UIPI drops input aimed at an elevated window from a process that is not, with no error and no prompt. |
 | `is_interactive_desktop: bool` | Whether this process is attached to the interactive window station. |
@@ -5481,7 +5545,7 @@ A prefix holds its key for the next key, or for a parenthesised group. Groups ne
 | `%` | `Alt_L` | Alt / Option. |
 | `+` | `Shift_L` | Shift. |
 | `#` | `Super_L` | The Super/Windows key (Command on macOS) on every backend. For the literal `Meta_L`/`Meta_R` keysyms, use `{LMA}`/`{RMA}`. |
-| `&` | `ISO_Level3_Shift` | AltGr, for a third-level character, and the one prefix that is not the same key everywhere. **Refused on macOS**: `MacquartzBackend` has no `&` modifier, and rather than typing a literal ampersand -- which is what it used to do, silently turning a chord into text -- `send_keys` raises `CapabilityUnsupported`. **Half a chord on Windows**: `&` is `VK_RMENU`, the right Alt, while Windows forms AltGr from Ctrl plus right Alt, so press the Ctrl alongside it or use `type_text()` for the character itself. |
+| `&` | `ISO_Level3_Shift` | AltGr, for a third-level character, and the one prefix that is not the same key everywhere. **Refused on macOS**: `MacquartzBackend` has no `&` modifier, and rather than typing a literal ampersand -- which is what it used to do, silently turning a chord into text -- `send_keys` raises `CapabilityUnsupported`. **Two keys on Windows**: Windows forms AltGr from Ctrl plus the right Alt, so `&` presses and releases both. For the character itself, `type_text()` needs no layout. |
 
 ### `{}` key aliases
 
@@ -5522,6 +5586,7 @@ Several aliases can name one key; all spellings are equivalent and matched case-
 | `Meta_R` | `{RMA}` |
 | `Next` | `{PGD}` |
 | `Num_Lock` | `{NUM}` |
+| `Pause` | `{PAU}` |
 | `Print` | `{PRT}` |
 | `Prior` | `{PGU}` |
 | `Return` | `{ENT}` |
@@ -5652,7 +5717,7 @@ Subclass of `PyGUITestError`.
 
 Raised by assert_accessible and friends. Unlike ElementNotFound the
 elements are all present -- the complaint is about how they are
-labelled, which is what a screen reader reads out and what this
+labeled, which is what a screen reader reads out and what this
 package's own locators match on.
 
 ### `BackendCallTimeout`
@@ -5744,6 +5809,10 @@ member *without* caching this one: the failure is the region's shape
 against this mechanism, not the mechanism being broken, so the backend
 stays available for every region it can serve.
 
+A capture that failed for a reason belonging to the moment raises it too:
+a window or output that went away meanwhile, or a Windows secure desktop
+covering the screen. The next capture may well work.
+
 ### `ClipboardMismatch`
 
 Subclass of `PyGUITestError`.
@@ -5791,6 +5860,9 @@ patterns, which leaves no accessible action to perform either.
 An element whose rectangle puts the point to click *outside the desktop*
 raises it too (macOS reports a text area's whole document -- see
 Session.click_element); the message says which it was.
+
+`Element.expand()` and `collapse()` raise it for an element with nothing
+to open or close.
 
 A *disabled* control is not this: it has an action and refuses it, which
 is `CapabilityUnsupported` for `Capability.ELEMENT_ACTION` on every
@@ -6024,6 +6096,19 @@ and `backend_options` is keyed by backend name because a flat dict could
 not say who an option was for. Reading a value back off one member goes
 through `member()`, since `session.backend` is then the composite.
 
+With no `backend` named, `backend_options` is keyed by backend name in
+the same way, and adjusts a member of the automatic selection without
+replacing it:
+
+```python
+gui = connect(backend_options={"atspi": {"call_timeout": 45}})
+```
+
+Options for a backend this desktop does not use are ignored, so one call
+can serve several platforms. A name that is no backend raises
+`ValueError`, and so does an opt-in backend, which only `backend=` can
+select. An option the backend does not take raises `TypeError`.
+
 ### `detect`
 
 ```python
@@ -6085,7 +6170,7 @@ send_keys does with them, so text carrying Windows line endings sends
 *two* Returns per break (`"a\r\nb"` arrives as a, Enter, Enter, b) and
 a tab arrives as a focus change rather than as whitespace.
 
-Normalise the line endings to LF before calling this, and note that
+Normalize the line endings to LF before calling this, and note that
 type_text is not the way around it. Where a control character is a
 command rather than text -- `_CONTROL_VK` on win32, `_CONTROL_KEYSYMS`
 on x11 and the portal -- it sends `\r` and `\n` as Enter too, so CRLF
@@ -6093,7 +6178,7 @@ arrives as two Enters by that route as well; macOS posts each as the
 character it is (`CGEventKeyboardSetUnicodeString`), and what the
 target makes of a bare carriage return is then its decision rather
 than the package's. No route collapses a CRLF into one break;
-normalising first is the fix.
+normalizing first is the fix.
 
 The second, deliberately kept from upstream: `&` (AltGr) is not
 escaped, so a `&` in `text` is read as the modifier. `{&}` is the literal

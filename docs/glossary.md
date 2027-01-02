@@ -17,7 +17,7 @@ written for its developers.
 
 **Element.** One node of the accessibility tree: a button, a text field, a
 menu item. `gui.button("OK")`, `gui.element(role=..., name=...)` and
-`find_elements()` return elements. Distinct from a **window**, which is the
+`gui.elements(...)` return elements. Distinct from a **window**, which is the
 compositor's or window system's object — an element lives inside an
 application's published tree, a window is what the desktop manages.
 

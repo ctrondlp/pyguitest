@@ -8,6 +8,7 @@ coordinates.
     python3 examples/04_drive_an_editor.py gedit
 """
 
+import os
 import sys
 
 import pyguitest
@@ -32,10 +33,19 @@ with gui.start_app([editor]) as app:
     # (sway today), and polls find_windows everywhere else -- either way, a
     # single fixed sleep would just be a race against however long this
     # particular launch takes, cold start vs. warm.
-    window = gui.wait_for_window(editor, timeout=STARTUP_TIMEOUT)
+    # By pid where the desktop publishes one: a title can match some other
+    # window carrying the same word, and an editor given by path has a title
+    # without that path in it. The fallback is for desktops with no pids.
+    if gui.supports(Capability.WINDOW_PID):
+        window = gui.wait_for_window(pid=app.pid, timeout=STARTUP_TIMEOUT)
+    else:
+        name = os.path.basename(editor)
+        window = gui.wait_for_window(name, timeout=STARTUP_TIMEOUT)
     if window is None:
         raise WindowNotFound(
-            f"{editor} did not open a window within {STARTUP_TIMEOUT}s"
+            f"{editor} did not open a window within {STARTUP_TIMEOUT}s. If it "
+            "was already running, close it first: a single-instance editor "
+            "hands the request to the copy that is open."
         )
 
     print(f"found window {window.title!r}")

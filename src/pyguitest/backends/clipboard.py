@@ -190,13 +190,14 @@ class ToolClipboardBackend(GUIBackend):
         try:
             result = subprocess.run(
                 argv,
-                input=input_text,
+                input=None if input_text is None else input_text.encode("utf-8"),
                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                 stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
                 timeout=_SUBPROCESS_TIMEOUT,
             )
+            # Bytes, because text mode rewrites every CRLF and lone CR as a
+            # newline, and a clipboard is asked for what it holds.
+            output = (result.stdout or b"").decode("utf-8")
         except subprocess.TimeoutExpired as exc:
             raise PyGUITestError(
                 f"{' '.join(argv)} did not finish within "
@@ -218,7 +219,7 @@ class ToolClipboardBackend(GUIBackend):
             ) from exc
         if result.returncode != 0:
             detail = (
-                (result.stderr or "").strip() or "no output"
+                (result.stderr or b"").decode("utf-8", "replace").strip() or "no output"
                 if capture
                 else "stderr not captured on a write call, to avoid a hang "
                 "on a tool that forks into the background -- see clipboard.py"
@@ -226,7 +227,7 @@ class ToolClipboardBackend(GUIBackend):
             raise PyGUITestError(
                 f"{' '.join(argv)} failed ({result.returncode}): {detail}"
             )
-        return result.stdout or ""
+        return output
 
     def _no_primary(self, primary):
         """Refuse PRIMARY for a tool whose platform has only one selection.

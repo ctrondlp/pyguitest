@@ -53,7 +53,7 @@ from ..errors import (
     PyGUITestError,
 )
 from . import portalrequest as _portalrequest
-from .base import GUIBackend
+from .base import MEDIA_KEYS, GUIBackend, media_key
 
 __all__ = ["PortalBackend", "available"]
 
@@ -184,8 +184,109 @@ that `uinput` deliberately refuses, and the asymmetry is not an oversight in
 either place: a scancode backend has no single key for a character that needs
 Shift held, while this one hands the compositor a keysym and lets its keymap
 decide how to produce it. A keysym transport is exactly the backend that can
-honour these.
+honor these.
 """
+
+_LATIN1_NAMES = [
+    "nobreakspace",
+    "exclamdown",
+    "cent",
+    "sterling",
+    "currency",
+    "yen",
+    "brokenbar",
+    "section",
+    "diaeresis",
+    "copyright",
+    "ordfeminine",
+    "guillemotleft",
+    "notsign",
+    "hyphen",
+    "registered",
+    "macron",
+    "degree",
+    "plusminus",
+    "twosuperior",
+    "threesuperior",
+    "acute",
+    "mu",
+    "paragraph",
+    "periodcentered",
+    "cedilla",
+    "onesuperior",
+    "masculine",
+    "guillemotright",
+    "onequarter",
+    "onehalf",
+    "threequarters",
+    "questiondown",
+    "Agrave",
+    "Aacute",
+    "Acircumflex",
+    "Atilde",
+    "Adiaeresis",
+    "Aring",
+    "AE",
+    "Ccedilla",
+    "Egrave",
+    "Eacute",
+    "Ecircumflex",
+    "Ediaeresis",
+    "Igrave",
+    "Iacute",
+    "Icircumflex",
+    "Idiaeresis",
+    "Eth",
+    "Ntilde",
+    "Ograve",
+    "Oacute",
+    "Ocircumflex",
+    "Otilde",
+    "Odiaeresis",
+    "multiply",
+    "Ooblique",
+    "Ugrave",
+    "Uacute",
+    "Ucircumflex",
+    "Udiaeresis",
+    "Yacute",
+    "Thorn",
+    "ssharp",
+    "agrave",
+    "aacute",
+    "acircumflex",
+    "atilde",
+    "adiaeresis",
+    "aring",
+    "ae",
+    "ccedilla",
+    "egrave",
+    "eacute",
+    "ecircumflex",
+    "ediaeresis",
+    "igrave",
+    "iacute",
+    "icircumflex",
+    "idiaeresis",
+    "eth",
+    "ntilde",
+    "ograve",
+    "oacute",
+    "ocircumflex",
+    "otilde",
+    "odiaeresis",
+    "division",
+    "oslash",
+    "ugrave",
+    "uacute",
+    "ucircumflex",
+    "udiaeresis",
+    "yacute",
+    "thorn",
+    "ydiaeresis",
+]
+"""X11's names for the characters from 0xA0 to 0xFF, in order: a keysym there is
+its codepoint."""
 
 _F1_KEYSYM = 0xFFBE
 _LAST_FUNCTION_KEY = 35
@@ -226,6 +327,11 @@ _NAMED_KEYSYMS = {
     "Down": 0xFF54,
     "Prior": 0xFF55,
     "Next": 0xFF56,
+    # keysymdef.h's own second names for the two above, and the spelling
+    # docs/input.md teaches. Left out, `press_key("Page_Up")` worked on X11,
+    # uinput and macOS and was a ValueError here.
+    "Page_Up": 0xFF55,
+    "Page_Down": 0xFF56,
     "End": 0xFF57,
     "Print": 0xFF61,
     "Insert": 0xFF63,
@@ -275,7 +381,37 @@ _NAMED_KEYSYMS = {
     "KP_Decimal": 0xFFAE,
     "KP_Divide": 0xFFAF,
     "KP_Equal": 0xFFBD,
+    "KP_Page_Up": 0xFF9A,
+    "KP_Page_Down": 0xFF9B,
+    "Linefeed": 0xFF0A,
+    "Clear": 0xFF0B,
+    "Multi_key": 0xFF20,
+    "Begin": 0xFF58,
+    "Select": 0xFF60,
+    "Execute": 0xFF62,
+    "Undo": 0xFF65,
+    "Redo": 0xFF66,
+    "Find": 0xFF68,
+    "Mode_switch": 0xFF7E,
+    "Hyper_L": 0xFFED,
+    "Kanji": 0xFF21,
+    "Muhenkan": 0xFF22,
+    "Henkan": 0xFF23,
+    "Henkan_Mode": 0xFF23,
+    "Hiragana_Katakana": 0xFF27,
+    "Zenkaku_Hankaku": 0xFF2A,
+    "Kana_Lock": 0xFF2D,
+    "Eisu_toggle": 0xFF30,
+    "Hangul": 0xFF31,
+    "Hangul_Hanja": 0xFF34,
+    "Hyper_R": 0xFFEE,
     **{name: ord(char) for name, char in _CHARACTER_KEYSYMS.items()},
+    **{name: 0xA0 + offset for offset, name in enumerate(_LATIN1_NAMES)},
+    # Second names keysymdef.h gives some of the characters above.
+    "quoteright": 0x27,
+    "quoteleft": 0x60,
+    "ETH": 0xD0,
+    "THORN": 0xDE,
     **{
         f"F{number}": _F1_KEYSYM + number - 1
         for number in range(1, _LAST_FUNCTION_KEY + 1)
@@ -324,6 +460,9 @@ def _keysym_for_name(name: str) -> int:
         return _NAMED_KEYSYMS[name]
     if name in _CONTROL_KEYSYMS:
         return _NAMED_KEYSYMS[_CONTROL_KEYSYMS[name]]
+    media = media_key(name)
+    if media is not None:
+        return MEDIA_KEYS[media][0]
     if len(name) == 1:
         codepoint = ord(name)
         if 0x20 <= codepoint <= 0x7E or 0xA0 <= codepoint <= 0xFF:
@@ -469,7 +608,7 @@ class PortalBackend(GUIBackend):
         prompted on every launch. Ask for persistence with
         `persist_mode=PERSIST_UNTIL_REVOKED`, then read `self.restore_token`
         after construction and hand it back as `restore_token=` next time;
-        the portal recognises the prior grant and skips straight past the
+        the portal recognizes the prior grant and skips straight past the
         dialog. Each successful restore mints a *new* token, so always save
         the one from the latest session rather than reusing the old one.
 
@@ -536,7 +675,7 @@ class PortalBackend(GUIBackend):
         """The token to reuse next time, or None if the portal issued none.
 
         Populated from Start()'s reply. Only ever non-None when a
-        persist_mode was requested and the portal honoured it."""
+        persist_mode was requested and the portal honored it."""
         self._granted_devices = None
         """The device-type bitmask Start() said this session holds.
 
@@ -733,7 +872,7 @@ class PortalBackend(GUIBackend):
         # answer with a different one, and a caller that keeps reusing the
         # original would eventually present a stale token and be prompted
         # again. (On GNOME the same token comes back each restore -- one
-        # portal's behaviour, not a guarantee.) Absent whenever no
+        # portal's behavior, not a guarantee.) Absent whenever no
         # persist_mode was asked for.
         self.restore_token = results.get("restore_token")
         # What the portal actually *granted*, which need not be what was
@@ -963,7 +1102,7 @@ class PortalBackend(GUIBackend):
         produce it, so Mutter's XWayland selection bridge had cached the
         bytes on their way across. Nothing was asked of this process.
 
-        So do not rely on either behaviour. Treat a clipboard set through
+        So do not rely on either behavior. Treat a clipboard set through
         this backend as lasting no longer than the session, and treat what
         an XWayland client sees afterwards as an accident of caching. The
         CLI backends are different in kind, not degree: they fork a daemon

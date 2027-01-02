@@ -18,16 +18,12 @@ control patterns, where at-spi has roles and actions) and COM's failure mode
 (a property read that answers an HRESULT rather than raising) -- and where
 either shows through, this module says so.
 
-**This has reached a real UI Automation provider, but not a real desktop.**
-On Windows 11 build 26200, `available()`, `_connection()`, `GetRootElement()`,
-`CreatePropertyCondition` and `ControlViewCondition` all answer, and
-`ElementFromPoint` accepts the point `_point` builds. That run was over SSH,
-which is not on an interactive window station, so the desktop element has no
-children: every search executes and correctly returns nothing. What no search
-has yet done is find a real control, act on one, or read one's text --
-docs/validation.md keeps that list.
+This has driven real controls on interactive Windows 10 and 11 desktops;
+docs/validation.md has what was measured. An SSH session is not on an
+interactive window station, so there the desktop element has no children and
+every search correctly returns nothing.
 
-That run settled one of the two hedges and found one bug:
+Three things the first real provider settled:
 
 - Every `UIA_*` id is named as the documentation names it, so a reader
   checking one against the SDK has nothing to translate. Still a hedge, and
@@ -307,6 +303,10 @@ UIA_SelectionItemPatternId = 10010
 
 UIA_TextPatternId = 10014
 """The pattern a document or a read-only text body publishes."""
+
+TextPatternRangeEndpoint_Start = 0
+TextPatternRangeEndpoint_End = 1
+"""Which end of a text range `MoveEndpointByRange` moves, and to which."""
 
 UIA_TogglePatternId = 10015
 """The pattern a check box or a switch publishes: `Toggle`, plus its state."""
@@ -957,8 +957,8 @@ def _refined_role(node, control_type):
 def _control_types(role):
     """The UIA control type ids this package reports as `role`.
 
-    Usually one, and five times in the table above two -- `push button` covers
-    both a Button and a SplitButton, `panel` covers Pane and Group -- which is
+    Usually one, and sometimes two -- `push button` covers both a Button and a
+    SplitButton, `panel` covers Pane and Group -- which is
     why a role filter becomes an *or* of two property conditions rather than
     one. A handful of roles are a control type plus a property --
     `_CONTEXT_CONTROL_TYPES` -- so asking for one visits its control type and
@@ -1357,7 +1357,7 @@ class Element(SharedElement):
         An element that offers *none* of them is clicked by coordinate
         instead, which is the step the refusal used to only advise: the
         element stays the locator, its rectangle is read fresh, and the
-        pointer goes to the centre of it. That is `click_by_pointer`, the
+        pointer goes to the center of it. That is `click_by_pointer`, the
         same delegation `double_click` makes below, and it is what makes a
         widget whose provider publishes nothing clickable at all -- measured
         live on a `SysListView32` cell whose only advertised action was the
@@ -1592,6 +1592,41 @@ class Element(SharedElement):
             raise self._backend._refuse(
                 f"could not set the text of {self!r}", exc
             ) from exc
+        # Suppressed because the text did land, and not every control that
+        # takes a value has a caret.
+        with contextlib.suppress(Exception):
+            self._caret_to_end()
+
+    def _caret_to_end(self):
+        """Put the caret after the last character; native controls start it at 0.
+
+        A WinForms text box that was given an accessible name publishes Value
+        and no Text pattern, so an edit control is also asked by message.
+        """
+        body = self._pattern("text")
+        if body is not None:
+            end = body.DocumentRange
+            end.MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start, end, TextPatternRangeEndpoint_End
+            )
+            end.Select()
+            return
+        hwnd = _property_value(self.node, UIA_NativeWindowHandlePropertyId, 0)
+        lib = _winapi.user32()
+        if (
+            hwnd
+            and lib is not None
+            and "edit" in _as_text(_current(self.node, "CurrentClassName", "")).lower()
+        ):
+            lib.SendMessageTimeoutW(
+                hwnd,
+                _winapi.EM_SETSEL,
+                0x7FFFFFFF,
+                0x7FFFFFFF,
+                _winapi.SMTO_ABORTIFHUNG,
+                1000,
+                None,
+            )
 
     def do_action(self, name):
         """Perform one of `actions`, named as UIA spells it.
@@ -1664,9 +1699,9 @@ class Element(SharedElement):
             return
         if self._backend._call_pattern(self.node, "expand"):
             return
-        raise CapabilityUnsupported(
-            Capability.ELEMENT_ACTION,
-            self._backend.name,
+        raise ElementNotActionable(
+            self.role,
+            self.name,
             f"{self!r} publishes no ExpandCollapse pattern, so it cannot be expanded",
         )
 
@@ -1676,9 +1711,9 @@ class Element(SharedElement):
             return
         if self._backend._call_pattern(self.node, "collapse"):
             return
-        raise CapabilityUnsupported(
-            Capability.ELEMENT_ACTION,
-            self._backend.name,
+        raise ElementNotActionable(
+            self.role,
+            self.name,
             f"{self!r} publishes no ExpandCollapse pattern, so it cannot be collapsed",
         )
 
@@ -1725,7 +1760,7 @@ class Element(SharedElement):
         pressing it only toggles.
         """
         if self.expanded:
-            with contextlib.suppress(CapabilityUnsupported):
+            with contextlib.suppress(CapabilityUnsupported, ElementNotActionable):
                 self.collapse()
         elif self.expanded is None and self._popup_lists():
             hwnd = _property_value(self.node, UIA_NativeWindowHandlePropertyId, 0)
@@ -2144,6 +2179,7 @@ class UiaBackend(GUIBackend):
                 self.name,
                 "this backend has been closed; connect() again to reach UI Automation",
             )
+        _winapi.set_thread_dpi_awareness()
         return self._automation
 
     @property
@@ -2511,7 +2547,15 @@ class UiaBackend(GUIBackend):
             which is the case this half exists for.
             """
             control_type = _current(node, "CurrentControlType", None)
-            if control_types is not None and control_type not in control_types:
+            if (
+                control_types is not None
+                and control_type not in control_types
+                and not (
+                    asked is not None
+                    and _UNKNOWN_ROLE in asked
+                    and control_type not in _UIA_ROLES
+                )
+            ):
                 return False
             # The three context-dependent roles: `_control_types` widened the
             # visit to Window, Edit or Button wherever one of them was asked
@@ -2586,11 +2630,14 @@ class UiaBackend(GUIBackend):
     def _control_type_condition(self, role):
         """A condition matching any control type this package reports as `role`.
 
-        One condition for the five roles that map to two control types, and one
-        for everything else; `None` for a role UIA cannot report at all, which
-        leaves the search unnarrowed and lets the predicate reject every
-        candidate -- the honest answer for `role=Role.LABEL` on this platform.
+        A single condition for most roles, and an *or* of them for a role that
+        maps to more than one control type; `None` for a role UIA cannot report
+        at all, which leaves the search unnarrowed and lets the predicate reject
+        every candidate -- the honest answer for `role=Role.LABEL` on this platform.
         """
+        if _UNKNOWN_ROLE in spellings(role):
+            # Whatever the table has no name for, which no condition can say.
+            return None
         parts = [
             self._property_condition(UIA_ControlTypePropertyId, control_type)
             for control_type in sorted(_control_types(role))
@@ -2638,7 +2685,14 @@ class UiaBackend(GUIBackend):
             return None
 
     def _or(self, conditions):
-        """One condition matching any of `conditions`, folded two at a time."""
+        """One condition matching any of `conditions`, folded two at a time.
+
+        None, for no narrowing, where any of them could not be built: an `or`
+        over the rest would leave out what that one matches.
+        """
+        conditions = list(conditions)
+        if any(condition is None for condition in conditions):
+            return None
         return self._fold(conditions, "CreateOrCondition")
 
     def _and(self, conditions):
@@ -2873,7 +2927,7 @@ class UiaBackend(GUIBackend):
         if Element(node, self).role != Role.PAGE_TAB:
             return None
         bar = self._parent(node)
-        for sibling in () if bar is None else self._children(bar):
+        for sibling in () if bar is None else self._children_under_point(bar):
             if (
                 self._covers(sibling, x, y)
                 and Element(sibling, self).role == Role.PUSH_BUTTON
@@ -2898,10 +2952,21 @@ class UiaBackend(GUIBackend):
 
     def _child_at(self, node, x, y):
         """The child of `node` whose own rectangle contains the point, or None."""
-        for child in self._children(node):
+        for child in self._children_under_point(node):
             if self._covers(child, x, y):
                 return child
         return None
+
+    def _children_under_point(self, node):
+        """`node`'s children, or none where its provider will not list them.
+
+        The element the hit test has already found is then the answer, rather
+        than an error about what might be inside it.
+        """
+        try:
+            return self._children(node)
+        except PyGUITestError:
+            return ()
 
     def _covers(self, node, x, y):
         """Whether the element's own rectangle contains the point.

@@ -20,7 +20,7 @@ needs.
 | `04_drive_an_editor.py` | Launch an app, wait for it, type into it. |
 | `05_screenshot.py` | Capture the screen, a window, or a rectangle. |
 | `06_a_real_test.py` | **The one to copy.** pyguitest inside a `unittest` suite: skip on a missing capability, screenshot the failure while it is still on screen, wait on conditions instead of sleeping. |
-| `07_keys_and_pointer.py` | `send_keys` in X11::GUITest's notation, escaping with `quote_for_type`, and the raw pointer calls. |
+| `07_keys_and_pointer.py` | `send_keys` in X11::GUITest's notation, escaping with `quote_for_type`, and the raw pointer calls. **Selects all and deletes in whatever holds keyboard focus**, then clicks; `--countdown` is the time to focus a scratch editor first. |
 | `08_find_by_image.py` | Find a control by a picture of it, for anything the accessibility tree cannot see. `--demo` generates a synthetic pair into `images/` and searches one for the other — no desktop needed, so it is the quickest check that template matching works at all. |
 | `09_gui_spy.py` | Point at a screen coordinate (or `--find` a picture of a control) and get back the `role=`/`name=` to script against. `--tree` lists every element at that point; `--json` gives machine-readable output. |
 | `10_natural_mouse.py` | Tour the screen with `move_mouse_naturally`, showing the arc, speed ramp, drift and overshoot. **Moves your real pointer** for about ten seconds; `--dry-run` prints the waypoints instead. `--duration`, `--latency`, `--pause`, `--arc`, `--wobble` and `--overshoot` shape the motion (`--arc 0 --wobble 0` is a straight line), and the default seed makes each tour repeatable. |

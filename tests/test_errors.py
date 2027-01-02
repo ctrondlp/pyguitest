@@ -11,7 +11,9 @@ import unittest
 from pyguitest import Capability
 from pyguitest.errors import (
     CapabilityUnsupported,
+    ElementNotActionable,
     PermissionRequired,
+    PortalTimeout,
     PyGUITestError,
     WindowNotFound,
 )
@@ -66,6 +68,113 @@ class TestUnsupportedMessagesNameTheFix(unittest.TestCase):
         self.assertTrue(issubclass(PermissionRequired, CapabilityUnsupported))
         self.assertTrue(issubclass(CapabilityUnsupported, PyGUITestError))
         self.assertFalse(issubclass(WindowNotFound, CapabilityUnsupported))
+
+
+class TestEveryErrorSurvivesPickling(unittest.TestCase):
+    """An exception has to cross a process boundary intact.
+
+    pytest-xdist, multiprocessing and concurrent.futures all carry a failure
+    to the parent by pickling it. Five of these could not be unpickled --
+    their constructors take arguments `BaseException.args` does not hold --
+    so the parent saw a worker crash in place of the message.
+
+    Every class in `errors` is built here, so one added later cannot be
+    left out: the first test fails until it has a sample.
+    """
+
+    SAMPLES = {
+        "PyGUITestError": ("plain",),
+        "BackendUnavailable": ("no backend",),
+        "VersionTooOld": ("0.41.0", "0.40.0"),
+        "CapabilityUnsupported": (Capability.POINTER_MOVE, "x11", "no pointer", None),
+        "PermissionRequired": (Capability.KEY_EVENT, "uinput", "not granted", None),
+        "CaptureRegionUnsupported": ("spans two outputs",),
+        "PortalTimeout": ("CreateSession", 60),
+        "BackendCallTimeout": ("find_elements", 20),
+        "ElementNotFound": ("no button",),
+        "ElementGone": ("it closed",),
+        "WindowNotFound": ("no window",),
+        "FocusMismatch": ("focus elsewhere",),
+        "AccessibilityViolation": ("unnamed button",),
+        "ClipboardMismatch": ("clipboard differs",),
+        "ImageNotFound": ("no match",),
+        "ElementNotActionable": ("push button", "Save", None),
+    }
+
+    @staticmethod
+    def _classes():
+        from pyguitest import errors
+
+        return {
+            name: value
+            for name, value in vars(errors).items()
+            if isinstance(value, type)
+            and issubclass(value, BaseException)
+            and value.__module__ == errors.__name__
+        }
+
+    def test_every_error_class_has_a_sample(self):
+        self.assertEqual(sorted(self._classes()), sorted(self.SAMPLES))
+
+    def test_each_round_trips_with_its_message_and_attributes(self):
+        import pickle
+
+        for name, cls in self._classes().items():
+            with self.subTest(error=name):
+                original = cls(*self.SAMPLES[name])
+                copy = pickle.loads(pickle.dumps(original))
+                self.assertIs(type(copy), cls)
+                self.assertEqual(str(copy), str(original))
+                self.assertEqual(vars(copy), vars(original))
+
+    def test_a_custom_hint_and_reason_survive(self):
+        import pickle
+
+        original = ElementNotActionable("push button", "Save", "it is off screen")
+        copy = pickle.loads(pickle.dumps(original))
+        self.assertEqual(str(copy), "it is off screen")
+        hinted = CapabilityUnsupported(Capability.KEY_EVENT, hint=". Plug one in.")
+        copy = pickle.loads(pickle.dumps(hinted))
+        self.assertEqual(str(copy), str(hinted))
+        self.assertEqual(copy.hint, ". Plug one in.")
+
+    def test_what_was_attached_afterwards_survives_too(self):
+        import pickle
+
+        original = PortalTimeout("Start", 30)
+        original.attempt = 2
+        copy = pickle.loads(pickle.dumps(original))
+        self.assertEqual(copy.attempt, 2)
+        self.assertEqual((copy.method, copy.timeout), ("Start", 30))
+
+
+class TestARefusalNamesOnlyWhatExists(unittest.TestCase):
+    """A message that says what to ask first has to name something askable.
+
+    Two AT-SPI refusals ended "`focusable` is the question asked first" and
+    "`editable` is the question asked first". No backend has either
+    property, so the one piece of advice in the message sent a caller
+    straight to an AttributeError.
+    """
+
+    def test_every_property_a_backend_says_to_ask_first_is_on_element(self):
+        import pathlib
+        import re
+
+        from pyguitest.backends import base
+
+        source = pathlib.Path(base.__file__).parent
+        pattern = re.compile(r"`(\w+)`\s+is\s+the\s+question\s+asked\s+first")
+        named = set()
+        for path in sorted(source.glob("*.py")):
+            # Adjacent string literals are joined first, so a sentence that
+            # wraps across two of them is still read as one.
+            text = re.sub(r'"\s*\n\s*"', "", path.read_text(encoding="utf-8"))
+            named.update(pattern.findall(text))
+        self.assertIn("selectable", named)  # the scan does find them
+        for name in sorted(named):
+            with self.subTest(prop=name):
+                self.assertTrue(hasattr(base.Element, name))
 
 
 if __name__ == "__main__":

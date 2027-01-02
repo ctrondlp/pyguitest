@@ -208,6 +208,13 @@ taken off the tool.
 
 `pyguitest doctor` prints whichever of these apply to your machine.
 
+**Typing returns before the application has read the keys.** If a script types
+and at once focuses another field, the last characters can land in the second
+one. Set `connect(event_delay=0.05)`, which `type_text` pays once after the
+text, or check the value with `gui.expect_value(...)` before moving on. On KDE
+Wayland a modifier pressed right after an ordinary key waits up to 30 ms, since
+KWin would otherwise apply it to the key before.
+
 ### On Windows: virtual keys, scan codes and Unicode
 
 None of the above applies there, and the reason is that Windows has three ways
@@ -215,7 +222,7 @@ to inject a keystroke where Linux has the one this ranking is about:
 
 | Route | What it sends | Follows the active layout? |
 |---|---|---|
-| `KEYEVENTF_UNICODE` | one UTF-16 code unit, virtual-key field zero | no — the system synthesises the keystroke |
+| `KEYEVENTF_UNICODE` | one UTF-16 code unit, virtual-key field zero | no — the system synthesizes the keystroke |
 | virtual key | a `VK_*` code | yes |
 | scan code | a physical position, `KEYEVENTF_EXTENDEDKEY` where it is one | yes |
 
@@ -226,15 +233,14 @@ by construction because it never consults the active layout — and needs no
 daemon, group membership or consent prompt. There is nothing for `doctor` to
 warn about here, and `allow_keymap_unsafe` is accepted and ignored.
 
-One key behaves differently from X11, which is easy to miss in a suite
-written on Linux: `&` is **not a key of its own**. Windows forms AltGr from
-Ctrl plus the right Alt key, and `&` presses the right Alt alone — half of
-what AltGr means here, as `Win32Backend.MODIFIER_KEYS` says itself. So an
-`&(...)` group is not a full AltGr chord on Windows: add the Ctrl explicitly
-(`^(&(q))`) where an application reads both, and prefer `type_text()` when
-what you actually want is the third-level *character*, since the Unicode
-route produces it without touching the layout at all. `#` is *not* on that
-list — it is the Super/Windows key here exactly as it is everywhere else
+One key is built differently from X11: `&` is **not a key of its own**.
+Windows forms AltGr from Ctrl plus the right Alt key, so an `&(...)` group
+presses both, and releases both. It is the whole AltGr chord and needs no
+Ctrl added to it. An application watching the keyboard sees Ctrl go down as
+well, which is also what it sees from a physical AltGr key. When what you
+want is the third-level *character*, prefer `type_text()`: the Unicode route
+produces it without touching the layout at all. `#` needs no such care — it
+is the Super/Windows key here exactly as it is everywhere else
 (`VK_LWIN`); see [the key table](api.md#key-names). One spelling that
 deliberately does *not* change: `type_text("~")` types a tilde, though
 Windows' own SendKeys dialect reads `~` as Enter.
@@ -324,8 +330,23 @@ syntax should not have a missing key land there.
 The keypad is addressable by name (`kp_0`…`kp_9`, `kp_add`, `kp_subtract`,
 `kp_multiply`, `kp_divide`, `kp_decimal`, `kp_enter`, `kp_equal`), along with
 `clear` — the key where a PC keyboard has Num Lock — and `section`, the key an
-ISO Mac keyboard carries beside the left shift. `{CAP}` and `{HEL}` resolve
+ISO Mac keyboard carries beside the left shift. The media and browser keys
+have no virtual key code on a Mac, so they answer `CapabilityUnsupported`. `{CAP}` and `{HEL}` resolve
 here as they do elsewhere, to `capslock` and `help`.
+
+## Media, browser and input-method keys
+
+The media and browser keys go by their X names — `XF86AudioMute`,
+`XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioPlay`,
+`XF86AudioStop`, `XF86AudioPrev`, `XF86AudioNext`, `XF86Back`, `XF86Forward`,
+`XF86HomePage`, `XF86Mail`, `XF86Search` and `XF86Favorites` — in
+`press_key`, `release_key` and `tap_key`, on every backend except
+`macquartz`. The spelling with an underscore (`XF86_AudioMute`) works too.
+
+The input-method keys (`Kanji`, `Henkan`, `Muhenkan`, `Hiragana_Katakana`,
+`Zenkaku_Hankaku`, `Kana_Lock`, `Eisu_toggle`, `Hangul`, `Hangul_Hanja`) are
+recognized names everywhere, but only a desktop whose keyboard has the key can
+press it. Elsewhere they raise `CapabilityUnsupported`, never `ValueError`.
 
 ## `eiinput`: keymap-safe input over libei
 
@@ -352,7 +373,7 @@ its wheel carries no `.so`, so pip installs the bindings and the
 distribution supplies the library they load. `liboeffis` is not needed; the
 RemoteDesktop session is negotiated over D-Bus by python-libei's
 `libei.portal` module, which (unlike `oeffis_create_session()`) can pass
-`persist_mode` and `restore_token`. The extra requires python-libei 0.5.2 or
+`persist_mode` and `restore_token`. The extra requires python-libei 0.8.5 or
 newer and pulls in PyGObject, which that module needs. `libeis` is only
 needed to run `tests/test_eiinput_libei.py`, not at runtime.
 
@@ -634,9 +655,11 @@ assert gui.element(name="Saved")
 round trip — `ei_new_ping()`, answered by a `PONG` event. The reply cannot
 be sent before EIS has read past everything queued ahead of the ping, so
 receiving it proves the compositor consumed this session's events rather
-than merely that the socket accepted them. Needs libei 1.4 or newer, which
-is where `ei_new_ping` arrived; where it is missing the capability is
-withheld rather than faked.
+than merely that the socket accepted them. `ei_new_ping` arrived in
+libei 1.4, but 1.4.0 itself is refused (it can
+[crash on teardown](install.md)), so in practice this needs libei 1.5 or
+newer; where the call is missing the capability is withheld rather than
+faked.
 
 **What it does not prove**, and the distinction is the whole point of
 trusting it: the *compositor* has the events. Whether the application under
@@ -657,7 +680,7 @@ to remove.
 Every other capability in this section injects. `Capability.INPUT_CAPTURE`
 is the one that reads: the opt-in `inputcapture` backend
 (`connect(backend="inputcapture")`) negotiates
-`org.freedesktop.portal.InputCapture`, needs `python-libei[portal]>=0.5.2`
+`org.freedesktop.portal.InputCapture`, needs `python-libei[portal]>=0.8.5`
 (the `eiinput` extra also covers it), and offers exactly one operation:
 
 ```python

@@ -44,10 +44,11 @@ Every claim here was measured on a real Mac and is recorded in
 
 A plain `connect()` composes `macquartz` alongside `macos`: it *preflights*
 the PostEvent grant rather than asking for it, so an ungranted Mac is
-refused clearly and no dialog ever appears by surprise. To deliberately
-raise the system prompt once, connect with
-`connect(backend="macquartz", backend_options={"request": True})` — the
-split is
+refused clearly and no dialog ever appears by surprise. Grant it by hand in
+System Settings > Privacy & Security > Accessibility. Connecting with
+`connect(backend="macquartz", backend_options={"request": True})` makes the
+request explicitly, but macOS showed no dialog for it when measured (26.7),
+so do not wait for one. The split is
 [install.md's Connecting with input](install.md#connecting-with-input), and
 the design behind it is
 [ADR 004](developers/adr-004-macos.md).

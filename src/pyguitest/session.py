@@ -271,7 +271,7 @@ def _portal(env: Mapping[str, str]) -> bool:
 
     Deliberately does not call org.freedesktop.portal.Desktop -- that would
     need a D-Bus dependency, and this package has none. Takes `env` so a
-    fake environment passed to detect() is honoured here too, rather than
+    fake environment passed to detect() is honored here too, rather than
     this one probe quietly falling back to the real process environment
     regardless of what detect() was asked to simulate.
     """
@@ -293,7 +293,7 @@ def _portal(env: Mapping[str, str]) -> bool:
     # correct False into a confident False-positive True on exactly the
     # platform this was meant to fix, which is worse than the gap: a data
     # directory is not a service. `/usr/share` keeps its entry because it is
-    # long-standing behaviour on Linux, where the data and the service do
+    # long-standing behavior on Linux, where the data and the service do
     # ship together, and narrowing that is a separate question.
     return any(
         os.path.exists(p)
@@ -948,7 +948,7 @@ def _no_display_note(session_type: SessionType, env: Mapping[str, str]) -> list[
     )
     return [
         f"no display server is reachable from this process ({how}), so "
-        "nothing that needs one -- the window backends, native capture, and "
+        "everything that needs one -- the window backends, native capture, and "
         "the input backends that go through a display server -- is "
         "unavailable whatever is installed. Two things do not need one and "
         "may still work: input injected below the compositor through "
@@ -1096,6 +1096,7 @@ def _input_transport(
     has_sendinput: bool,
     has_post_event: bool,
     has_libei: bool,
+    has_xlib: bool,
 ) -> str | None:
     """Rank the input mechanisms and name the one that will carry events.
 
@@ -1122,15 +1123,8 @@ def _input_transport(
         # One mechanism, and no tool: `CGEventPost` is in-process through
         # the binding, so the same reasoning as SendInput above. The label is
         # the API's own name, because a Mac reader searching for it will find
-        # Apple's documentation and nothing about this package -- and it
-        # carries the opt-in caveat the way libei's does below, because
-        # `macquartz` is registered `opt_in` and automatic composition
-        # therefore never selects it. Without that, a granted Mac reports
-        # "input CGEventPost" beside a `connect()` that injects nothing, which
-        # is exactly the disagreement this function exists to prevent.
-        if not has_post_event:
-            return None
-        return 'CGEventPost (opt-in: connect(backend="macquartz"))'
+        # Apple's documentation and nothing about this package.
+        return "CGEventPost" if has_post_event else None
     keymap_safe = {t.name for t in _tools.INPUT_TOOLS if t.keymap_safe}
     for name in input_tools:
         if name in keymap_safe:
@@ -1139,6 +1133,8 @@ def _input_transport(
         return "uinput (in-process)"
     if input_tools:
         return input_tools[0]
+    if has_xlib and session_type is SessionType.X11:
+        return "XTest (in-process)"
     if has_libei:
         return 'libei (opt-in: connect(backend="eiinput"))'
     return None
@@ -1170,9 +1166,9 @@ class Environment:
     what distinguishes one from plain X11."""
 
     has_libei: bool = False
-    """Whether `python-libei` is importable, and with it the `eiinput`
-    backend -- the only input path a native Wayland session grants
-    without root."""
+    """Whether both `python-libei` and the libei library it loads are
+    installed, and with them the `eiinput` backend -- the only input path a
+    native Wayland session grants without root."""
     has_uinput: bool = False
     """Whether the kernel's `/dev/uinput` device node exists at all.
     Present is not usable: see `uinput_writable`."""
@@ -1204,8 +1200,9 @@ class Environment:
     which is how a sandboxed or Wayland session reaches screenshots,
     clipboard and input capture."""
     has_xtest: bool = False
-    """Whether the X server carries the XTEST extension, which is how the
-    `x11` backend injects input."""
+    """Whether the libXtst library is installed. Reported because X input is
+    often discussed in terms of it; the `x11` backend does not use it, and
+    asks the X server for the XTEST extension itself when it connects."""
     has_xlib: bool = False
     """Whether `python-xlib` is importable, which the `x11` backend needs."""
 
@@ -1366,6 +1363,7 @@ class Environment:
         return (
             bool(self.input_tools)
             or self.has_libei
+            or (self.has_xlib and self.session_type is SessionType.X11)
             or (self.uinput_writable and self.has_evdev)
         )
 
@@ -1539,6 +1537,7 @@ class Environment:
             has_sendinput=self.has_sendinput,
             has_post_event=self.has_post_event,
             has_libei=self.has_libei,
+            has_xlib=self.has_xlib,
         )
 
     def summary(self) -> str:
@@ -1949,6 +1948,9 @@ def gnome_extension_state(uuid: str = WINDOW_CONTROL_UUID) -> str | None:
     try:
         result = subprocess.run(
             ["gnome-extensions", "info", uuid],
+            # The label and the state are both translated, and both are
+            # matched below.
+            env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"},
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2089,6 +2091,9 @@ def detect(env: Mapping[str, str] | None = None) -> Environment:
     gtk_conflict = dogtail_installed and _dogtail_gtk_conflict()
     has_dogtail = dogtail_installed and not gtk_conflict
     has_evdev = _module("evdev")
+    # Both halves: the binding cannot load without the library, and the library
+    # alone is installed on most Wayland desktops.
+    has_libei = _lib("ei") and _module("libei")
     notes = []
 
     # First, because it subsumes every other note on such a session: nothing
@@ -2113,7 +2118,7 @@ def detect(env: Mapping[str, str] | None = None) -> Environment:
     # bus" warning; found set in exactly that way on a session where `doctor`
     # then reported nothing missing and no GTK3 application could be reached.
     # GTK4 ignores it, which is what makes the failure look selective rather
-    # than total, and so harder to recognise.
+    # than total, and so harder to recognize.
     if has_atspi and env.get("NO_AT_BRIDGE", "") not in ("", "0"):
         notes.append(
             "NO_AT_BRIDGE is set in this environment: GTK3 and Qt applications "
@@ -2218,7 +2223,8 @@ def detect(env: Mapping[str, str] | None = None) -> Environment:
             has_evdev=has_evdev,
             has_sendinput=bool(windows.get("has_sendinput", False)),
             has_post_event=bool(darwin.get("has_post_event", False)),
-            has_libei=_lib("ei"),
+            has_libei=has_libei,
+            has_xlib=_module("Xlib"),
         )
         if transport in _X11_ONLY_INPUT_TOOLS:
             notes.append(
@@ -2250,7 +2256,7 @@ def detect(env: Mapping[str, str] | None = None) -> Environment:
         desktop=_desktop_name(env),
         display=env.get("DISPLAY", ""),
         wayland_display=env.get("WAYLAND_DISPLAY", ""),
-        has_libei=_lib("ei"),
+        has_libei=has_libei,
         has_uinput=uinput_present,
         uinput_writable=uinput_writable,
         has_input_group=input_group,

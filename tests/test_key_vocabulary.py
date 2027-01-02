@@ -16,11 +16,13 @@ Pure table lookups, so this runs on every platform and needs no desktop --
 which is the point. It is the gate that was missing when the gap went in.
 """
 
+import contextlib
 import inspect
 import unittest
+from unittest import mock
 
-from pyguitest.backends import macquartz, uinput, win32
-from pyguitest.backends.base import GUIBackend
+from pyguitest.backends import macquartz, portal, uinput, win32
+from pyguitest.backends.base import MEDIA_KEYS, GUIBackend, media_key
 from pyguitest.errors import CapabilityUnsupported, PyGUITestError
 
 VOCABULARY = sorted(set(GUIBackend.KEY_ALIASES.values()))
@@ -33,6 +35,7 @@ KEYS_NO_MAC_KEYBOARD_HAS = frozenset(
         "Insert",
         "Menu",
         "Num_Lock",
+        "Pause",
         "Print",
         "Scroll_Lock",
     }
@@ -186,12 +189,14 @@ class TestEveryBackendKnowsTheDocumentedNames(unittest.TestCase):
         """
         try:
             from evdev import ecodes
-        except ImportError:
-            self.skipTest("python-evdev is not installed")
+        except Exception:  # noqa: BLE001 - evdev is an optional extra
+            self.skipTest("evdev is not installed, so its names cannot be checked")
         from pyguitest.backends.input import _YDOTOOL_KEYSYM_NAMES
         from pyguitest.backends.uinput import _KEYSYM_NAMES
 
         for name, code in _YDOTOOL_KEYSYM_NAMES.items():
+            if media_key(name) is not None:
+                continue  # TestMediaKeysAreTheSameKeysEverywhere compares them
             with self.subTest(key=name):
                 # uinput's own resolution rule: the correction table first,
                 # then the KEY_<NAME> fallback.
@@ -218,6 +223,210 @@ class TestEveryBackendKnowsTheDocumentedNames(unittest.TestCase):
                 )
 
 
+SECOND_SPELLINGS = {"Page_Up": "Prior", "Page_Down": "Next"}
+"""Names X11 accepts for a key the vocabulary already has under another.
+
+`keysymdef.h` gives 0xFF55 and 0xFF56 two names each, python-xlib resolves
+both, and `docs/input.md` teaches the `Page_` pair -- so a script written on
+X11 uses either. The vocabulary above holds one name per key, which is how
+the other spelling went unchecked: `press_key("Page_Up")` worked on X11,
+uinput, ydotool and macOS and was a ValueError on Windows and through the
+portal, partway through a replay.
+"""
+
+
+class TestASecondSpellingIsTheSameKeyEverywhere(unittest.TestCase):
+    """Both names of one key resolve, to that one key, on every backend."""
+
+    def test_the_second_spellings_are_not_already_in_the_vocabulary(self):
+        # Or this class checks nothing the first one does not.
+        for second, first in SECOND_SPELLINGS.items():
+            self.assertNotIn(second, VOCABULARY)
+            self.assertIn(first, VOCABULARY)
+
+    def test_windows(self):
+        for second, first in SECOND_SPELLINGS.items():
+            with self.subTest(key=second):
+                self.assertEqual(
+                    win32.virtual_key_code(second), win32.virtual_key_code(first)
+                )
+
+    def test_portal(self):
+        for second, first in SECOND_SPELLINGS.items():
+            with self.subTest(key=second):
+                self.assertEqual(
+                    portal._keysym_for_name(second), portal._keysym_for_name(first)
+                )
+
+    def test_macos(self):
+        for second, first in SECOND_SPELLINGS.items():
+            with self.subTest(key=second):
+                resolved = macquartz._key_name(second)
+                self.assertIsNotNone(macquartz._KEYCODES.get(resolved))
+                self.assertEqual(resolved, macquartz._key_name(first))
+
+    def test_ydotool(self):
+        from pyguitest.backends.input import _ydotool_key_code
+
+        for second, first in SECOND_SPELLINGS.items():
+            with self.subTest(key=second):
+                self.assertEqual(_ydotool_key_code(second), _ydotool_key_code(first))
+
+    def test_uinput(self):
+        try:
+            from evdev import ecodes
+        except Exception:  # noqa: BLE001 - evdev is an optional extra
+            self.skipTest("evdev is not installed, so its names cannot be checked")
+        backend = object.__new__(uinput.UinputBackend)
+        backend._ecodes = ecodes
+        for second, first in SECOND_SPELLINGS.items():
+            with self.subTest(key=second):
+                self.assertEqual(backend._keycode(second), backend._keycode(first))
+
+    def test_x11(self):
+        try:
+            from Xlib import XK
+        except ImportError:
+            self.skipTest("python-xlib is not installed")
+        for second, first in SECOND_SPELLINGS.items():
+            with self.subTest(key=second):
+                self.assertNotEqual(XK.string_to_keysym(second), 0)
+                self.assertEqual(
+                    XK.string_to_keysym(second), XK.string_to_keysym(first)
+                )
+
+
+_RECORDED_TEXT = """
+    KP_Add KP_Subtract KP_Multiply KP_Divide KP_Decimal KP_Enter KP_Equal
+    KP_Home KP_End KP_Prior KP_Next KP_Page_Up KP_Page_Down KP_Left KP_Up
+    KP_Right KP_Down KP_Insert KP_Delete KP_Separator KP_Begin ISO_Left_Tab
+    Sys_Req Clear Undo Redo Find Select
+"""
+RECORDED_KEYS = (
+    *_RECORDED_TEXT.split(),
+    *(f"KP_{digit}" for digit in range(10)),
+    *(f"F{number}" for number in range(1, 25)),
+)
+"""Names a recording made on X11 or Wayland can hold beside the documented ones."""
+
+
+class TestEveryRecordedNameIsAKeyEverywhere(unittest.TestCase):
+    """A key one backend names is never "not a key" on another.
+
+    Either it resolves or this desktop has no such key, which is
+    `CapabilityUnsupported`. `ValueError` says the script is wrong, and it is
+    the same script.
+    """
+
+    def _resolvers(self):
+        from pyguitest.backends.input import _ydotool_key_code
+
+        mac = object.__new__(macquartz.MacquartzBackend)
+        resolvers = {
+            "ydotool": _ydotool_key_code,
+            "macquartz": mac._keycode,
+            "portal": portal._keysym_for_name,
+        }
+        modules = uinput._evdev()
+        if modules is not None:
+            backend = object.__new__(uinput.UinputBackend)
+            backend._ecodes = modules[2]
+            resolvers["uinput"] = backend._keycode
+        win = object.__new__(win32.Win32Backend)
+        resolvers["win32"] = win._virtual_key
+        return resolvers
+
+    def test_none_of_them_is_an_unknown_name(self):
+        for backend, resolve in self._resolvers().items():
+            for key in RECORDED_KEYS:
+                with self.subTest(backend=backend, key=key):
+                    with contextlib.suppress(CapabilityUnsupported):
+                        resolve(key)
+
+    def test_the_keypads_second_layer_is_the_key_it_stands_for(self):
+        for backend, resolve in self._resolvers().items():
+            if backend == "portal":  # a keysym transport: they are two keysyms
+                continue
+            for name in ("Home", "End", "Left", "Delete", "Page_Up"):
+                with self.subTest(backend=backend, key=name):
+                    self.assertEqual(resolve(f"KP_{name}"), resolve(name))
+
+    def test_a_new_name_did_not_rename_a_key(self):
+        # The recorder asks for a code's name, and the first one listed wins.
+        self.assertEqual(
+            win32.key_name_for_virtual_key(win32.VK["VK_OEM_PLUS"]), "equal"
+        )
+        self.assertEqual(win32.key_name_for_virtual_key(win32.VK["VK_HOME"]), "home")
+
+
+class TestMediaKeysAreTheSameKeysEverywhere(unittest.TestCase):
+    """Volume, playback and browser keys, in X11's spelling and python-xlib's."""
+
+    def _both(self, resolve, name):
+        found = resolve(name)
+        self.assertEqual(found, resolve(name.replace("XF86", "XF86_", 1)))
+        return found
+
+    def test_windows(self):
+        for name, (_, _, _, code) in MEDIA_KEYS.items():
+            with self.subTest(key=name):
+                self.assertEqual(self._both(win32.virtual_key_code, name), code)
+                self.assertIn(code, win32._EXTENDED_VK_CODES)
+
+    def test_portal(self):
+        for name, (keysym, _, _, _) in MEDIA_KEYS.items():
+            with self.subTest(key=name):
+                self.assertEqual(self._both(portal._keysym_for_name, name), keysym)
+
+    def test_a_mac_says_it_has_no_such_key(self):
+        mac = object.__new__(macquartz.MacquartzBackend)
+        for name in MEDIA_KEYS:
+            with self.subTest(key=name), self.assertRaises(CapabilityUnsupported):
+                mac._keycode(name)
+
+    def test_uinput_sends_what_ydotool_does(self):
+        from pyguitest.backends.input import _ydotool_key_code
+
+        modules = uinput._evdev()
+        if modules is None:
+            self.skipTest("evdev is not installed, so its names cannot be checked")
+        backend = object.__new__(uinput.UinputBackend)
+        backend._ecodes = modules[2]
+        for name in MEDIA_KEYS:
+            with self.subTest(key=name):
+                code = self._both(backend._keycode, name)
+                self.assertEqual(self._both(_ydotool_key_code, name), str(code))
+
+    def test_x11_finds_the_keysym_under_either_spelling(self):
+        from pyguitest.backends import x11
+
+        bundle = x11._xlib()
+        if bundle is None:
+            self.skipTest("python-xlib is not installed")
+        backend = object.__new__(x11.X11Backend)
+        backend._XK = bundle[1]
+        backend._refresh_keymap = lambda: None
+        backend._display = mock.Mock()
+        backend._display.keysym_to_keycode.side_effect = lambda keysym: keysym
+        for name, (keysym, _, _, _) in MEDIA_KEYS.items():
+            with self.subTest(key=name):
+                self.assertEqual(self._both(backend._keycode, name), keysym)
+
+
+class TestThePortalKnowsTheDocumentedNames(unittest.TestCase):
+    """The portal backend, which the conformance above never included.
+
+    It translates names through a table of its own like the other three, and
+    was the one backend this file did not import -- which is how it came to
+    refuse a spelling the rest accepted with nothing here to say so.
+    """
+
+    def test_portal_translates_every_documented_name(self):
+        for name in VOCABULARY:
+            with self.subTest(key=name):
+                self.assertIsInstance(portal._keysym_for_name(name), int)
+
+
 class TestEveryBraceAliasResolvesOnEveryBackend(unittest.TestCase):
     """The `{CAP}`-style abbreviations, in the direction nothing checked.
 
@@ -237,7 +446,7 @@ class TestEveryBraceAliasResolvesOnEveryBackend(unittest.TestCase):
 
     PORTABLE = GUIBackend.KEY_ALIASES
 
-    NO_MAC_KEY = frozenset({"BRE", "CAN", "INS", "MNU", "NUM", "PRT", "SCR"})
+    NO_MAC_KEY = frozenset({"BRE", "CAN", "INS", "MNU", "NUM", "PAU", "PRT", "SCR"})
     """Aliases a Mac keyboard has no key for; each must also lack a keycode."""
 
     NO_STANDARD_EVDEV_KEY = frozenset({"BRE", "CAN", "HEL"})

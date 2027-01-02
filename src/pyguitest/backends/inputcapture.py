@@ -63,8 +63,8 @@ def available():
     0.3.0, so an installed-but-too-old python-libei would otherwise pass
     this check and only fail once this backend actually tried to negotiate
     -- an `AttributeError` from deep inside `__init__` instead of a clear
-    answer here. `pyproject.toml`'s `eiinput` extra floor (0.5.0) exists
-    to make this the untaken path, not the only guard against it.
+    answer here. `pyproject.toml`'s `eiinput` extra floor is newer
+    than that, to make this the untaken path, not the only guard against it.
     """
     portal = _portal()
     return portal is not None and hasattr(portal, "InputCaptureSession")
@@ -131,6 +131,11 @@ class InputCaptureBackend(GUIBackend):
             raise PermissionRequired(
                 Capability.INPUT_CAPTURE, self.name, str(exc)
             ) from exc
+        except portal.PortalTimeoutError as exc:
+            # Nobody answered the dialog, which is not a missing portal.
+            raise PermissionRequired(
+                Capability.INPUT_CAPTURE, self.name, str(exc)
+            ) from exc
         except portal.PortalError as exc:
             # PortalVersionError, an unreachable session bus, or any other
             # portal-side failure -- none of them the user having said no.
@@ -166,7 +171,7 @@ class InputCaptureBackend(GUIBackend):
         requested: this backend has exactly one operation and it is a
         pointer wait, so a caller that asked for keyboard *and* pointer and
         was granted only the keyboard holds a session this capability cannot
-        honour. Overlap would have kept the claim there.
+        honor. Overlap would have kept the claim there.
 
         Three-valued, following `InputCaptureSession.capabilities`: a grant
         without that bit withholds the capability, and `None` -- the portal

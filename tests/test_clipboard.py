@@ -257,7 +257,7 @@ class TestClipboardRunFailures(unittest.TestCase):
         gui = self._backend()
         with mock.patch(
             "pyguitest.backends.clipboard.subprocess.run",
-            side_effect=UnicodeDecodeError("utf-8", b"\xe9t\xe9", 0, 1, "invalid"),
+            return_value=mock.Mock(returncode=0, stdout=b"\xe9t\xe9"),
         ):
             with self.assertRaises(PyGUITestError) as ctx:
                 gui.get_clipboard()
@@ -267,7 +267,7 @@ class TestClipboardRunFailures(unittest.TestCase):
         gui = self._backend()
         with mock.patch(
             "pyguitest.backends.clipboard.subprocess.run",
-            return_value=mock.Mock(returncode=1, stdout="", stderr="no display"),
+            return_value=mock.Mock(returncode=1, stdout=b"", stderr=b"no display"),
         ):
             with self.assertRaises(PyGUITestError) as ctx:
                 gui.get_clipboard()
@@ -279,12 +279,22 @@ class TestClipboardRunFailures(unittest.TestCase):
         gui = self._backend()
         with mock.patch(
             "pyguitest.backends.clipboard.subprocess.run",
-            return_value=mock.Mock(returncode=0, stdout=""),
+            return_value=mock.Mock(returncode=0, stdout=b""),
         ) as run:
             gui.set_clipboard("$(rm -rf /) and a very long string" * 100)
             _args, kwargs = run.call_args
             self.assertNotIn("$(rm -rf /)", run.call_args.args[0])
-            self.assertTrue(kwargs["input"].startswith("$(rm -rf /)"))
+            self.assertTrue(kwargs["input"].startswith(b"$(rm -rf /)"))
+
+    def test_line_endings_are_returned_as_they_are_held(self):
+        # Text mode turned every CRLF into a newline, so text copied from a
+        # Windows document read back changed.
+        gui = self._backend()
+        with mock.patch(
+            "pyguitest.backends.clipboard.subprocess.run",
+            return_value=mock.Mock(returncode=0, stdout=b"one\r\ntwo\rthree\n"),
+        ):
+            self.assertEqual(gui.get_clipboard(), "one\r\ntwo\rthree\n")
 
 
 class TestClipboardWriteCaptureFollowsTheFork(unittest.TestCase):
@@ -302,7 +312,7 @@ class TestClipboardWriteCaptureFollowsTheFork(unittest.TestCase):
         with mock.patch(
             "pyguitest.backends.clipboard.subprocess.run",
             return_value=mock.Mock(
-                returncode=1, stdout="", stderr="pbs: pasteboard unavailable"
+                returncode=1, stdout=b"", stderr=b"pbs: pasteboard unavailable"
             ),
         ) as run:
             with self.assertRaises(PyGUITestError) as ctx:

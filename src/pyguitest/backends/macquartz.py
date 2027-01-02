@@ -20,10 +20,9 @@ implemented as a no-op -- a `sync()` that always returned True would be a lie
 a test could be built on, which is the same reason ADR 004 calls it a
 permanent refusal.
 
-The *requesting* form of the grant is called from `MacquartzBackend.__init__`,
-which is only ever reached by a caller who named this backend: `connect(
-backend="macquartz")` **is** the request, and the registry's `opt_in` flag is
-what keeps a plain `connect()` from asking for anything at all.
+The *requesting* form of the grant is called only where a caller asks for it,
+with `connect(backend="macquartz", backend_options={"request": True})`. A plain
+`connect()` composes this backend too, and asks for nothing.
 
 Requesting and *prompting* came apart under measurement, which is worth being
 precise about because the ADR that chose this shape was written from the
@@ -56,16 +55,16 @@ from typing import ClassVar
 from ..capabilities import Capability, CapabilitySet
 from ..errors import BackendUnavailable, CapabilityUnsupported
 from . import _macapi
-from .base import GUIBackend
+from .base import KEYS_NOT_EVERYWHERE, GUIBackend, media_key
 
 __all__ = ["MacquartzBackend", "available", "client", "request_post_event"]
 
-_PORTABLE_KEY_NAMES = frozenset(
+_PORTABLE_KEY_NAMES = KEYS_NOT_EVERYWHERE | {
     name.lower() for name in GUIBackend.KEY_ALIASES.values()
-)
+}
 """Key names this package documents as portable, lower-cased for lookup.
 
-Derived from `GUIBackend.KEY_ALIASES` rather than listed, so it cannot drift
+Mostly derived from `GUIBackend.KEY_ALIASES` rather than listed, so it cannot drift
 from the vocabulary the book and `send_keys` promise. Its only use is telling
 `Session.send_keys`' two documented failures apart on this backend: a name in
 here that this Mac has no keycode for is a real key the *desktop* lacks, so
@@ -346,6 +345,20 @@ _X11_KEYSYMS = {
     "bracketleft": "leftbracket",
     "bracketright": "rightbracket",
     "apostrophe": "quote",
+    # The keypad's second layer, as the keys it stands in for: the physical
+    # keypad key types a digit instead here, where there is no Num Lock.
+    "KP_Home": "home",
+    "KP_Left": "left",
+    "KP_Up": "up",
+    "KP_Right": "right",
+    "KP_Down": "down",
+    "KP_Prior": "pageup",
+    "KP_Next": "pagedown",
+    "KP_Page_Up": "pageup",
+    "KP_Page_Down": "pagedown",
+    "KP_End": "end",
+    "KP_Delete": "forwarddelete",
+    "ISO_Left_Tab": "tab",  # what Shift+Tab produces; the key is Tab
 }
 """The X11 keysym spelling of a key this table names after its legend.
 
@@ -953,16 +966,24 @@ class MacquartzBackend(GUIBackend):
 
         The sign convention is the package's rather than Apple's: positive
         `dy` is up and positive `dx` is right, matching `x11.py`'s buttons 4
-        and 7 and evdev's `REL_WHEEL`. A wheel event's deltas run the same way,
-        so the values are passed through instead of negated -- and that was
-        the line to change if a live check ever said otherwise, so it has been
-        checked. On macOS 26.7 with the PostEvent grant in place,
-        `scroll(dy=5)` moves a TextEdit document toward its start and
-        `scroll(dy=-5)` toward its end, read off the window's vertical
+        and 7 and evdev's `REL_WHEEL`.
+
+        A wheel event's *vertical* delta already runs that way, so `dy` is
+        passed through. Measured on macOS 26.7 with the PostEvent grant in
+        place: `scroll(dy=5)` moves a TextEdit document toward its start
+        and `scroll(dy=-5)` toward its end, read off the window's vertical
         scrollbar and its visible-character range rather than off a
-        screenshot, and a hand-built `CGEventCreateScrollWheelEvent` carrying
-        the same wheel value moves it the same way. No negation is needed, and
-        docs/validation.md has the numbers.
+        screenshot, and a hand-built `CGEventCreateScrollWheelEvent`
+        carrying the same wheel value moves it the same way.
+
+        Its *horizontal* delta runs the other way -- a positive second
+        wheel value scrolls left -- so `dx` is negated. That axis was
+        passed through for as long as only the vertical one had been
+        measured, on the reasoning that the two would agree. They do not:
+        against a native `NSScrollView` whose clip origin the application
+        itself reported, `scroll(dx=3)` took x from 1000 to 970, and on
+        every other backend the same call scrolls right.
+        docs/validation.md has both sets of numbers.
 
         The event carries whatever modifiers are held -- see `_stamped`,
         which also records that the window server merges that state anyway,
@@ -975,7 +996,7 @@ class MacquartzBackend(GUIBackend):
         self._post(
             self._stamped(
                 self._q.CGEventCreateScrollWheelEvent(
-                    self._source, self._q.kCGScrollEventUnitLine, 2, int(dy), int(dx)
+                    self._source, self._q.kCGScrollEventUnitLine, 2, int(dy), -int(dx)
                 )
             )
         )
@@ -1021,11 +1042,12 @@ class MacquartzBackend(GUIBackend):
             # CapabilityUnsupported. The abbreviation is the spelling a ported
             # X11::GUITest script actually uses.
             portable = GUIBackend.KEY_ALIASES.get(key.upper(), key)
-            if {_key_name(key), key.lower(), portable.lower()} & _PORTABLE_KEY_NAMES:
+            names = {_key_name(key), key.lower(), portable.lower()}
+            if names & _PORTABLE_KEY_NAMES or media_key(key) is not None:
                 raise CapabilityUnsupported(
                     Capability.KEY_EVENT,
                     self.name,
-                    f"{key!r} is a key a Mac keyboard does not have; the "
+                    f"{key!r} is a key macOS has no key code for; the "
                     "names in backends.macquartz._KEYCODES and _X11_KEYSYMS "
                     "are the whole vocabulary it does",
                 )
@@ -1113,9 +1135,9 @@ class MacquartzBackend(GUIBackend):
         and sleeping is the only way to slow them down from here.
 
         One character per event pair rather than the whole string in one: a
-        single event carrying the text is honoured by some toolkits and
+        single event carrying the text is honored by some toolkits and
         ignored by others, and per character it is at worst slow. Whether the
-        target honours it at all is unmeasured -- see docs/validation.md. The
+        target honors it at all is unmeasured -- see docs/validation.md. The
         length handed to CGEvent is a UTF-16 code-unit count rather than
         `len()`, so an astral character goes out as the pair it is -- see
         `_utf16_units`.

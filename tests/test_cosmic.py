@@ -23,6 +23,8 @@ import warnings
 from types import SimpleNamespace
 from unittest import mock
 
+from pyguitest.backends import cosmic as cosmic_module
+from pyguitest.backends.base import Window
 from pyguitest.backends.cosmic import (
     _STATE_ACTIVATED,
     _ZXDG_OUT_LOGICAL_POSITION,
@@ -231,6 +233,51 @@ class TestCosmicBackend(unittest.TestCase):
         backend, _ = _make_backend(self)
         with self.assertRaises(WindowNotFound):
             backend.geometry(type("W", (), {"handle": 0xDEAD, "backend": backend})())
+
+    def test_a_monitor_plugged_in_later_is_bound_and_reported(self):
+        backend, server = _make_backend(self)
+        before = {s.name for s in backend.screens()}
+        _recv_all(server)
+        _deliver(backend, REGISTRY, 0, ("u", 40), ("s", "wl_output"), ("u", 4))
+        (new,) = set(backend._conn._outputs) - {WOUT}
+        self.assertIn(
+            _msg(REGISTRY, 0, ("u", 40), ("s", "wl_output"), ("u", 4), ("n", new)),
+            _recv_all(server),
+        )
+        _deliver(backend, new, 1, ("u", 1), ("i", 1280), ("i", 720), ("i", 60000))
+        self.assertEqual(len(backend.screens()), len(before) + 1)
+        self.assertIn(1280, [s.width for s in backend.screens()])
+
+    def test_an_unplugged_monitor_is_forgotten(self):
+        backend, _ = _make_backend(self)
+        self.assertEqual(len(backend.screens()), 1)
+        # Registry removals name the global, 5 in the handshake, not the object.
+        _deliver(backend, REGISTRY, 1, ("u", 5))
+        self.assertEqual(backend._conn._outputs, {})
+        self.assertEqual(
+            [t.outputs for t in backend._conn._toplevels.values()], [set()]
+        )
+
+    def test_a_closed_windows_handles_are_destroyed(self):
+        backend, server = _make_backend(self)
+        backend.windows()
+        _recv_all(server)
+        _deliver(backend, FOREIGN, 0)
+        self.assertEqual(backend.windows(), [])
+        sent = _recv_all(server)
+        self.assertIn(_msg(COSMIC_HANDLE, 0), sent)
+        self.assertIn(_msg(FOREIGN, 0), sent)
+        self.assertEqual(backend._conn._toplevels, {})
+        self.assertEqual(backend._conn._cosmic_handle, {})
+
+    def test_a_close_nobody_has_read_yet_keeps_its_window(self):
+        backend, _ = _make_backend(self)
+        backend._conn._subscribe()
+        _deliver(backend, FOREIGN, 0)
+        backend.windows()
+        self.assertEqual(
+            [e.window.title for e in backend.window_events(timeout=0)], ["Editor"]
+        )
 
     def test_activate_sends_the_management_request(self):
         backend, server = _make_backend(self)
@@ -1516,6 +1563,50 @@ class TestWaylandLayoutSize(unittest.TestCase):
 
         with mock.patch.object(cosmic, "_open_wayland_socket", return_value=None):
             self.assertIsNone(cosmic.wayland_layout_size())
+
+
+class TestACaptureFailureIsTypedForTheComposite(unittest.TestCase):
+    """The connection's `OSError` never reaches a caller."""
+
+    def _backend(self, error):
+        conn = mock.Mock(_outputs={1: _output(0, 0, 1280, 800)})
+        conn._capture_frame.side_effect = error
+        return CosmicBackend(conn), conn
+
+    def test_an_output_that_went_away_does_not_retire_the_backend(self):
+        backend, _ = self._backend(cosmic_module._CaptureEnded("went away"))
+        with self.assertRaises(CaptureRegionUnsupported):
+            backend.capture()
+
+    def test_a_broken_connection_does(self):
+        for error in (OSError("closed"), TimeoutError("timed out")):
+            with self.subTest(error=error):
+                backend, _ = self._backend(error)
+                with self.assertRaises(PyGUITestError) as caught:
+                    backend.capture()
+                self.assertNotIsInstance(caught.exception, CaptureRegionUnsupported)
+
+    def test_a_connection_broken_before_the_capture_starts_does_too(self):
+        backend, conn = self._backend(None)
+        conn._create_output_source.side_effect = BrokenPipeError()
+        with self.assertRaises(PyGUITestError):
+            backend.capture()
+
+    def _window(self, backend, conn, closed):
+        toplevel = mock.Mock(closed=False)
+        conn._toplevels = {7: toplevel}
+        conn._roundtrip.side_effect = lambda: setattr(toplevel, "closed", closed)
+        return Window(7, backend=backend)
+
+    def test_a_window_closed_mid_capture_is_window_not_found(self):
+        backend, conn = self._backend(cosmic_module._CaptureEnded("went away"))
+        with self.assertRaises(WindowNotFound):
+            backend.capture(window=self._window(backend, conn, closed=True))
+
+    def test_a_window_still_open_is_not_reported_as_gone(self):
+        backend, conn = self._backend(cosmic_module._CaptureEnded("reason 1"))
+        with self.assertRaises(CaptureRegionUnsupported):
+            backend.capture(window=self._window(backend, conn, closed=False))
 
 
 if __name__ == "__main__":

@@ -81,9 +81,19 @@ class EditorTest(unittest.TestCase):
         # and kills past it.
         self.app = self.gui.start_app([EDITOR])
         self.addCleanup(self.app.stop)
-        window = self.gui.wait_for_window(EDITOR, timeout=STARTUP_TIMEOUT)
+        # By pid where the desktop publishes one, since a title can match some
+        # other window carrying the same word.
+        if self.gui.supports(Capability.WINDOW_PID):
+            window = self.gui.wait_for_window(pid=self.app.pid, timeout=STARTUP_TIMEOUT)
+        else:
+            window = self.gui.wait_for_window(
+                os.path.basename(EDITOR), timeout=STARTUP_TIMEOUT
+            )
         if window is None:
-            self.fail(f"{EDITOR} opened no window within {STARTUP_TIMEOUT}s")
+            self.fail(
+                f"{EDITOR} opened no window within {STARTUP_TIMEOUT}s; close "
+                "any copy that was already running"
+            )
         self.window = window
 
     def test_the_window_is_actually_showing(self):

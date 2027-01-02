@@ -1189,6 +1189,20 @@ class TestHyprland(unittest.TestCase):
         self.transport = FakeHyprland()
         self.gui = HyprlandBackend(self.transport)
 
+    def test_an_action_on_a_window_that_has_closed_says_so(self):
+        # `closewindow` answers "ok" for an address nothing has.
+        gone = Window("0xdead", self.gui)
+        for act in (
+            self.gui.close_window,
+            self.gui.activate_window,
+            self.gui.minimize_window,
+            lambda w: self.gui.move_window(w, 1, 2),
+            lambda w: self.gui.resize_window(w, 300, 200),
+        ):
+            with self.assertRaises(WindowNotFound):
+                act(gone)
+        self.assertEqual(self.transport.dispatched, [])
+
     def test_windows(self):
         self.assertEqual([w.title for w in self.gui.windows()], ["vim", "Firefox"])
 
@@ -2174,6 +2188,20 @@ class TestKdotool(unittest.TestCase):
             return KDOTOOL.get(tuple(argv), "")
 
         self.gui = KdotoolBackend(runner=runner)
+
+    def test_an_action_on_a_window_that_has_closed_says_so(self):
+        # kdotool exits 0 in silence for one.
+        gone = Window("{gone-9}", self.gui)
+        for act in (
+            self.gui.close_window,
+            self.gui.activate_window,
+            self.gui.minimize_window,
+            lambda w: self.gui.move_window(w, 1, 2),
+            lambda w: self.gui.resize_window(w, 300, 200),
+        ):
+            with self.assertRaises(WindowNotFound):
+                act(gone)
+        self.assertEqual({c[1] for c in self.calls}, {"getwindowgeometry"})
 
     def test_windows_are_listed_by_kwin_uuid(self):
         windows = self.gui.windows()

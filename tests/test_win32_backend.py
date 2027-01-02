@@ -26,6 +26,7 @@ from unittest import mock
 from pyguitest.backends import _winapi
 from pyguitest.backends import win32 as win32_module
 from pyguitest.backends.base import Window
+from pyguitest.backends.composite import CompositeBackend
 from pyguitest.backends.win32 import (
     _CURSOR_SHAPES,
     _DIAGONAL_SHAPES,
@@ -39,6 +40,7 @@ from pyguitest.capabilities import Capability, CapabilitySet
 from pyguitest.errors import (
     BackendUnavailable,
     CapabilityUnsupported,
+    CaptureRegionUnsupported,
     PermissionRequired,
     PyGUITestError,
     WindowNotFound,
@@ -160,6 +162,9 @@ class Win32TestCase(unittest.TestCase):
         self.keys_down = set()
         self.pixels = b""
         self.show_window_honoured = True
+        self.show_commands = []
+        self.placements_set = []
+        self.placement_honoured = True
         self.title_honoured = True
         self.message_timeout_honoured = False
         self.set_clipboard_ok = True
@@ -221,6 +226,8 @@ class Win32TestCase(unittest.TestCase):
             SetForegroundWindow=self._set_foreground,
             SetWindowPos=self._set_window_pos,
             ShowWindow=self._show_window,
+            GetWindowPlacement=self._get_window_placement,
+            SetWindowPlacement=self._set_window_placement,
             SetWindowTextW=self._set_window_text,
             SendMessageTimeoutW=self._send_message_timeout,
             WindowFromPoint=lambda point: self.point_window,
@@ -359,9 +366,56 @@ class Win32TestCase(unittest.TestCase):
         return 1
 
     def _show_window(self, hwnd, command):
-        if self.show_window_honoured:
-            self.windows[hwnd]["iconic"] = command == _winapi.SW_MINIMIZE
-            self.windows[hwnd]["zoomed"] = command == _winapi.SW_MAXIMIZE
+        """`ShowWindow`, with the states a live Windows 10 desktop reports.
+
+        Measured there: a maximized window that is minimized reads
+        `IsZoomed` False and carries `WPF_RESTORETOMAXIMIZED` in its
+        placement, and `SW_RESTORE` takes a minimized window back to
+        whichever of normal or maximized that flag names -- and a window
+        that is merely maximized back to normal.
+        """
+        self.show_commands.append((hwnd, command))
+        if not self.show_window_honoured:
+            return 1
+        state = self.windows[hwnd]
+        if command == _winapi.SW_MINIMIZE:
+            state["returns_maximized"] = state.get("zoomed", False) or state.get(
+                "returns_maximized", False
+            )
+            state["iconic"], state["zoomed"] = True, False
+        elif command == _winapi.SW_MAXIMIZE:
+            state["iconic"], state["zoomed"] = False, True
+            state["returns_maximized"] = False
+        elif command == _winapi.SW_RESTORE:
+            state["zoomed"] = state["iconic"] and state.get("returns_maximized", False)
+            state["iconic"] = False
+            state["returns_maximized"] = False
+        return 1
+
+    def _get_window_placement(self, hwnd, placement_ptr):
+        if hwnd not in self.windows:
+            return 0
+        state = self.windows[hwnd]
+        placement = placement_ptr._obj
+        assert placement.length == ctypes.sizeof(placement)
+        returns = state.get("returns_maximized", False) or state.get("zoomed", False)
+        placement.flags = _winapi.WPF_RESTORETOMAXIMIZED if returns else 0
+        placement.showCmd = (
+            _winapi.SW_SHOWMINIMIZED
+            if state["iconic"]
+            else _winapi.SW_MAXIMIZE
+            if state.get("zoomed", False)
+            else 1
+        )
+        return 1
+
+    def _set_window_placement(self, hwnd, placement_ptr):
+        placement = placement_ptr._obj
+        self.placements_set.append((hwnd, placement.flags, placement.showCmd))
+        if self.placement_honoured:
+            self.windows[hwnd]["returns_maximized"] = bool(
+                placement.flags & _winapi.WPF_RESTORETOMAXIMIZED
+            )
         return 1
 
     def _set_window_text(self, hwnd, text):
@@ -1031,6 +1085,59 @@ class TestWindowOperations(Win32TestCase):
         self.gui.maximize_window(window, maximized=False)
         self.assertFalse(self.windows[1]["zoomed"])
         self.assertFalse(self.gui.is_window_maximized(window))
+
+    def test_un_minimizing_a_maximized_window_leaves_it_maximized(self):
+        # SW_RESTORE undoes a maximize as readily as a minimize. Measured
+        # live: this call un-maximized a window that was never minimized.
+        window = self.only_window()
+        self.gui.maximize_window(window)
+        self.show_commands.clear()
+        self.gui.minimize_window(window, minimized=False)
+        self.assertEqual(self.show_commands, [])
+        self.assertTrue(self.gui.is_window_maximized(window))
+
+    def test_un_minimizing_brings_a_maximized_window_back_maximized(self):
+        window = self.only_window()
+        self.gui.maximize_window(window)
+        self.gui.minimize_window(window)
+        self.gui.minimize_window(window, minimized=False)
+        self.assertFalse(self.windows[1]["iconic"])
+        self.assertTrue(self.gui.is_window_maximized(window))
+
+    def test_un_maximizing_a_minimized_window_leaves_it_minimized(self):
+        # Measured live: SW_RESTORE here brought the window back on screen.
+        window = self.only_window()
+        self.gui.maximize_window(window)
+        self.gui.minimize_window(window)
+        self.show_commands.clear()
+        self.gui.maximize_window(window, maximized=False)
+        self.assertEqual(self.show_commands, [])
+        self.assertTrue(self.windows[1]["iconic"])
+        self.assertEqual(self.placements_set, [(1, 0, _winapi.SW_SHOWMINIMIZED)])
+        # ...and the un-maximize held: it comes back at its normal size.
+        self.gui.minimize_window(window, minimized=False)
+        self.assertFalse(self.gui.is_window_maximized(window))
+
+    def test_un_maximizing_a_minimized_window_that_was_never_maximized(self):
+        window = self.only_window()
+        self.gui.minimize_window(window)
+        self.gui.maximize_window(window, maximized=False)
+        self.assertEqual(self.placements_set, [])
+        self.assertTrue(self.windows[1]["iconic"])
+
+    def test_un_maximizing_a_window_that_is_not_maximized_sends_nothing(self):
+        window = self.only_window()
+        self.gui.maximize_window(window, maximized=False)
+        self.assertEqual(self.show_commands, [])
+
+    def test_a_placement_that_did_not_take_raises(self):
+        window = self.only_window()
+        self.gui.maximize_window(window)
+        self.gui.minimize_window(window)
+        self.placement_honoured = False
+        with self.assertRaises(PyGUITestError) as raised:
+            self.gui.maximize_window(window, maximized=False)
+        self.assertIn("did not restore", str(raised.exception))
 
     def test_a_maximize_that_did_not_take_raises(self):
         # The same IsZoomed read-back minimize has with IsIconic: a platform
@@ -2266,6 +2373,27 @@ class TestCapture(Win32TestCase):
         with self.assertRaises(PyGUITestError) as raised:
             self.gui.capture(path=self.temporary_path())
         self.assertNotIn("window station", str(raised.exception))
+
+    def test_a_uac_prompt_does_not_retire_capture_for_the_session(self):
+        self.small_desktop()
+        self.gui.environment = types.SimpleNamespace(is_interactive_desktop=True)
+        works = self.gdi32.BitBlt
+        composite = CompositeBackend([self.gui])
+        self.gdi32.BitBlt = lambda *args: 0
+        with self.assertRaises(CaptureRegionUnsupported):
+            composite.capture(path=self.temporary_path())
+        self.gdi32.BitBlt = works
+        self.deleted.clear()  # the next capture is given new handles
+        path = self.temporary_path()
+        self.assertEqual(composite.capture(path=path), path)
+
+    def test_a_process_with_no_desktop_is_still_remembered_as_one(self):
+        self.small_desktop()
+        self.gui.environment = types.SimpleNamespace(is_interactive_desktop=False)
+        self.gdi32.BitBlt = lambda *args: 0
+        with self.assertRaises(PyGUITestError) as raised:
+            self.gui.capture(path=self.temporary_path())
+        self.assertNotIsInstance(raised.exception, CaptureRegionUnsupported)
 
     def test_a_bitmap_that_will_not_select_is_a_failure_not_a_black_image(self):
         # A failed selection leaves the DC's original 1x1 surface in place and

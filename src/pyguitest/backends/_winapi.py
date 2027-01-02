@@ -64,16 +64,21 @@ top-level windows. Both work cross-process; the difference is which one a
 given window class responds to."""
 
 WM_CLOSE = 0x0010
+"""Ask a window to close itself -- the graceful route. The application's own
+window procedure decides what that means (`DefWindowProc` destroys; an editor
+with unsaved work shows its "Save changes?" prompt instead), which is exactly
+the behavior `close_window` promises over killing the process."""
+
 # System error codes `PostMessageW` reports through GetLastError. A zero
 # return does not say which happened, and the two mean opposite things: one
 # is a handle that is gone, the other a live window this process is not
 # allowed to post to (UIPI, across an integrity level).
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_WINDOW_HANDLE = 1400
-"""Ask a window to close itself -- the graceful route. The application's own
-window procedure decides what that means (`DefWindowProc` destroys; an editor
-with unsaved work shows its "Save changes?" prompt instead), which is exactly
-the behaviour `close_window` promises over killing the process."""
+
+EM_SETSEL = 0x00B1
+"""Select from `wParam` to `lParam` in an edit control, or place its caret
+where the two are equal. A position past the end is the end."""
 
 CB_SHOWDROPDOWN = 0x014F
 """Open a combo box's list, or close it where `wParam` is 0."""
@@ -128,7 +133,17 @@ below is still what keeps moves and resizes from stealing focus."""
 
 SW_RESTORE = 9
 """`ShowWindow`'s restore verb: back to whatever the window was before it
-was minimized or maximized."""
+was minimized or maximized. One verb for two undoings, which is why it is
+only ever sent to a window known to be in the state being undone -- see
+`Win32Backend.minimize_window`."""
+
+SW_SHOWMINIMIZED = 2
+"""`WINDOWPLACEMENT.showCmd` for a minimized window."""
+
+WPF_RESTORETOMAXIMIZED = 0x0002
+"""`WINDOWPLACEMENT.flags`: the window goes back to maximized when it is
+restored. On a minimized window this is the only place its maximized state
+lives -- `IsZoomed` answers False for as long as it is minimized."""
 
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
@@ -192,7 +207,7 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
 """The keyboard-input flags. UNICODE is the route `type_text` uses: the code
-unit goes in `wScan` and the system synthesises a keystroke from it, so the
+unit goes in `wScan` and the system synthesizes a keystroke from it, so the
 active layout is never consulted."""
 
 MAPVK_VK_TO_VSC = 0
@@ -225,7 +240,7 @@ was documented as reserved before that, so there is no older spelling of it.
 
 DIB_RGB_COLORS = 0
 BI_RGB = 0
-"""`GetDIBits`'s colour-table convention and the uncompressed DIB format, the
+"""`GetDIBits`'s color-table convention and the uncompressed DIB format, the
 pair that makes the returned buffer plain BGR rows."""
 
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -388,6 +403,23 @@ class RECT(ctypes.Structure):
         ("top", INT32),
         ("right", INT32),
         ("bottom", INT32),
+    ]
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    """Where a window sits in each of its show states, and which it is in.
+
+    `length` must be set to the structure's size before either call that
+    takes one, or the call fails.
+    """
+
+    _fields_ = [
+        ("length", UINT32),
+        ("flags", UINT32),
+        ("showCmd", UINT32),
+        ("ptMinPosition", POINT),
+        ("ptMaxPosition", POINT),
+        ("rcNormalPosition", RECT),
     ]
 
 
@@ -633,6 +665,16 @@ def _declare_user32(lib):
     lib.SetWindowPos.restype = wintypes.BOOL
     lib.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
     lib.ShowWindow.restype = wintypes.BOOL
+    lib.GetWindowPlacement.argtypes = (
+        wintypes.HWND,
+        ctypes.POINTER(WINDOWPLACEMENT),
+    )
+    lib.GetWindowPlacement.restype = wintypes.BOOL
+    lib.SetWindowPlacement.argtypes = (
+        wintypes.HWND,
+        ctypes.POINTER(WINDOWPLACEMENT),
+    )
+    lib.SetWindowPlacement.restype = wintypes.BOOL
     lib.SetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPCWSTR)
     lib.SetWindowTextW.restype = wintypes.BOOL
     lib.SendMessageTimeoutW.argtypes = (
